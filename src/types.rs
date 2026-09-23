@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use portable_pty::MasterPty;
 use ratatui::prelude::Rect;
 use chrono::Local;
+use std::fmt;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,6 +18,59 @@ pub const GIT_HASH: &str = env!("PSMUX_GIT_HASH");
 pub const GIT_HASH_FULL: &str = env!("PSMUX_GIT_HASH_FULL");
 pub const GIT_DATE: &str = env!("PSMUX_GIT_DATE");
 pub const GIT_DIRTY: &str = env!("PSMUX_GIT_DIRTY");
+
+/// A tmux-style window target used by commands that resolve against live state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowTargetSpec {
+    Absolute(usize),
+    Relative(isize),
+}
+
+impl fmt::Display for WindowTargetSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WindowTargetSpec::Absolute(index) => write!(f, "{}", index),
+            WindowTargetSpec::Relative(delta) if *delta > 0 => write!(f, "+{}", delta),
+            WindowTargetSpec::Relative(delta) => write!(f, "{}", delta),
+        }
+    }
+}
+
+/// Parse the window portion of a target such as `4`, `:4`, `+1`, or `:-1`.
+/// Qualified targets use the component after the final colon.
+pub fn parse_window_target_spec(target: &str) -> Result<WindowTargetSpec, String> {
+    let target = target.trim();
+    let window = target.rsplit(':').next().unwrap_or(target)
+        .trim_start_matches('=');
+    if window.is_empty() || window.contains('.') {
+        return Err(format!("can't find window: {}", target));
+    }
+
+    if let Some(magnitude) = window.strip_prefix('+') {
+        let steps = if magnitude.is_empty() { 1 } else {
+            magnitude.parse::<isize>()
+                .map_err(|_| format!("can't find window: {}", target))?
+        };
+        if steps <= 0 {
+            return Err(format!("can't find window: {}", target));
+        }
+        return Ok(WindowTargetSpec::Relative(steps));
+    }
+    if let Some(magnitude) = window.strip_prefix('-') {
+        let steps = if magnitude.is_empty() { 1 } else {
+            magnitude.parse::<isize>()
+                .map_err(|_| format!("can't find window: {}", target))?
+        };
+        if steps <= 0 {
+            return Err(format!("can't find window: {}", target));
+        }
+        return Ok(WindowTargetSpec::Relative(-steps));
+    }
+
+    window.parse::<usize>()
+        .map(WindowTargetSpec::Absolute)
+        .map_err(|_| format!("can't find window: {}", target))
+}
 
 /// Human-readable build provenance line, e.g.
 ///
@@ -1073,6 +1127,95 @@ impl AppState {
         }
     }
 
+    /// Resolve an existing window target. Relative targets walk the windows
+    /// that actually exist and wrap at either end, matching swap-window.
+    pub fn resolve_existing_window_target(
+        &self,
+        target: WindowTargetSpec,
+        anchor_pos: usize,
+    ) -> Option<usize> {
+        match target {
+            WindowTargetSpec::Absolute(display) => self.win_pos(display),
+            WindowTargetSpec::Relative(delta) => {
+                if self.windows.is_empty() || anchor_pos >= self.windows.len() {
+                    return None;
+                }
+                let len = self.windows.len() as i128;
+                Some(((anchor_pos as i128 + delta as i128).rem_euclid(len)) as usize)
+            }
+        }
+    }
+
+    /// Resolve a destination index. Relative move-window targets use signed
+    /// display-index arithmetic and do not wrap or require an existing window.
+    pub fn resolve_window_index_target(
+        &self,
+        target: WindowTargetSpec,
+        anchor_pos: usize,
+    ) -> Option<usize> {
+        match target {
+            WindowTargetSpec::Absolute(display) => Some(display),
+            WindowTargetSpec::Relative(delta) => {
+                if anchor_pos >= self.windows.len() {
+                    return None;
+                }
+                let display = self.win_display_index(anchor_pos) as i128 + delta as i128;
+                if display < 0 || display > usize::MAX as i128 {
+                    None
+                } else {
+                    Some(display as usize)
+                }
+            }
+        }
+    }
+
+    /// Apply move-window and report whether the visible window metadata changed.
+    pub fn move_active_window_to_target(&mut self, target: WindowTargetSpec) -> Result<bool, String> {
+        let display = self.resolve_window_index_target(target, self.active_idx)
+            .ok_or_else(|| format!("can't find window: {}", target))?;
+        if self.window_indices_valid() {
+            if self.win_display_index(self.active_idx) == display {
+                return Ok(false);
+            }
+            if self.win_pos(display).is_some() {
+                return Err(format!("index in use: {}", display));
+            }
+            self.move_active_window_to_index(display);
+            return Ok(true);
+        }
+
+        if display >= self.windows.len() || self.active_idx == display {
+            return Ok(false);
+        }
+        let win = self.windows.remove(self.active_idx);
+        let insert_idx = if display > self.active_idx { display - 1 } else { display };
+        let insert_idx = insert_idx.min(self.windows.len());
+        self.windows.insert(insert_idx, win);
+        self.active_idx = insert_idx.min(self.windows.len() - 1);
+        Ok(true)
+    }
+
+    /// Apply swap-window and report whether the visible window metadata changed.
+    pub fn swap_window_targets(
+        &mut self,
+        source: Option<WindowTargetSpec>,
+        target: WindowTargetSpec,
+    ) -> Result<bool, String> {
+        let anchor = self.active_idx;
+        let source_pos = match source {
+            Some(spec) => self.resolve_existing_window_target(spec, anchor)
+                .ok_or_else(|| format!("can't find window: {}", spec))?,
+            None => anchor,
+        };
+        let target_pos = self.resolve_existing_window_target(target, anchor)
+            .ok_or_else(|| format!("can't find window: {}", target))?;
+        if source_pos == target_pos {
+            return Ok(false);
+        }
+        self.windows.swap(source_pos, target_pos);
+        Ok(true)
+    }
+
     /// Next display index for an appended window: one past the current highest
     /// so the parallel array stays sorted without reordering. (tmux also fills
     /// interior gaps; psmux appends to avoid reshuffling `active_idx`, which the
@@ -1689,12 +1832,11 @@ pub enum CtrlReq {
     /// `run-shell "helper --path '#{pane_current_path}'"` handed the helper that
     /// literal string.
     ExpandFormat(String, mpsc::Sender<String>),
-    MoveWindow(Option<usize>),
-    // (source display index, target display index, reply); source None =
-    // active window. #559: the reply reports "can't find window: N" when
-    // either side does not resolve, so swap-window can exit 1 instead of
-    // silently no-opping (tmux parity).
-    SwapWindow(Option<usize>, usize, mpsc::Sender<Result<(), String>>),
+    MoveWindow(Option<WindowTargetSpec>, mpsc::Sender<Result<(), String>>),
+    // (source target, destination target, reply); source None = active window.
+    // The reply reports an unresolved side so swap-window can exit 1 instead
+    // of silently no-oping (tmux parity).
+    SwapWindow(Option<WindowTargetSpec>, WindowTargetSpec, mpsc::Sender<Result<(), String>>),
     /// link-window: (source window index, target insertion index)
     LinkWindow(Option<usize>, Option<usize>),
     UnlinkWindow,
@@ -2321,3 +2463,7 @@ mod tests_issue450_heal_option;
 #[cfg(test)]
 #[path = "../tests-rs/test_base_index_rebase.rs"]
 mod tests_base_index_rebase;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_window_target_spec.rs"]
+mod tests_window_target_spec;

@@ -811,6 +811,27 @@ fn rekey_session_guard(guard: &mut Option<crate::platform::SessionMutex>, new_ba
     }
 }
 
+fn record_window_order_result(
+    app: &mut AppState,
+    command: &str,
+    result: Result<bool, String>,
+    state_dirty: &mut bool,
+    meta_dirty: &mut bool,
+) -> Result<(), String> {
+    match &result {
+        Ok(true) => {
+            *state_dirty = true;
+            *meta_dirty = true;
+        }
+        Err(error) => {
+            app.status_message = Some((format!("{}: {}", command, error), Instant::now(), None));
+            *state_dirty = true;
+        }
+        Ok(false) => {}
+    }
+    result.map(|_| ())
+}
+
 pub fn run_server(session_name: String, socket_name: Option<String>, initial_command: Option<String>, raw_command: Option<Vec<String>>, start_dir: Option<String>, window_name: Option<String>, init_size: Option<(u16, u16)>, group_target: Option<String>, env_vars: Vec<(String, String)>) -> io::Result<()> {
     // Write crash info to a log file when stderr is unavailable (detached server)
     // and clean up port/key files so stale entries do not linger (issue #204).
@@ -4266,51 +4287,27 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     state_dirty = true;
                     meta_dirty = true;
                 }
-                CtrlReq::MoveWindow(target) => {
-                    if let Some(t) = target {
-                        if app.window_indices_valid() {
-                            // t is a display index; give it to the active window.
-                            app.move_active_window_to_index(t);
-                        } else if t < app.windows.len() && app.active_idx != t {
-                            // legacy Vec-position move (mock AppState)
-                            let win = app.windows.remove(app.active_idx);
-                            let insert_idx = if t > app.active_idx { t - 1 } else { t };
-                            app.windows.insert(insert_idx.min(app.windows.len()), win);
-                            app.active_idx = insert_idx.min(app.windows.len() - 1);
-                        }
-                    }
+                CtrlReq::MoveWindow(target, resp) => {
+                    let result = target.map_or(Ok(false), |spec| app.move_active_window_to_target(spec));
+                    let result = record_window_order_result(
+                        &mut app,
+                        "move-window",
+                        result,
+                        &mut state_dirty,
+                        &mut meta_dirty,
+                    );
+                    let _ = resp.send(result);
                 }
                 CtrlReq::SwapWindow(src, target, resp) => {
-                    // Both are display indices; map to Vec positions honoring gaps.
-                    // The two windows trade Vec positions while `window_indices`
-                    // stays put, so they exchange display numbers (tmux swap-window).
-                    // #559: an index that resolves to no window is an error the
-                    // caller must see (tmux: "can't find window: N", exit 1);
-                    // it used to fall through the bounds check as a silent no-op.
-                    let spos = match src { Some(d) => app.win_pos(d).unwrap_or(d), None => app.active_idx };
-                    let tpos = app.win_pos(target).unwrap_or(target);
-                    let bad: Option<String> = if spos >= app.windows.len() {
-                        Some(format!("can't find window: {}", src.unwrap_or(spos)))
-                    } else if tpos >= app.windows.len() {
-                        Some(format!("can't find window: {}", target))
-                    } else {
-                        None
-                    };
-                    match bad {
-                        Some(msg) => {
-                            // Persistent (TUI) clients have no reply stream for
-                            // this path; surface the error in the status bar
-                            // like kill-window does.
-                            app.status_message = Some((format!("swap-window: {}", msg), Instant::now(), None));
-                            let _ = resp.send(Err(msg));
-                        }
-                        None => {
-                            if spos != tpos {
-                                app.windows.swap(spos, tpos);
-                            }
-                            let _ = resp.send(Ok(()));
-                        }
-                    }
+                    let result = app.swap_window_targets(src, target);
+                    let result = record_window_order_result(
+                        &mut app,
+                        "swap-window",
+                        result,
+                        &mut state_dirty,
+                        &mut meta_dirty,
+                    );
+                    let _ = resp.send(result);
                 }
                 CtrlReq::LinkWindow(src_idx_opt, dst_idx_opt) => {
                     // link-window: within a single session, create a linked window

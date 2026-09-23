@@ -3,7 +3,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::net::TcpStream;
 
-use crate::types::{CtrlReq, LayoutKind, WaitForOp, ControlNotification};
+use crate::types::{
+    parse_window_target_spec, ControlNotification, CtrlReq, LayoutKind,
+    WaitForOp, WindowTargetSpec,
+};
 
 /// Clear HANDLE_FLAG_INHERIT on a connection socket (see the comment at the
 /// clone sites in `handle_connection`). No-op off Windows.
@@ -2720,12 +2723,22 @@ match cmd {
         // TARGET line / `-t :N`), else a bare positional (`move-window N`). The
         // -t value was stripped from `args`, so scan positionals for the fallback
         // (skipping the `-s` source value). Server handler honors gapped indices.
-        let target = target_win.or_else(|| {
-            args.iter().enumerate()
-                .filter(|(i, a)| !a.starts_with('-') && (*i == 0 || args[*i - 1] != "-s"))
-                .find_map(|(_, a)| a.trim_start_matches(':').parse::<usize>().ok())
-        });
-        let _ = tx.send(CtrlReq::MoveWindow(target));
+        let target = raw_target.as_deref()
+            .and_then(|target| parse_window_target_spec(target).ok())
+            .or_else(|| target_win.map(WindowTargetSpec::Absolute))
+            .or_else(|| {
+                args.iter().enumerate()
+                    .filter(|(i, a)| **a != "-s" && (*i == 0 || args[*i - 1] != "-s"))
+                    .find_map(|(_, a)| parse_window_target_spec(a).ok())
+            });
+        let (resp_s, resp_r) = mpsc::channel();
+        let _ = tx.send(CtrlReq::MoveWindow(target, resp_s));
+        if let Ok(Err(error)) = resp_r.recv_timeout(Duration::from_secs(5)) {
+            if !persistent {
+                let _ = writeln!(write_stream, "ERROR: {}", error);
+                let _ = write_stream.flush();
+            }
+        }
     }
     "swap-window" | "swapw" => {
         // Source: `-s <win>`. Accept bare index, ':'-prefixed, and the
@@ -2733,9 +2746,7 @@ match cmd {
         // colon) — #559: `-s sess:99` used to fail the bare parse and fall
         // back to the ACTIVE window silently.
         let src_raw = args.windows(2).find(|w| w[0] == "-s").map(|w| w[1].to_string());
-        let src = src_raw.as_deref().and_then(|s| {
-            s.rsplit(':').next().unwrap_or(s).parse::<usize>().ok()
-        });
+        let src = src_raw.as_deref().and_then(|s| parse_window_target_spec(s).ok());
         // -s was given but names nothing resolvable: error out instead of
         // silently swapping the ACTIVE window (the old fallback).
         let bad_src = src_raw.is_some() && src.is_none();
@@ -2750,14 +2761,13 @@ match cmd {
             // target, leaving target_win None and silently doing nothing —
             // the CLI only worked because main.rs coerces "N" to ":N");
             // else a bare positional.
-            let target = target_win
-                .or_else(|| raw_target.as_deref().and_then(|t| {
-                    t.rsplit(':').next().unwrap_or(t).parse::<usize>().ok()
-                }))
+            let target = raw_target.as_deref()
+                .and_then(|target| parse_window_target_spec(target).ok())
+                .or_else(|| target_win.map(WindowTargetSpec::Absolute))
                 .or_else(|| {
                     args.iter().enumerate()
-                        .filter(|(i, a)| !a.starts_with('-') && (*i == 0 || args[*i - 1] != "-s"))
-                        .find_map(|(_, a)| a.trim_start_matches(':').parse::<usize>().ok())
+                        .filter(|(i, a)| **a != "-s" && (*i == 0 || args[*i - 1] != "-s"))
+                        .find_map(|(_, a)| parse_window_target_spec(a).ok())
                 });
             if let Some(t) = target {
                 let (resp_s, resp_r) = mpsc::channel();
@@ -4792,6 +4802,52 @@ fn dispatch_control_command(
         // Returning success keeps iTerm's command pipeline alive.
         "copy-mode" => {
             let _ = resp_tx.send(String::new());
+            true
+        }
+        "move-window" | "movew" => {
+            let target = raw_target
+                .and_then(|target| parse_window_target_spec(target).ok())
+                .or_else(|| args.iter().enumerate()
+                    .filter(|(i, arg)| **arg != "-s" && (*i == 0 || args[*i - 1] != "-s"))
+                    .find_map(|(_, arg)| parse_window_target_spec(arg).ok()));
+            let (move_tx, move_rx) = mpsc::channel();
+            let response = if tx.send(CtrlReq::MoveWindow(target, move_tx)).is_err() {
+                Err("server unavailable".to_string())
+            } else {
+                move_rx.recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| Err("move-window timed out".to_string()))
+            };
+            match response {
+                Ok(()) => { let _ = resp_tx.send(String::new()); }
+                Err(error) => { let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}{}", error)); }
+            }
+            true
+        }
+        "swap-window" | "swapw" => {
+            let source_raw = args.windows(2).find(|w| w[0] == "-s").map(|w| w[1]);
+            let source = source_raw.and_then(|source| parse_window_target_spec(source).ok());
+            let target = raw_target
+                .and_then(|target| parse_window_target_spec(target).ok())
+                .or_else(|| args.iter().enumerate()
+                    .filter(|(i, arg)| **arg != "-s" && (*i == 0 || args[*i - 1] != "-s"))
+                    .find_map(|(_, arg)| parse_window_target_spec(arg).ok()));
+            let response = if source_raw.is_some() && source.is_none() {
+                Err(format!("can't find window: {}", source_raw.unwrap_or("")))
+            } else if let Some(target) = target {
+                let (swap_tx, swap_rx) = mpsc::channel();
+                if tx.send(CtrlReq::SwapWindow(source, target, swap_tx)).is_err() {
+                    Err("server unavailable".to_string())
+                } else {
+                    swap_rx.recv_timeout(Duration::from_secs(5))
+                        .unwrap_or_else(|_| Err("swap-window timed out".to_string()))
+                }
+            } else {
+                Err("missing target window".to_string())
+            };
+            match response {
+                Ok(()) => { let _ = resp_tx.send(String::new()); }
+                Err(error) => { let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}{}", error)); }
+            }
             true
         }
         "resize-window" | "resizew" => {

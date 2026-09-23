@@ -1948,18 +1948,13 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             } else {
                 // Destination: `-t <win>` (accept ':'-prefixed) or bare positional.
                 let target = parts.windows(2).find(|w| w[0] == "-t")
-                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok())
-                    .or_else(|| parts[1..].iter()
-                        .filter(|a| !a.starts_with('-'))
-                        .find_map(|s| s.trim_start_matches(':').parse::<usize>().ok()));
-                if let Some(t) = target {
-                    if app.window_indices_valid() {
-                        app.move_active_window_to_index(t);
-                    } else if t < app.windows.len() && app.active_idx != t {
-                        let win = app.windows.remove(app.active_idx);
-                        let insert_idx = if t > app.active_idx { t - 1 } else { t };
-                        app.windows.insert(insert_idx.min(app.windows.len()), win);
-                        app.active_idx = insert_idx.min(app.windows.len() - 1);
+                    .and_then(|w| crate::types::parse_window_target_spec(w[1]).ok())
+                    .or_else(|| parts[1..].iter().enumerate()
+                        .filter(|(i, arg)| **arg != "-s" && (*i == 0 || parts[*i] != "-s"))
+                        .find_map(|(_, arg)| crate::types::parse_window_target_spec(arg).ok()));
+                if let Some(target) = target {
+                    if let Err(error) = app.move_active_window_to_target(target) {
+                        app.status_message = Some((format!("move-window: {}", error), Instant::now(), None));
                     }
                 }
             }
@@ -1968,18 +1963,22 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
-                let src = parts.windows(2).find(|w| w[0] == "-s")
-                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok());
+                let src_raw = parts.windows(2).find(|w| w[0] == "-s").map(|w| w[1]);
+                let src = src_raw.and_then(|source| crate::types::parse_window_target_spec(source).ok());
                 let target = parts.windows(2).find(|w| w[0] == "-t")
-                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok())
-                    .or_else(|| parts[1..].iter()
-                        .filter(|a| !a.starts_with('-'))
-                        .find_map(|s| s.trim_start_matches(':').parse::<usize>().ok()));
-                if let Some(t) = target {
-                    let spos = match src { Some(d) => app.win_pos(d).unwrap_or(d), None => app.active_idx };
-                    let tpos = app.win_pos(t).unwrap_or(t);
-                    if spos != tpos && spos < app.windows.len() && tpos < app.windows.len() {
-                        app.windows.swap(spos, tpos);
+                    .and_then(|w| crate::types::parse_window_target_spec(w[1]).ok())
+                    .or_else(|| parts[1..].iter().enumerate()
+                        .filter(|(i, arg)| **arg != "-s" && (*i == 0 || parts[*i] != "-s"))
+                        .find_map(|(_, arg)| crate::types::parse_window_target_spec(arg).ok()));
+                if src_raw.is_some() && src.is_none() {
+                    app.status_message = Some((
+                        format!("swap-window: can't find window: {}", src_raw.unwrap_or("")),
+                        Instant::now(),
+                        None,
+                    ));
+                } else if let Some(target) = target {
+                    if let Err(error) = app.swap_window_targets(src, target) {
+                        app.status_message = Some((format!("swap-window: {}", error), Instant::now(), None));
                     }
                 }
             }

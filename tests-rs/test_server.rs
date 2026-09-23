@@ -1,5 +1,5 @@
-use super::should_spawn_warm_server;
 use super::helpers::{combined_data_version, list_windows_json_with_tabs};
+use super::{record_window_order_result, should_spawn_warm_server};
 use crate::types::AppState;
 
 // ── Hook set/replace/unset tests (issue #133) ───────────────────
@@ -524,4 +524,58 @@ fn list_windows_tab_text_per_window_zoom() {
     assert!(json.contains("editor +"), "zoomed window 0 must show +, got: {}", json);
     // Window 1 (not zoomed) should show space, not +
     assert!(!json.contains("shell +"), "non-zoomed window 1 must not show +, got: {}", json);
+}
+
+#[test]
+fn window_order_change_marks_state_and_metadata_dirty() {
+    let mut app = AppState::new("test".to_string());
+    let mut state_dirty = false;
+    let mut meta_dirty = false;
+
+    assert_eq!(
+        record_window_order_result(
+            &mut app,
+            "swap-window",
+            Ok(true),
+            &mut state_dirty,
+            &mut meta_dirty,
+        ),
+        Ok(())
+    );
+    assert!(state_dirty, "attached clients need a new state frame");
+    assert!(meta_dirty, "status window tabs need rebuilt metadata");
+}
+
+#[test]
+fn window_order_noop_stays_clean_but_error_pushes_status() {
+    let mut app = AppState::new("test".to_string());
+    let mut state_dirty = false;
+    let mut meta_dirty = false;
+
+    assert_eq!(
+        record_window_order_result(
+            &mut app,
+            "swap-window",
+            Ok(false),
+            &mut state_dirty,
+            &mut meta_dirty,
+        ),
+        Ok(())
+    );
+    assert!(!state_dirty);
+    assert!(!meta_dirty);
+
+    assert_eq!(
+        record_window_order_result(
+            &mut app,
+            "swap-window",
+            Err("can't find window: 99".to_string()),
+            &mut state_dirty,
+            &mut meta_dirty,
+        ),
+        Err("can't find window: 99".to_string())
+    );
+    assert!(state_dirty, "the status error must be pushed to clients");
+    assert!(!meta_dirty, "an error does not change window metadata");
+    assert!(app.status_message.as_ref().unwrap().0.contains("can't find window: 99"));
 }

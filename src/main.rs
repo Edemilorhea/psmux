@@ -549,7 +549,11 @@ fn run_main() -> io::Result<()> {
             // server. Every other command keeps bare = session.
             let is_window_move = args.iter().any(|a|
                 a == "move-window" || a == "movew" || a == "swap-window" || a == "swapw");
-            let target: String = if is_window_move && target.parse::<usize>().is_ok() {
+            let target: String = if is_window_move
+                && !target.contains(':')
+                && !target.contains('.')
+                && crate::types::parse_window_target_spec(target).is_ok()
+            {
                 format!(":{}", target)
             } else {
                 target.to_string()

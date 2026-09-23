@@ -328,6 +328,19 @@ fn movew_alias_works() {
     assert_eq!(app.windows[0].name, "c", "moving window 2 to position 0");
 }
 
+#[test]
+fn move_window_relative_target_uses_display_index_arithmetic() {
+    let mut app = mock_app_with_windows(&["a", "b", "c"]);
+    app.window_indices = vec![1, 4, 9];
+    app.active_idx = 1;
+    let active_id = app.windows[app.active_idx].id;
+
+    execute_command_string(&mut app, "move-window -t +2").unwrap();
+
+    assert_eq!(app.window_indices, vec![1, 6, 9]);
+    assert_eq!(app.windows[app.active_idx].id, active_id);
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 //  swap-window: local window swapping
 // ════════════════════════════════════════════════════════════════════════════
@@ -357,6 +370,22 @@ fn swap_window_same_index_is_noop() {
     app.active_idx = 0;
     execute_command_string(&mut app, "swap-window -t 0").unwrap();
     assert_eq!(app.windows[0].name, "a", "same-index swap should be no-op");
+}
+
+#[test]
+fn swap_window_relative_target_uses_existing_window_order() {
+    let mut app = mock_app_with_windows(&["a", "b", "c"]);
+    app.window_indices = vec![1, 4, 9];
+    app.active_idx = 0;
+    execute_command_string(&mut app, "swap-window -t -1").unwrap();
+    assert_eq!(
+        app.windows
+            .iter()
+            .map(|window| window.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "b", "a"]
+    );
+    assert_eq!(app.window_indices, vec![1, 4, 9]);
 }
 
 // ════════════════════════════════════════════════════════════════════════════

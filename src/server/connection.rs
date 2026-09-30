@@ -4233,6 +4233,11 @@ match cmd {
         } else {
             if background {
                 let mut c = crate::commands::build_run_shell_command(&shell_cmd);
+                // Never inherit the server's stdio; see the matching comment
+                // in commands.rs (stale handles -> os error 6).
+                c.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
                 // `-b` means "don't wait for it", not "don't tell me it never
                 // started". Swallowing this made a broken background bind
                 // indistinguishable from an unbound key.

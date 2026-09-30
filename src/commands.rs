@@ -2964,6 +2964,13 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                     if !target_session.is_empty() {
                         c.env("PSMUX_TARGET_SESSION", &target_session);
                     }
+                    // `-b` discards output, so never inherit the server's
+                    // stdio: once the console that launched the server is
+                    // gone those handles are stale and CreateProcess fails
+                    // with "The handle is invalid. (os error 6)".
+                    c.stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
                     // Report a spawn failure. `-b` means "don't wait for the
                     // command", not "don't tell me it never started" — the old
                     // `let _ = c.spawn();` made a broken background bind

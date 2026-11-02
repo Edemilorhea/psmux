@@ -11,7 +11,6 @@
 
 #[cfg(windows)]
 use std::thread;
-#[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::GlobalFree;
@@ -24,6 +23,26 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+
+/// Every OpenClipboard..CloseClipboard section in this process runs under this
+/// lock. The Win32 clipboard lock only keeps processes apart: with no owner
+/// window, `OpenClipboard` on a second thread of the same process succeeds
+/// while the first still has it open, so one thread's `EmptyClipboard` could
+/// free the handle another thread was reading in `GetClipboardData` (a double
+/// free in USER32, STATUS_HEAP_CORRUPTION). The server reads the clipboard on
+/// connection threads while its main loop writes it.
+#[cfg(windows)]
+static CLIPBOARD_SECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn clipboard_section() -> std::sync::MutexGuard<'static, ()> {
+    CLIPBOARD_SECTION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tests that assert what the clipboard holds take this for their whole body,
+/// so one test's write cannot land between another's write and read.
+#[cfg(test)]
+pub(crate) static TEST_CLIPBOARD_CONTENTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Write `text` to the Windows system clipboard as CF_UNICODETEXT.
 ///
@@ -68,8 +87,10 @@ pub fn copy_to_system_clipboard(text: &str) {
     // Other processes can briefly hold the clipboard open; retry a few times.
     let mut transferred = false;
     for _ in 0..5 {
+        let _section = clipboard_section();
         let opened = unsafe { OpenClipboard(std::ptr::null_mut()) };
         if opened == 0 {
+            drop(_section);
             thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -105,12 +126,27 @@ pub fn copy_to_system_clipboard(_text: &str) {}
 /// within the allocation). The scan is bounded by the actual `HGLOBAL`
 /// size via `GlobalSize` so a malformed payload cannot trigger an
 /// out-of-bounds read.
-#[cfg(windows)]
 pub fn read_from_system_clipboard() -> Option<String> {
+    try_read_from_system_clipboard().ok().flatten()
+}
+
+/// Another window held the clipboard open through every retry, so nothing is
+/// known about its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardBusy;
+
+/// [`read_from_system_clipboard`], telling a clipboard that could not be
+/// opened (`Err`) apart from one that holds no text (`Ok(None)`).  A caller
+/// that caches the answer must not cache the first: it is a moment in another
+/// process, not a property of the clipboard (issue #684).
+#[cfg(windows)]
+pub fn try_read_from_system_clipboard() -> Result<Option<String>, ClipboardBusy> {
     const CF_UNICODETEXT: u32 = 13;
     for _ in 0..5 {
+        let _section = clipboard_section();
         let opened = unsafe { OpenClipboard(std::ptr::null_mut()) };
         if opened == 0 {
+            drop(_section);
             thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -149,13 +185,58 @@ pub fn read_from_system_clipboard() -> Option<String> {
             let _ = CloseClipboard();
             text
         };
-        return result;
+        return Ok(result);
     }
-    None
+    Err(ClipboardBusy)
 }
 
 #[cfg(not(windows))]
-pub fn read_from_system_clipboard() -> Option<String> { None }
+pub fn try_read_from_system_clipboard() -> Result<Option<String>, ClipboardBusy> { Ok(None) }
+
+/// How long `refresh-client -l` waits for a clipboard another window holds
+/// open: tmux waits this long for the terminal's OSC 52 answer before it
+/// gives up on the query (tty.c TTY_QUERY_TIMEOUT, tty_clipboard_query).
+pub const CLIPBOARD_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a paste the user asked for in the attached client (Ctrl+V whose
+/// release reads the clipboard, Ctrl+Shift+V, right click) waits for a
+/// clipboard another window holds open.  tmux has no client side paste; this
+/// is the Windows clipboard's lock.  The client input loop waits with it, so
+/// keys typed meanwhile stay behind the paste in order, and it is short
+/// enough that a clipboard held for good costs one second, not five.
+pub const PASTE_GESTURE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// [`read_from_system_clipboard`] for a caller that asked for the clipboard
+/// and can wait for it, such as `refresh-client -l` on a connection thread.
+///
+/// The retries inside [`try_read_from_system_clipboard`] cover about 10 ms.
+/// A clipboard history listener, a remote desktop clipboard bridge or an
+/// Office app routinely holds the clipboard open for tens to hundreds of
+/// milliseconds after a change, and the plain read then answered "no text",
+/// so `refresh-client -l` silently stored nothing.  This keeps trying until
+/// the clipboard is free or `timeout` passes, returning as soon as it reads.
+pub fn read_from_system_clipboard_waiting(timeout: Duration) -> Option<String> {
+    wait_for_clipboard(timeout, try_read_from_system_clipboard, || {
+        std::thread::sleep(Duration::from_millis(10))
+    })
+}
+
+/// The loop of [`read_from_system_clipboard_waiting`], with the read and the
+/// pause passed in so the timing rules can be tested without a desktop.
+fn wait_for_clipboard(
+    timeout: Duration,
+    mut read: impl FnMut() -> Result<Option<String>, ClipboardBusy>,
+    mut pause: impl FnMut(),
+) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match read() {
+            Ok(text) => return text,
+            Err(ClipboardBusy) if std::time::Instant::now() < deadline => pause(),
+            Err(ClipboardBusy) => return None,
+        }
+    }
+}
 
 /// Return whether the Windows clipboard contains an image format understood by
 /// the standard clipboard APIs. This does not open or read the clipboard.
@@ -187,3 +268,11 @@ pub fn clipboard_sequence_number() -> u32 {
 
 #[cfg(not(windows))]
 pub fn clipboard_sequence_number() -> u32 { 0 }
+
+#[cfg(test)]
+#[path = "../tests-rs/test_refresh_client_l_busy_clipboard.rs"]
+mod tests_refresh_client_l_busy_clipboard;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_clipboard_thread_lock.rs"]
+mod tests_clipboard_thread_lock;

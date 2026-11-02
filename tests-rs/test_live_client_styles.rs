@@ -22,11 +22,7 @@ fn mk_app() -> AppState {
 
 fn mk_window(name: &str, id: usize) -> crate::types::Window {
     crate::types::Window {
-        root: Node::Split {
-            kind: crate::types::LayoutKind::Horizontal,
-            sizes: vec![],
-            children: vec![],
-        },
+        root: Node::Split { kind: crate::types::LayoutKind::Horizontal, sizes: vec![], children: vec![] },
         active_path: vec![],
         name: name.to_string(),
         id,
@@ -74,8 +70,14 @@ fn client_render_options_emit_status_and_window_flag_styles() {
         parsed.window_status_activity_style.as_deref(),
         Some("reverse"),
     );
-    assert_eq!(parsed.window_status_bell_style.as_deref(), Some("bg=blue"),);
-    assert_eq!(parsed.window_status_last_style.as_deref(), Some("fg=green"),);
+    assert_eq!(
+        parsed.window_status_bell_style.as_deref(),
+        Some("bg=blue"),
+    );
+    assert_eq!(
+        parsed.window_status_last_style.as_deref(),
+        Some("fg=green"),
+    );
     let legacy: LegacyClientRenderOptions =
         serde_json::from_str(&buf).expect("legacy wire options");
     assert_eq!(legacy.wsa_style.as_deref(), Some("reverse"));
@@ -140,8 +142,10 @@ fn client_render_options_emit_pane_border_indicators_and_default() {
         Some("colour"),
     );
 
-    app.user_options
-        .insert("pane-border-indicators".to_string(), "arrows".to_string());
+    app.user_options.insert(
+        "pane-border-indicators".to_string(),
+        "arrows".to_string(),
+    );
     let mut arrows_buf = String::from("{\"layout\":{}}");
     append_client_render_options(&mut arrows_buf, &app).unwrap();
     let arrows_options: crate::render_state::ClientRenderOptions =
@@ -172,8 +176,8 @@ fn list_windows_json_carries_bell_activity_last_flags() {
     let mut app = mk_app();
     app.windows.push(mk_window("w0", 0));
     app.windows.push(mk_window("w1", 1));
-    app.active_idx = 1; // w1 is current
-    app.last_window_idx = 0; // w0 is the last-active window
+    app.active_idx = 1;        // w1 is current
+    app.last_window_idx = 0;   // w0 is the last-active window
     app.windows[0].activity_flag = true;
     app.windows[0].bell_flag = true;
 
@@ -184,10 +188,7 @@ fn list_windows_json_carries_bell_activity_last_flags() {
     // w0: not active, but bell + activity + last flags all set.
     assert_eq!(arr[0]["active"], false);
     assert_eq!(arr[0]["bell"], true, "bell flag not plumbed: {json}");
-    assert_eq!(
-        arr[0]["activity"], true,
-        "activity flag not plumbed: {json}"
-    );
+    assert_eq!(arr[0]["activity"], true, "activity flag not plumbed: {json}");
     assert_eq!(arr[0]["last"], true, "last flag not plumbed: {json}");
 
     // w1: active, and definitely not the last window.

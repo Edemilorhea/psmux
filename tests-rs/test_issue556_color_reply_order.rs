@@ -12,16 +12,8 @@ fn campbell() -> crate::types::HostColors {
 #[test]
 fn scheme_only_builds_scheme_reply_and_nothing_else() {
     let (scheme, osc) = build_color_replies(crate::types::COLOR_QUERY_SCHEME, &campbell());
-    assert_eq!(
-        scheme.as_deref(),
-        Some("\x1b[?997;1n"),
-        "campbell is dark → 997;1"
-    );
-    assert!(
-        osc.is_empty(),
-        "no OSC replies without OSC queries, got: {:?}",
-        osc
-    );
+    assert_eq!(scheme.as_deref(), Some("\x1b[?997;1n"), "campbell is dark → 997;1");
+    assert!(osc.is_empty(), "no OSC replies without OSC queries, got: {:?}", osc);
 }
 
 #[test]
@@ -50,20 +42,14 @@ fn burst_includes_fg_bg_and_full_palette_in_order() {
     let bg_at = osc.find("\x1b]11;").expect("bg present in burst");
     let p0_at = osc.find("\x1b]4;0;").expect("palette 0 present");
     let p15_at = osc.find("\x1b]4;15;").expect("palette 15 present");
-    assert!(
-        bg_at < p0_at && p0_at < p15_at,
-        "order: fg, bg, palette 0..15"
-    );
+    assert!(bg_at < p0_at && p0_at < p15_at, "order: fg, bg, palette 0..15");
 }
 
 #[test]
 fn non_burst_palette_query_adds_no_fg_bg() {
     let (_, osc) = build_color_replies(1 << 3, &campbell());
-    assert!(
-        !osc.contains("\x1b]10;") && !osc.contains("\x1b]11;"),
-        "no unsolicited fg/bg for a lone non-zero palette query, got: {:?}",
-        osc
-    );
+    assert!(!osc.contains("\x1b]10;") && !osc.contains("\x1b]11;"),
+        "no unsolicited fg/bg for a lone non-zero palette query, got: {:?}", osc);
 }
 
 #[test]

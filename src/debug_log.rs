@@ -30,8 +30,8 @@
 //!   with a banner per process; see [`open_shared_log`].
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Resolve the psmux data directory (`~/.psmux/`).
 fn psmux_dir() -> String {
@@ -56,6 +56,7 @@ pub(crate) enum LogMode {
     /// lines and the rest of the client's.
     Append,
 }
+
 /// Open a log file in the psmux data directory, creating the directory if needed.
 /// Returns `None` if the file cannot be created.
 fn open_log(filename: &str) -> Option<std::fs::File> {
@@ -97,12 +98,8 @@ pub(crate) fn open_log_in(dir: &str, filename: &str, mode: LogMode) -> Option<st
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).write(true);
     match mode {
-        LogMode::Truncate => {
-            opts.truncate(true);
-        }
-        LogMode::Append => {
-            opts.append(true);
-        }
+        LogMode::Truncate => { opts.truncate(true); }
+        LogMode::Append => { opts.append(true); }
     }
     opts.open(format!("{}/{}", dir, filename)).ok()
 }
@@ -117,9 +114,7 @@ fn env_enabled(var: &str) -> bool {
 /// Client debug log file, gated by `PSMUX_CLIENT_DEBUG=1`.
 /// Covers: frame receive, JSON parse, draw lifecycle, status bar rendering.
 static CLIENT_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_CLIENT_DEBUG") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_CLIENT_DEBUG") { return Mutex::new(None); }
     Mutex::new(open_log("client_debug.log"))
 });
 
@@ -150,13 +145,8 @@ pub fn client_log(component: &str, msg: &str) {
     }
     if let Ok(mut guard) = CLIENT_LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = writeln!(
-                f,
-                "[{}][{}] {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                component,
-                msg
-            );
+            let _ = writeln!(f, "[{}][{}] {}",
+                chrono::Local::now().format("%H:%M:%S%.3f"), component, msg);
             let _ = f.flush();
         }
     }
@@ -181,9 +171,7 @@ pub fn client_log_enabled() -> bool {
 ///
 /// Every line carries the pid, so interleaved clients stay tellable apart.
 static RECONNECT_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_CLIENT_DEBUG") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_CLIENT_DEBUG") { return Mutex::new(None); }
     let dir = psmux_dir();
     let _ = std::fs::create_dir_all(&dir);
     let f = std::fs::OpenOptions::new()
@@ -205,13 +193,8 @@ pub fn reconnect_log(msg: &str) {
     }
     if let Ok(mut guard) = RECONNECT_LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = writeln!(
-                f,
-                "[{}][reconnect][pid {}] {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                std::process::id(),
-                msg
-            );
+            let _ = writeln!(f, "[{}][reconnect][pid {}] {}",
+                chrono::Local::now().format("%H:%M:%S%.3f"), std::process::id(), msg);
             let _ = f.flush();
         }
     }
@@ -236,9 +219,7 @@ pub fn reconnect_log_enabled() -> bool {
 /// through the parser. Capped at 8 MB, which is far more than any interactive
 /// session needs and keeps a runaway `yes` loop from filling the disk.
 static PANE_RAW_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_PANE_RAW") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_PANE_RAW") { return Mutex::new(None); }
     Mutex::new(open_log("pane_raw.bin"))
 });
 
@@ -278,9 +259,7 @@ pub fn pane_raw_enabled() -> bool {
 /// Style/theme parsing debug log, gated by `PSMUX_STYLE_DEBUG=1`.
 /// Covers: inline style parsing, unclosed directives, color mapping.
 static STYLE_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_STYLE_DEBUG") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_STYLE_DEBUG") { return Mutex::new(None); }
     Mutex::new(open_log("style_debug.log"))
 });
 
@@ -294,11 +273,8 @@ pub fn style_log(component: &str, msg: &str) {
         if n == STYLE_LOG_CAP {
             if let Ok(mut guard) = STYLE_LOG.lock() {
                 if let Some(ref mut f) = *guard {
-                    let _ = writeln!(
-                        f,
-                        "[{}][log] --- log cap reached ---",
-                        chrono::Local::now().format("%H:%M:%S%.3f")
-                    );
+                    let _ = writeln!(f, "[{}][log] --- log cap reached ---",
+                        chrono::Local::now().format("%H:%M:%S%.3f"));
                     let _ = f.flush();
                 }
             }
@@ -307,13 +283,8 @@ pub fn style_log(component: &str, msg: &str) {
     }
     if let Ok(mut guard) = STYLE_LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = writeln!(
-                f,
-                "[{}][{}] {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                component,
-                msg
-            );
+            let _ = writeln!(f, "[{}][{}] {}",
+                chrono::Local::now().format("%H:%M:%S%.3f"), component, msg);
             let _ = f.flush();
         }
     }
@@ -334,9 +305,7 @@ pub fn style_log_enabled() -> bool {
 /// of one paste), so whichever opened it second used to truncate the other's
 /// lines away.  See [`open_shared_log`].
 static INPUT_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_INPUT_DEBUG") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_INPUT_DEBUG") { return Mutex::new(None); }
     Mutex::new(open_shared_log("input_debug.log"))
 });
 
@@ -350,11 +319,8 @@ pub fn input_log(component: &str, msg: &str) {
         if n == INPUT_LOG_CAP {
             if let Ok(mut guard) = INPUT_LOG.lock() {
                 if let Some(ref mut f) = *guard {
-                    let _ = writeln!(
-                        f,
-                        "[{}][log] --- log cap reached ---",
-                        chrono::Local::now().format("%H:%M:%S%.3f")
-                    );
+                    let _ = writeln!(f, "[{}][log] --- log cap reached ---",
+                        chrono::Local::now().format("%H:%M:%S%.3f"));
                     let _ = f.flush();
                 }
             }
@@ -363,13 +329,8 @@ pub fn input_log(component: &str, msg: &str) {
     }
     if let Ok(mut guard) = INPUT_LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = writeln!(
-                f,
-                "[{}][{}] {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                component,
-                msg
-            );
+            let _ = writeln!(f, "[{}][{}] {}",
+                chrono::Local::now().format("%H:%M:%S%.3f"), component, msg);
             let _ = f.flush();
         }
     }
@@ -385,9 +346,7 @@ pub fn input_log_enabled() -> bool {
 /// Server debug log, gated by `PSMUX_SERVER_DEBUG=1`.
 /// Traces active_idx changes, command dispatch, etc.
 static SERVER_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_SERVER_DEBUG") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_SERVER_DEBUG") { return Mutex::new(None); }
     Mutex::new(open_log("server_debug.log"))
 });
 
@@ -401,11 +360,8 @@ pub fn server_log(component: &str, msg: &str) {
         if n == SERVER_LOG_CAP {
             if let Ok(mut guard) = SERVER_LOG.lock() {
                 if let Some(ref mut f) = *guard {
-                    let _ = writeln!(
-                        f,
-                        "[{}][log] --- log cap reached ---",
-                        chrono::Local::now().format("%H:%M:%S%.3f")
-                    );
+                    let _ = writeln!(f, "[{}][log] --- log cap reached ---",
+                        chrono::Local::now().format("%H:%M:%S%.3f"));
                     let _ = f.flush();
                 }
             }
@@ -414,13 +370,8 @@ pub fn server_log(component: &str, msg: &str) {
     }
     if let Ok(mut guard) = SERVER_LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = writeln!(
-                f,
-                "[{}][{}] {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                component,
-                msg
-            );
+            let _ = writeln!(f, "[{}][{}] {}",
+                chrono::Local::now().format("%H:%M:%S%.3f"), component, msg);
             let _ = f.flush();
         }
     }
@@ -444,16 +395,10 @@ pub fn server_log_enabled() -> bool {
 /// invocation calls it at startup); truncating on open would clobber the
 /// log before it could be read.
 static SESSION_LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    if !env_enabled("PSMUX_SESSION_DEBUG") {
-        return Mutex::new(None);
-    }
+    if !env_enabled("PSMUX_SESSION_DEBUG") { return Mutex::new(None); }
     // Every short lived psmux CLI process runs the registry cleanup, so this
     // one has always appended; it is the same reason input_debug.log now does.
-    Mutex::new(open_log_in(
-        &psmux_dir(),
-        "session_debug.log",
-        LogMode::Append,
-    ))
+    Mutex::new(open_log_in(&psmux_dir(), "session_debug.log", LogMode::Append))
 });
 
 static SESSION_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -466,11 +411,8 @@ pub fn session_log(component: &str, msg: &str) {
         if n == SESSION_LOG_CAP {
             if let Ok(mut guard) = SESSION_LOG.lock() {
                 if let Some(ref mut f) = *guard {
-                    let _ = writeln!(
-                        f,
-                        "[{}][log] --- log cap reached ---",
-                        chrono::Local::now().format("%H:%M:%S%.3f")
-                    );
+                    let _ = writeln!(f, "[{}][log] --- log cap reached ---",
+                        chrono::Local::now().format("%H:%M:%S%.3f"));
                     let _ = f.flush();
                 }
             }
@@ -479,13 +421,8 @@ pub fn session_log(component: &str, msg: &str) {
     }
     if let Ok(mut guard) = SESSION_LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = writeln!(
-                f,
-                "[{}][{}] {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                component,
-                msg
-            );
+            let _ = writeln!(f, "[{}][{}] {}",
+                chrono::Local::now().format("%H:%M:%S%.3f"), component, msg);
             let _ = f.flush();
         }
     }
@@ -499,3 +436,4 @@ pub fn session_log_enabled() -> bool {
 #[cfg(test)]
 #[path = "../tests-rs/test_issue684_input_log_append.rs"]
 mod tests_issue684_input_log_append;
+

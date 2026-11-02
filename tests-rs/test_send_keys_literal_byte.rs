@@ -45,11 +45,7 @@ fn hex_codepoint_operands_stay_codepoints() {
     // `0xNN` is the iTerm2 encoding for typed characters and means a codepoint,
     // so it is UTF-8 encoded. This is the opposite of -H and must stay that way.
     let (_, bytes) = decode("send -t %1 0x4e2d").expect("must decode");
-    assert_eq!(
-        bytes,
-        vec![0xe4, 0xb8, 0xad],
-        "0x4e2d is 中, encoded as UTF-8"
-    );
+    assert_eq!(bytes, vec![0xe4, 0xb8, 0xad], "0x4e2d is 中, encoded as UTF-8");
 
     // Latin-1 range: a codepoint, not a byte.
     let (_, bytes) = decode("send -t %1 0xe9").expect("must decode");
@@ -74,8 +70,10 @@ fn coalescing_merges_mixed_encodings_into_one_write() {
         "send -lt %1 A".to_string(),
     ];
     let merged = coalesce_send_commands(parts);
-    assert_eq!(merged.len(), 1, "three sub-commands must merge into one");
+    assert_eq!(merged.len(), 3, "one write plus a reply placeholder per merged command (#799)");
     assert_eq!(merged[0], "send -H -t %1 1b 5b 41");
+    assert_eq!(merged[1], format!("{}send -t %1 0x5b", COALESCED_SEND_REPLY));
+    assert_eq!(merged[2], format!("{}send -lt %1 A", COALESCED_SEND_REPLY));
 }
 
 #[test]
@@ -112,11 +110,7 @@ fn non_send_commands_pass_through_untouched() {
     let merged = coalesce_send_commands(parts);
     assert_eq!(
         merged,
-        vec![
-            "send -H -t %1 41",
-            "refresh-client -C 80,25",
-            "send -H -t %1 42"
-        ],
+        vec!["send -H -t %1 41", "refresh-client -C 80,25", "send -H -t %1 42"],
         "an unrelated command between two sends must break the run and survive verbatim"
     );
 }

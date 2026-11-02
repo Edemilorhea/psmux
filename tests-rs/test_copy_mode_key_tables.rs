@@ -23,12 +23,7 @@ fn bind_copy_key(app: &mut AppState, table: &str, key: &str, cmd: &str) {
 #[test]
 fn vi_mode_keys_selects_the_copy_mode_vi_table() {
     let mut a = app_vi();
-    bind_copy_key(
-        &mut a,
-        "copy-mode-vi",
-        "y",
-        "send-keys -X copy-pipe-and-cancel \"clip.exe\"",
-    );
+    bind_copy_key(&mut a, "copy-mode-vi", "y", "send-keys -X copy-pipe-and-cancel \"clip.exe\"");
 
     let action = copy_mode_binding(&a, (KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(
@@ -85,12 +80,7 @@ fn shift_is_normalised_away_when_matching() {
 #[test]
 fn modified_keys_resolve() {
     let mut a = app_vi();
-    bind_copy_key(
-        &mut a,
-        "copy-mode-vi",
-        "C-v",
-        "send-keys -X rectangle-toggle",
-    );
+    bind_copy_key(&mut a, "copy-mode-vi", "C-v", "send-keys -X rectangle-toggle");
 
     assert!(
         copy_mode_binding(&a, (KeyCode::Char('v'), KeyModifiers::CONTROL)).is_some(),
@@ -107,18 +97,10 @@ fn send_keys_x_bindings_are_queued_with_their_arguments_intact() {
     let mut a = app_vi();
     let (tx, rx) = std::sync::mpsc::channel();
     a.control_tx = Some(tx);
-    bind_copy_key(
-        &mut a,
-        "copy-mode-vi",
-        "y",
-        "send-keys -X copy-pipe-and-cancel \"clip.exe\"",
-    );
+    bind_copy_key(&mut a, "copy-mode-vi", "y", "send-keys -X copy-pipe-and-cancel \"clip.exe\"");
 
     let action = copy_mode_binding(&a, (KeyCode::Char('y'), KeyModifiers::NONE)).unwrap();
-    assert!(
-        run_copy_mode_binding(&mut a, &action),
-        "binding should be handled"
-    );
+    assert!(run_copy_mode_binding(&mut a, &action), "binding should be handled");
 
     match rx.try_recv() {
         Ok(crate::types::CtrlReq::SendKeysX(cmd)) => {
@@ -199,18 +181,8 @@ fn without_a_control_sender_the_binding_declines_rather_than_swallowing() {
 fn the_reported_config_bindings_all_resolve() {
     let mut a = app_vi();
     bind_copy_key(&mut a, "copy-mode-vi", "v", "send-keys -X begin-selection");
-    bind_copy_key(
-        &mut a,
-        "copy-mode-vi",
-        "C-v",
-        "send-keys -X rectangle-toggle",
-    );
-    bind_copy_key(
-        &mut a,
-        "copy-mode-vi",
-        "y",
-        "send-keys -X copy-pipe-and-cancel \"clip.exe\"",
-    );
+    bind_copy_key(&mut a, "copy-mode-vi", "C-v", "send-keys -X rectangle-toggle");
+    bind_copy_key(&mut a, "copy-mode-vi", "y", "send-keys -X copy-pipe-and-cancel \"clip.exe\"");
     bind_copy_key(&mut a, "copy-mode-vi", "Escape", "send-keys -X cancel");
 
     for (code, mods, label) in [

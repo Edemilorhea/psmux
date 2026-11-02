@@ -34,6 +34,10 @@ fn key(suffix: &str) -> String {
 #[test]
 #[cfg(windows)]
 fn rekey_frees_the_old_name() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let old = key("old-a");
     let new = key("new-a");
 
@@ -57,6 +61,10 @@ fn rekey_frees_the_old_name() {
 #[test]
 #[cfg(windows)]
 fn rekey_guards_the_new_name() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let old = key("old-b");
     let new = key("new-b");
 
@@ -81,14 +89,14 @@ fn rekey_guards_the_new_name() {
 #[test]
 #[cfg(windows)]
 fn chained_renames_free_every_intermediate_name() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let names: Vec<String> = (0..4).map(|i| key(&format!("chain-{}", i))).collect();
 
     let mut guard = crate::platform::acquire_session_mutex(&names[0]);
-    assert!(
-        guard.is_some(),
-        "setup: should have acquired '{}'",
-        names[0]
-    );
+    assert!(guard.is_some(), "setup: should have acquired '{}'", names[0]);
     for n in &names[1..] {
         rekey_session_guard(&mut guard, n);
     }
@@ -111,15 +119,15 @@ fn chained_renames_free_every_intermediate_name() {
 #[test]
 #[cfg(windows)]
 fn rename_back_to_the_original_name_reacquires_it() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let original = key("round-orig");
     let temp = key("round-temp");
 
     let mut guard = crate::platform::acquire_session_mutex(&original);
-    assert!(
-        guard.is_some(),
-        "setup: should have acquired '{}'",
-        original
-    );
+    assert!(guard.is_some(), "setup: should have acquired '{}'", original);
 
     rekey_session_guard(&mut guard, &temp);
     rekey_session_guard(&mut guard, &original);
@@ -127,11 +135,7 @@ fn rename_back_to_the_original_name_reacquires_it() {
     // Release-then-acquire ordering matters here: acquiring first would have the
     // process contending with a name it already owns.
     assert!(guard.is_some(), "guard should be back on '{}'", original);
-    assert!(
-        !name_is_free(&original),
-        "'{}' must be guarded again",
-        original
-    );
+    assert!(!name_is_free(&original), "'{}' must be guarded again", original);
     assert!(name_is_free(&temp), "intermediate '{}' must be free", temp);
     drop(guard);
 }
@@ -139,6 +143,10 @@ fn rename_back_to_the_original_name_reacquires_it() {
 #[test]
 #[cfg(windows)]
 fn rekey_onto_the_same_name_keeps_it_guarded() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let name = key("same");
 
     let mut guard = crate::platform::acquire_session_mutex(&name);
@@ -146,10 +154,7 @@ fn rekey_onto_the_same_name_keeps_it_guarded() {
 
     rekey_session_guard(&mut guard, &name);
 
-    assert!(
-        guard.is_some(),
-        "re-keying onto the same name must not lose it"
-    );
+    assert!(guard.is_some(), "re-keying onto the same name must not lose it");
     assert!(!name_is_free(&name), "'{}' must still be guarded", name);
     drop(guard);
 }
@@ -157,6 +162,10 @@ fn rekey_onto_the_same_name_keeps_it_guarded() {
 #[test]
 #[cfg(windows)]
 fn warm_name_is_guarded_like_any_other_name() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let old = key("warm-old");
     // Namespaced warm base, so this test never contends with the real
     // `__warm__` server that may be running on this machine.
@@ -174,17 +183,17 @@ fn warm_name_is_guarded_like_any_other_name() {
     // live process behind, which is the unbounded-growth mechanism in #459.
     assert!(guard.is_some(), "warm name '{}' must be guarded", warm);
     assert!(!name_is_free(&warm), "'{}' must read as held", warm);
-    assert!(
-        name_is_free(&old),
-        "old name '{}' must still be released",
-        old
-    );
+    assert!(name_is_free(&old), "old name '{}' must still be released", old);
     drop(guard);
 }
 
 #[test]
 #[cfg(windows)]
 fn claiming_a_warm_server_guards_the_claimed_name() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let claimed = key("claimed");
 
     // A warm server reaches the claim holding the `__warm__` name (issue #459);
@@ -198,17 +207,17 @@ fn claiming_a_warm_server_guards_the_claimed_name() {
     assert!(name_is_free(&warm), "claim must release '{}'", warm);
 
     assert!(guard.is_some(), "claim should acquire '{}'", claimed);
-    assert!(
-        !name_is_free(&claimed),
-        "claimed name '{}' must be guarded",
-        claimed
-    );
+    assert!(!name_is_free(&claimed), "claimed name '{}' must be guarded", claimed);
     drop(guard);
 }
 
 #[test]
 #[cfg(windows)]
 fn rekey_onto_a_name_owned_elsewhere_runs_unguarded_instead_of_dying() {
+    // The mutex name carries a tag of the data directory, and other tests
+    // repoint PSMUX_DATA_DIR for a moment under this lock. Without it an
+    // acquire and its probe can run under two different tags.
+    let _env = crate::util::lock_test_env();
     let old = key("busy-old");
     let busy = key("busy-target");
 
@@ -233,11 +242,7 @@ fn rekey_onto_a_name_owned_elsewhere_runs_unguarded_instead_of_dying() {
     // The rename already happened, so a refused acquire must degrade to running
     // unguarded rather than take the session down.
     assert!(guard.is_none(), "must not claim a name a live owner holds");
-    assert!(
-        name_is_free(&old),
-        "old name '{}' must still be released",
-        old
-    );
+    assert!(name_is_free(&old), "old name '{}' must still be released", old);
 
     release_tx.send(()).unwrap();
     holder.join().unwrap();

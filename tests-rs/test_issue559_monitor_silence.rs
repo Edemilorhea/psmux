@@ -13,11 +13,7 @@ use super::*;
 
 fn make_window(name: &str, id: usize) -> crate::types::Window {
     crate::types::Window {
-        root: crate::types::Node::Split {
-            kind: crate::types::LayoutKind::Horizontal,
-            sizes: vec![],
-            children: vec![],
-        },
+        root: crate::types::Node::Split { kind: crate::types::LayoutKind::Horizontal, sizes: vec![], children: vec![] },
         active_path: vec![],
         name: name.to_string(),
         id,
@@ -85,7 +81,7 @@ fn detached_session_fires_silence_on_every_window() {
     app.attached_clients = 0; // detached
     app.active_idx = 0;
 
-    let hooks = check_window_activity(&mut app);
+    let hooks = check_window_activity(&mut app).hooks;
 
     assert!(
         app.windows[0].silence_flag,
@@ -138,16 +134,10 @@ fn monitor_silence_zero_means_off() {
     app.monitor_silence = 0; // default: disabled
     app.attached_clients = 0;
 
-    let hooks = check_window_activity(&mut app);
+    let hooks = check_window_activity(&mut app).hooks;
 
-    assert!(
-        !app.windows[0].silence_flag,
-        "monitor-silence 0 must never flag"
-    );
-    assert!(
-        !app.windows[1].silence_flag,
-        "monitor-silence 0 must never flag"
-    );
+    assert!(!app.windows[0].silence_flag, "monitor-silence 0 must never flag");
+    assert!(!app.windows[1].silence_flag, "monitor-silence 0 must never flag");
     assert!(!hooks.contains(&"alert-silence"));
 }
 
@@ -157,13 +147,10 @@ fn silence_flag_latches_and_hook_fires_once() {
     app.monitor_silence = 3;
     app.attached_clients = 0;
 
-    let first = check_window_activity(&mut app);
-    let second = check_window_activity(&mut app);
+    let first = check_window_activity(&mut app).hooks;
+    let second = check_window_activity(&mut app).hooks;
 
-    assert!(
-        app.windows[0].silence_flag,
-        "flag must stay set while silent"
-    );
+    assert!(app.windows[0].silence_flag, "flag must stay set while silent");
     assert!(first.contains(&"alert-silence"));
     assert!(
         !second.contains(&"alert-silence"),
@@ -179,10 +166,7 @@ fn new_output_resets_silence_flag() {
     app.active_idx = 0;
 
     check_window_activity(&mut app);
-    assert!(
-        app.windows[1].silence_flag,
-        "precondition: flag set while silent"
-    );
+    assert!(app.windows[1].silence_flag, "precondition: flag set while silent");
 
     // Simulate fresh output: perturb the version counter the detector hashes.
     app.windows[1].last_seen_version = app.windows[1].last_seen_version.wrapping_add(1);

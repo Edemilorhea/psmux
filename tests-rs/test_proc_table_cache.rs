@@ -161,7 +161,7 @@ fn a_very_old_entry_is_still_served_without_a_caller_walk() {
     {
         let mut g = PROC_TABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let ancient = std::time::Instant::now() - Duration::from_secs(600);
-        let table = std::sync::Arc::new(vec![(1u32, 0u32, "ancient.exe".to_string())]);
+        let table = std::sync::Arc::new(ProcSnapshot::from(vec![(1u32, 0u32, "ancient.exe".to_string())]));
         *g = Some((ancient, table));
     }
     let before = walks();
@@ -205,20 +205,30 @@ fn a_cold_cache_walks_inline() {
     // With nothing cached there is nothing to serve, so the caller must walk
     // rather than hand back an empty table and make every format expand to
     // nothing on the first frame.
+    //
+    // The cache is global, so a background refresh another test started can
+    // refill it between invalidate() and the call (CI saw 0 walks once): that
+    // call was warm, not cold. Retry until a call really starts cold. Every
+    // call, warm or cold, must hand back a full table.
     let _g = lock();
-    invalidate();
-    let before = walks();
-    let served = process_table(RENDER_PATH_TTL).expect("snapshot should succeed");
-    assert_eq!(
-        walks() - before,
-        1,
-        "a cold cache must be filled inline"
-    );
-    assert!(
-        served.len() > 10,
-        "the inline cold walk returned only {} entries",
-        served.len()
-    );
+    let mut cold_walked = false;
+    for _ in 0..20 {
+        invalidate();
+        let before = walks();
+        let served = process_table(RENDER_PATH_TTL).expect("snapshot should succeed");
+        let taken = walks() - before;
+        assert!(taken <= 1, "one lookup took {} walks", taken);
+        assert!(
+            served.len() > 10,
+            "a lookup after invalidate returned only {} entries",
+            served.len()
+        );
+        if taken == 1 {
+            cold_walked = true;
+            break;
+        }
+    }
+    assert!(cold_walked, "a cold cache must be filled inline");
 }
 
 #[test]
@@ -372,7 +382,7 @@ fn an_explicit_query_walks_inline_when_the_entry_expired() {
     {
         let mut g = PROC_TABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let ancient = std::time::Instant::now() - Duration::from_secs(600);
-        let table = std::sync::Arc::new(vec![(1u32, 0u32, "ancient.exe".to_string())]);
+        let table = std::sync::Arc::new(ProcSnapshot::from(vec![(1u32, 0u32, "ancient.exe".to_string())]));
         *g = Some((ancient, table));
     }
     let before = walks();
@@ -420,7 +430,7 @@ fn the_render_path_still_never_walks_on_the_caller() {
     {
         let mut g = PROC_TABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let ancient = std::time::Instant::now() - Duration::from_secs(600);
-        let table = std::sync::Arc::new(vec![(1u32, 0u32, "ancient.exe".to_string())]);
+        let table = std::sync::Arc::new(ProcSnapshot::from(vec![(1u32, 0u32, "ancient.exe".to_string())]));
         *g = Some((ancient, table));
     }
     let before = walks();
@@ -474,7 +484,7 @@ fn pane_current_command_query_route_sees_a_process_the_cache_does_not() {
     {
         let mut g = PROC_TABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let ancient = std::time::Instant::now() - Duration::from_secs(600);
-        let table = std::sync::Arc::new(vec![(root_pid, 0u32, "cmd.exe".to_string())]);
+        let table = std::sync::Arc::new(ProcSnapshot::from(vec![(root_pid, 0u32, "cmd.exe".to_string())]));
         *g = Some((ancient, table));
     }
     let stale = get_deepest_foreground_process_name(root_pid);

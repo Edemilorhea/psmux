@@ -78,18 +78,9 @@ fn append_mode_keeps_both_writers_and_leaves_no_hole() {
 
     let body = std::fs::read(&path).unwrap();
     let text = String::from_utf8_lossy(&body);
-    assert!(
-        text.contains("[client] event 0"),
-        "the client's first line survived"
-    );
-    assert!(
-        text.contains("[client] event 199"),
-        "the client's later lines survived"
-    );
-    assert!(
-        text.contains("[server] route=pipe"),
-        "the server's line is there too"
-    );
+    assert!(text.contains("[client] event 0"), "the client's first line survived");
+    assert!(text.contains("[client] event 199"), "the client's later lines survived");
+    assert!(text.contains("[server] route=pipe"), "the server's line is there too");
     assert!(
         text.contains("[client] event after the server wrote"),
         "the client can still write after the server opened the file"

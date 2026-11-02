@@ -78,11 +78,7 @@ fn a_second_warm_server_cannot_take_the_warm_name() {
     );
 
     drop(first);
-    assert!(
-        name_is_free(&warm),
-        "dropping the warm guard must free '{}'",
-        warm
-    );
+    assert!(name_is_free(&warm), "dropping the warm guard must free '{}'", warm);
 }
 
 #[test]
@@ -124,11 +120,7 @@ fn claiming_a_warm_frees_the_warm_name_for_its_replacement() {
     // with no warm server at all and every later open would be a cold start.
     rekey_session_guard(&mut guard, &claimed);
 
-    assert!(
-        guard.is_some(),
-        "claimed name '{}' must be guarded",
-        claimed
-    );
+    assert!(guard.is_some(), "claimed name '{}' must be guarded", claimed);
     assert!(
         name_is_free(&warm),
         "claim must release '{}' so the replacement warm can start",

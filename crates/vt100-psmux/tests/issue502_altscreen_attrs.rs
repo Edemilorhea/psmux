@@ -17,6 +17,7 @@ fn attrs_after(input: &[u8]) -> (vt100_psmux::Color, vt100_psmux::Color) {
         .expect("cell written");
     (cell.fgcolor(), cell.bgcolor())
 }
+
 #[test]
 fn alt_screen_exit_restores_background() {
     // green fg on default bg -> alt screen -> magenta fg+bg -> leave alt screen
@@ -63,3 +64,4 @@ fn alt_screen_exit_clears_bold_from_alt_screen() {
         "BUG #502: bold set inside the alternate screen leaked out"
     );
 }
+

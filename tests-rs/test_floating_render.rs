@@ -14,7 +14,7 @@ fn row_of(ch: char, n: usize) -> RowRunsJson {
     RowRunsJson {
         runs: (0..n).map(|_| CellRunJson {
             text: ch.to_string(), fg: String::new(), bg: String::new(),
-            flags: 0, width: 1, link: None, ul: 0, ulc: None,
+            flags: 0, width: 1, link: None, ul: 0, ulc: None, ol: false,
         }).collect(),
     }
 }
@@ -68,7 +68,7 @@ fn make_float(x: u16, y: u16, w: u16, h: u16, border: &str) -> FloatJson {
     // inner is (w-2) x (h-2), filled with 'Z'.
     let rows: Vec<RowRunsJson> = (0..h.saturating_sub(2)).map(|_| row_of('Z', (w.saturating_sub(2)) as usize)).collect();
     FloatJson {
-        x, y, w, h, border: border.to_string(), focused: true, title: String::new(), rows,
+        x, y, w, h, border: border.to_string(), focused: true, title: String::new(), rows, ..Default::default()
     }
 }
 
@@ -210,7 +210,7 @@ fn focused_float_leaves_tiled_content_with_inactive_window_style() {
         copy_cursor_col: None,
         content: Vec::new(),
         rows_v2: Vec::new(),
-        title: None,
+        title: None, copy_hl: Vec::new(), images: vec![],
     };
     let window_styles = WindowContentStyles {
         inactive: Some(Style::default().bg(Color::DarkGray)),

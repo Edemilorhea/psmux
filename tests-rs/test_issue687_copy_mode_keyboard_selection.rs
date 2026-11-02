@@ -65,7 +65,7 @@ fn open_pane_pty(
 ) -> (
     Box<dyn portable_pty::MasterPty>,
     Box<dyn portable_pty::Child + Send + Sync>,
-    Box<dyn std::io::Write + Send>,
+    Box<dyn crate::pane::PaneInputSink>,
 ) {
     let (master, writer) = crate::util::stub_pane_pty(portable_pty::PtySize {
         rows,
@@ -95,11 +95,12 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None, win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,
@@ -183,7 +184,7 @@ fn visible_lines(app: &AppState, first: u16, last: u16) -> String {
 }
 
 fn yanked(app: &AppState) -> String {
-    app.paste_buffers.first().cloned().unwrap_or_default()
+    app.paste_top().unwrap_or_default().to_string()
 }
 
 // The reported defect.
@@ -203,7 +204,7 @@ fn a_line_selection_after_scrolling_yanks_the_lines_it_painted() {
         assert_eq!(end, start + 2, "scroll={scroll}: two j presses move two rows");
 
         let want = visible_lines(&app, start, end);
-        crate::input::send_key_to_active(&mut app, "enter", false).unwrap();
+        crate::input::send_key_to_active(&mut app, "enter").unwrap();
         assert_eq!(yanked(&app), want,
             "scroll={scroll}: the yank must be the three rows under the selection");
         assert_eq!(yanked(&app).lines().count(), 3,
@@ -225,7 +226,7 @@ fn the_selected_lines_are_the_ones_the_numbers_say() {
     crate::input::send_text_to_active(&mut app, "j").unwrap();
     crate::input::send_text_to_active(&mut app, "j").unwrap();
     let want = visible_lines(&app, start, end);
-    crate::input::send_key_to_active(&mut app, "enter", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "enter").unwrap();
     assert_eq!(yanked(&app), want);
 }
 
@@ -234,7 +235,8 @@ fn a_character_selection_after_scrolling_yanks_what_it_painted() {
     let mut app = copy_app();
     scroll_copy_up(&mut app, 4);
     let start = app.copy_pos.expect("a cursor").0;
-    crate::input::send_text_to_active(&mut app, "v").unwrap();
+    // Space is begin-selection in copy-mode-vi; v is rectangle-toggle (#694).
+    crate::input::send_text_to_active(&mut app, " ").unwrap();
     crate::input::send_text_to_active(&mut app, "j").unwrap();
     let end = app.copy_pos.expect("a cursor").0;
 
@@ -242,7 +244,7 @@ fn a_character_selection_after_scrolling_yanks_what_it_painted() {
     // the first row entire, then one cell of the second.
     let want = format!("{}\n{}", visible_row(&app, start),
         visible_row(&app, end).chars().next().map(String::from).unwrap_or_default());
-    crate::input::send_key_to_active(&mut app, "enter", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "enter").unwrap();
     assert_eq!(yanked(&app), want);
 }
 
@@ -263,7 +265,7 @@ fn a_fresh_copy_mode_session_does_not_inherit_a_pinned_endpoint() {
     crate::input::send_text_to_active(&mut app, "V").unwrap();
     crate::input::send_text_to_active(&mut app, "j").unwrap();
     let want = visible_lines(&app, start, start + 1);
-    crate::input::send_key_to_active(&mut app, "enter", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "enter").unwrap();
     assert_eq!(yanked(&app), want);
 }
 
@@ -302,7 +304,7 @@ fn the_live_frame_and_the_yank_agree_on_a_keyboard_selection() {
         "and ends two rows below, where the cursor is");
 
     let want = visible_lines(&app, start, start + 2);
-    crate::input::send_key_to_active(&mut app, "enter", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "enter").unwrap();
     assert_eq!(yanked(&app), want, "the yank must be the rows the frame painted");
 }
 

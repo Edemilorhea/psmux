@@ -32,17 +32,17 @@ const FILL: usize = 200;
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
+impl crate::pane::PaneInputSink for Captured {}
+
 impl std::io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-fn make_pane(writer: Box<dyn std::io::Write + Send>) -> crate::types::Pane {
+fn make_pane(writer: Box<dyn crate::pane::PaneInputSink>) -> crate::types::Pane {
     let (master, _sink) = crate::util::stub_pane_pty(portable_pty::PtySize {
         rows: ROWS,
         cols: COLS,
@@ -72,12 +72,12 @@ fn make_pane(writer: Box<dyn std::io::Write + Send>) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None,
-        win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,
@@ -85,8 +85,7 @@ fn make_pane(writer: Box<dyn std::io::Write + Send>) -> crate::types::Pane {
         bell_pending: Arc::new(AtomicBool::new(false)),
         cpr_pending: Arc::new(AtomicBool::new(false)),
         color_query_pending: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        copy_state: None,
-        live_term: None,
+        copy_state: None, live_term: None,
         pane_style: None,
         pane_options: Default::default(),
         squelch_until: None,
@@ -166,18 +165,15 @@ fn list_keys(app: &mut AppState) -> Vec<String> {
 fn list_keys_prints_the_built_in_copy_mode_vi_keys() {
     let mut app = plain_app("vi", Captured::default());
     let lines = list_keys(&mut app);
-    let vi: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.starts_with("bind-key -T copy-mode-vi "))
-        .collect();
+    let vi: Vec<&String> = lines.iter().filter(|l| l.starts_with("bind-key -T copy-mode-vi ")).collect();
     // tmux lists 87; psmux lists the keys its built-in copy mode handles.
     assert!(vi.len() >= 50, "copy-mode-vi lists {} lines", vi.len());
     for want in [
-        "bind-key -T copy-mode-vi v send-keys -X begin-selection",
+        "bind-key -T copy-mode-vi v send-keys -X rectangle-toggle",
         "bind-key -T copy-mode-vi g send-keys -X history-top",
         "bind-key -T copy-mode-vi C-v send-keys -X rectangle-toggle",
         "bind-key -T copy-mode-vi C-e send-keys -X scroll-down",
-        "bind-key -T copy-mode-vi Escape send-keys -X cancel",
+        "bind-key -T copy-mode-vi Escape send-keys -X clear-selection",
     ] {
         assert!(lines.iter().any(|l| l == want), "missing: {want}");
     }
@@ -199,44 +195,22 @@ fn list_keys_prints_the_emacs_copy_mode_table_with_its_own_meanings() {
     // are not listed there.
     for absent in ["g", "G", "J", "K", "C-y"] {
         let prefix = format!("bind-key -T copy-mode {absent} ");
-        assert!(
-            !lines.iter().any(|l| l.starts_with(&prefix)),
-            "copy-mode must not list {absent}"
-        );
+        assert!(!lines.iter().any(|l| l.starts_with(&prefix)), "copy-mode must not list {absent}");
     }
 }
 
 #[test]
 fn a_rebind_replaces_the_listed_default_and_an_unbind_removes_it() {
     let mut app = plain_app("vi", Captured::default());
-    crate::config::parse_config_line(
-        &mut app,
-        "bind -T copy-mode-vi y send-keys -X copy-selection",
-    );
+    crate::config::parse_config_line(&mut app, "bind -T copy-mode-vi y send-keys -X copy-selection");
     crate::config::parse_config_line(&mut app, "unbind -T copy-mode-vi v");
     let lines = list_keys(&mut app);
-    let y: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.starts_with("bind-key -T copy-mode-vi y "))
-        .collect();
+    let y: Vec<&String> = lines.iter().filter(|l| l.starts_with("bind-key -T copy-mode-vi y ")).collect();
     assert_eq!(y.len(), 1, "y listed {} times: {:?}", y.len(), y);
-    assert!(
-        y[0].ends_with("send-keys -X copy-selection"),
-        "y shows {}",
-        y[0]
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|l| l.starts_with("bind-key -T copy-mode-vi v ")),
-        "unbound v still listed"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "bind-key -T copy-mode-vi V send-keys -X select-line"),
-        "the other defaults stay listed"
-    );
+    assert!(y[0].ends_with("send-keys -X copy-selection"), "y shows {}", y[0]);
+    assert!(!lines.iter().any(|l| l.starts_with("bind-key -T copy-mode-vi v ")), "unbound v still listed");
+    assert!(lines.iter().any(|l| l == "bind-key -T copy-mode-vi V send-keys -X select-line"),
+        "the other defaults stay listed");
 }
 
 // ══════════════ 1b. an unbound built-in key does nothing ══════════════
@@ -246,30 +220,21 @@ fn an_unbound_built_in_character_key_does_nothing() {
     let mut app = copy_app("vi");
     crate::config::parse_config_line(&mut app, "unbind -T copy-mode-vi V");
     handle_copy_mode_char(&mut app, 'V').unwrap();
-    assert!(
-        app.copy_anchor.is_none(),
-        "unbound V still began a selection (tmux: no binding, no action)"
-    );
+    assert!(app.copy_anchor.is_none(), "unbound V still began a selection (tmux: no binding, no action)");
     // A key that is still bound keeps working.
-    handle_copy_mode_char(&mut app, 'v').unwrap();
-    assert!(
-        app.copy_anchor.is_some(),
-        "v is still bound and must select"
-    );
+    handle_copy_mode_char(&mut app, ' ').unwrap();
+    assert!(app.copy_anchor.is_some(), "Space is still bound and must select");
 }
 
 #[test]
 fn an_unbound_built_in_named_key_does_nothing() {
     let mut bound = copy_app("vi");
-    send_key_to_active(&mut bound, "C-b", false).unwrap();
-    assert!(
-        bound.copy_scroll_offset > 0,
-        "control: C-b pages up while bound"
-    );
+    send_key_to_active(&mut bound, "C-b").unwrap();
+    assert!(bound.copy_scroll_offset > 0, "control: C-b pages up while bound");
 
     let mut app = copy_app("vi");
     crate::config::parse_config_line(&mut app, "unbind -T copy-mode-vi C-b");
-    send_key_to_active(&mut app, "C-b", false).unwrap();
+    send_key_to_active(&mut app, "C-b").unwrap();
     assert_eq!(app.copy_scroll_offset, 0, "unbound C-b still paged up");
 }
 
@@ -278,11 +243,7 @@ fn unbind_all_in_a_copy_table_takes_every_built_in_key() {
     let mut app = copy_app("vi");
     crate::config::parse_config_line(&mut app, "unbind -a -T copy-mode-vi");
     handle_copy_mode_char(&mut app, 'k').unwrap();
-    assert_eq!(
-        app.copy_pos,
-        Some((ROWS - 1, 8)),
-        "k moved the cursor after unbind -a -T copy-mode-vi"
-    );
+    assert_eq!(app.copy_pos, Some((ROWS - 1, 8)), "k moved the cursor after unbind -a -T copy-mode-vi");
     let mut lines = list_keys(&mut app);
     lines.retain(|l| l.starts_with("bind-key -T copy-mode-vi "));
     assert!(lines.is_empty(), "copy-mode-vi still lists {:?}", lines);
@@ -293,10 +254,7 @@ fn unbind_of_the_other_table_leaves_the_active_one_alone() {
     let mut app = copy_app("vi");
     crate::config::parse_config_line(&mut app, "unbind -T copy-mode V");
     handle_copy_mode_char(&mut app, 'V').unwrap();
-    assert!(
-        app.copy_anchor.is_some(),
-        "unbinding copy-mode V must not touch copy-mode-vi V"
-    );
+    assert!(app.copy_anchor.is_some(), "unbinding copy-mode V must not touch copy-mode-vi V");
 }
 
 #[test]
@@ -306,10 +264,7 @@ fn unbind_all_without_a_table_keeps_copy_mode_usable() {
     let mut app = copy_app("vi");
     crate::config::parse_config_line(&mut app, "unbind -a");
     handle_copy_mode_char(&mut app, 'V').unwrap();
-    assert!(
-        app.copy_anchor.is_some(),
-        "copy mode lost V after a plain unbind -a"
-    );
+    assert!(app.copy_anchor.is_some(), "copy mode lost V after a plain unbind -a");
 }
 
 #[test]
@@ -327,22 +282,14 @@ fn source_file_reload_restores_unbound_built_in_keys() {
 fn vi_g_parks_the_cursor_on_the_first_cell_of_history() {
     let mut app = copy_app("vi");
     handle_copy_mode_char(&mut app, 'g').unwrap();
-    assert_eq!(
-        app.copy_scroll_offset,
-        history(&app),
-        "g reaches the top of history"
-    );
-    assert_eq!(
-        app.copy_pos,
-        Some((0, 0)),
-        "tmux window_copy_cmd_history_top sets cy = cx = 0"
-    );
+    assert_eq!(app.copy_scroll_offset, history(&app), "g reaches the top of history");
+    assert_eq!(app.copy_pos, Some((0, 0)), "tmux window_copy_cmd_history_top sets cy = cx = 0");
 }
 
 #[test]
 fn emacs_m_less_than_parks_the_cursor_on_the_first_cell_of_history() {
     let mut app = copy_app("emacs");
-    send_key_to_active(&mut app, "M-<", false).unwrap();
+    send_key_to_active(&mut app, "M-<").unwrap();
     assert_eq!(app.copy_scroll_offset, history(&app));
     assert_eq!(app.copy_pos, Some((0, 0)));
 }
@@ -357,10 +304,7 @@ fn a_clustered_hu_root_binding_is_skipped_like_plain_u() {
     crate::config::parse_config_line(&mut app, "bind -n F5 copy-mode -Hu");
     handle_key(&mut app, KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)).unwrap();
     let bytes = out.0.lock().unwrap().clone();
-    assert!(
-        matches!(app.mode, Mode::Passthrough),
-        "no copy mode with the option off"
-    );
+    assert!(matches!(app.mode, Mode::Passthrough), "no copy mode with the option off");
     assert!(
         !bytes.windows(4).any(|w| w == b"\x1b[5~"),
         "F5 reached the pane as PageUp: the binding ran instead of being skipped ({:?})",
@@ -372,14 +316,16 @@ fn a_clustered_hu_root_binding_is_skipped_like_plain_u() {
 // ══════════════ 6. copy-mode from a sourced file ══════════════
 
 #[test]
-fn source_file_runs_a_copy_mode_line() {
+fn source_file_hands_a_copy_mode_line_to_its_job() {
+    // The source job (issue #842) runs the line through the dispatcher, which
+    // enters copy mode; tests/test_copy_mode_parity.ps1 checks that end to end.
     let mut app = plain_app("emacs", Captured::default());
     let path = std::env::temp_dir().join(format!("psmux_cpparity_{}.conf", std::process::id()));
     std::fs::write(&path, "copy-mode\n").unwrap();
-    crate::config::source_file(&mut app, path.to_str().unwrap());
+    let lines = crate::config::source_runtime(&mut app, path.to_str().unwrap()).lines;
     let _ = std::fs::remove_file(&path);
     assert!(
-        matches!(app.mode, Mode::CopyMode),
-        "source-file on a `copy-mode` line must enter copy mode"
+        matches!(lines.as_slice(), [l] if matches!(&l.kind, crate::types::DeferredKind::Command(c) if c == "copy-mode")),
+        "source-file must keep a `copy-mode` line for its job"
     );
 }

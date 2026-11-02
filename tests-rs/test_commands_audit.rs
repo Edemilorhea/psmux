@@ -472,12 +472,17 @@ fn suspendc_alias_shows_not_available() {
 // ════════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn choose_client_shows_single_client_message() {
+fn choose_client_lists_the_attached_clients() {
+    // psmux takes several clients, so the old "single-client model" status
+    // line was wrong (discussion #776); the client list is shown instead, as
+    // the wire path does.
     let mut app = mock_app_with_window();
+    app.register_client(1, false);
     execute_command_string(&mut app, "choose-client").unwrap();
-    let msg = extract_status_message(&app);
-    assert!(msg.contains("single-client") || msg.contains("only client"),
-        "choose-client should show single-client feedback, got: {}", msg);
+    let (cmd, out) = extract_popup(&app);
+    assert_eq!(cmd, "choose-client");
+    assert!(out.contains("/dev/pts/1:"), "choose-client should list the client, got: {}", out);
+    assert!(app.status_message.as_ref().map_or(true, |m| !m.0.contains("single-client")));
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -523,13 +528,21 @@ fn refresh_alias_works() {
 #[test]
 fn server_info_shows_popup_with_version_and_session() {
     let mut app = mock_app_with_window();
+    // tmux's default alias makes `server-info` run `show-messages -JT`
+    // (command_alias_defaults_expand_info below).
     app.session_name = "my_sess".to_string();
     execute_command_string(&mut app, "server-info").unwrap();
     let (cmd, out) = extract_popup(&app);
-    assert_eq!(cmd, "server-info");
-    assert!(out.contains("psmux"), "should contain 'psmux'");
-    assert!(out.contains("my_sess"), "should contain session name");
-    assert!(out.contains("Windows:"), "should contain window count");
+    assert_eq!(cmd, "show-messages");
+    // The same six lines the server sends the CLI and control mode.
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 6, "{:?}", lines);
+    assert_eq!(lines[0], format!("psmux {} (Windows)", crate::types::VERSION));
+    assert_eq!(lines[1], format!("pid: {}", std::process::id()));
+    assert_eq!(lines[2], "session: my_sess");
+    assert_eq!(lines[3], format!("windows: {}", app.windows.len()));
+    assert!(lines[4].starts_with("uptime: ") && lines[4].ends_with('s'), "{}", lines[4]);
+    assert!(lines[5].starts_with("socket: "), "{}", lines[5]);
 }
 
 #[test]
@@ -537,20 +550,48 @@ fn info_alias_works() {
     let mut app = mock_app_with_window();
     execute_command_string(&mut app, "info").unwrap();
     let (cmd, _) = extract_popup(&app);
-    assert_eq!(cmd, "server-info");
+    assert_eq!(cmd, "show-messages");
+    // info is an alias, no command of its own: with the array emptied, as a
+    // tmux config can, it runs nothing.
+    let mut app = mock_app_with_window();
+    crate::command_alias::write(&app.command_aliases).set("command-alias", "", false).unwrap();
+    execute_command_string(&mut app, "info").unwrap();
+    assert!(!matches!(app.mode, Mode::PopupMode { .. }));
+}
+
+#[test]
+fn command_alias_defaults_expand_info() {
+    // tmux's default command-alias (options-table.c:301-306): info and
+    // server-info are `show-messages -JT`.
+    let app = mock_app_with_window();
+    let aliases = crate::command_alias::read(&app.command_aliases);
+    for name in ["info", "server-info"] {
+        assert_eq!(
+            aliases.expand(&[name.to_string()]),
+            Some(vec![vec!["show-messages".to_string(), "-JT".to_string()]]),
+            "{}",
+            name
+        );
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-//  show-messages: shows popup
+//  show-messages: the server-info text, whatever -J, -T and -t say
 // ════════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn show_messages_shows_popup() {
-    let mut app = mock_app_with_window();
-    execute_command_string(&mut app, "show-messages").unwrap();
-    let (cmd, out) = extract_popup(&app);
-    assert_eq!(cmd, "show-messages");
-    assert!(out.contains("no messages"), "empty messages log should show feedback");
+fn show_messages_shows_the_server_info_text() {
+    // tmux's default aliases make info and server-info `show-messages -JT`.
+    // psmux has no message log, so every form prints what info prints.
+    for line in ["show-messages", "show-messages -J", "show-messages -T", "show-messages -JT", "show-messages -t /dev/pts/0"] {
+        let mut app = mock_app_with_window();
+        app.session_name = "my_sess".to_string();
+        execute_command_string(&mut app, line).unwrap();
+        let (cmd, out) = extract_popup(&app);
+        assert_eq!(cmd, "show-messages", "{}", line);
+        assert_eq!(out.lines().next(), Some(format!("psmux {} (Windows)", crate::types::VERSION).as_str()), "{}", line);
+        assert!(out.contains("\nsession: my_sess\n"), "{}: {}", line, out);
+    }
 }
 
 #[test]
@@ -983,7 +1024,7 @@ fn every_command_does_not_panic_embedded_mode() {
     ];
     for cmd in &safe_commands {
         let mut app = mock_app_with_windows(&["test1", "test2"]);
-        app.paste_buffers.push("buffer_data".to_string());
+        app.paste_add("buffer_data".to_string());
         let result = execute_command_string(&mut app, cmd);
         assert!(result.is_ok(), "command '{}' panicked or returned error: {:?}", cmd, result);
         // Some of these start a real shell; end it before the state drops.

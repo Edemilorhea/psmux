@@ -80,6 +80,33 @@ After creating 11 windows and splitting the first window into 5 panes (16 panes 
 
 Per pane the server adds three threads (ConPTY reader, VT parser, write queue) and the scrollback grid, which is `history-limit` rows times the pane width. With the default history the server's private memory grows by well under a megabyte per pane. The shells dominate: 16 panes of pwsh is about 1.5 GB of working set, and a tab of the same shell in any other terminal costs the same, because it is the shell's memory, not the terminal's. For a one pane session measured side by side with Windows Terminal, WezTerm and Alacritty on the same machine, see [Measured against the terminals on your machine](#measured-against-the-terminals-on-your-machine) below. Use `cmd`, `nu`, or `pwsh -NoProfile` for panes that only need to run one command (see [Multi-Shell](multi-shell.md)).
 
+## Attached client memory under stalled output
+
+If the terminal stops accepting output (a console selection, a stalled SSH
+pipe), the attached client keeps reading from the server but keeps only the
+newest frame: a frame that arrives behind a frame still waiting to be drawn
+replaces it, the same thing the render loop does with a backlog. Directives
+such as detach and session switch keep their order. Memory stays at one frame,
+the server keeps counting the client as attached however long the stall lasts,
+and the screen is redrawn from current state when the terminal catches up,
+which is how tmux treats a tty that cannot keep up. This is separate from pane
+scrollback storage.
+
+On Windows, the isolated regression compares responsive and blocked terminal
+output, checks private committed memory stays below 16 MiB with 13.7 KB frames,
+then resumes output and verifies clean server-directed detach:
+
+```powershell
+python tests\test_client_frame_backpressure.py --exe target\release\tmux.exe
+$env:PSMUX_TEST_EXE = "$PWD\target\release\psmux.exe"; .\tests\test_issue882_client_output_stall.ps1
+```
+
+The Python test uses its own data directory and namespace with a synthetic
+loopback server and never starts a pane. The PowerShell test runs a real server
+in its own data directory and `-L` namespace, floods a pane, leaves the client's
+output unread past the server's 5 second write timeout, and checks memory,
+`list-clients`, `destroy-unattached` and a clean detach.
+
 ## The extreme scale harness
 
 `tests/test_extreme_perf.ps1` is the repository's stress benchmark. It creates 100 sequential windows, 50 windows in a burst, splits one window until psmux refuses, builds a 20 windows by 5 splits mixed session, and then measures command round trips and `dump-state` serialisation with 100 panes alive. It writes a JSON summary with these fields:

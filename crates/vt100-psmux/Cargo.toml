@@ -58,6 +58,10 @@ name = "issue534_shrink_wide_erase"
 path = "tests/issue534_shrink_wide_erase.rs"
 
 [[test]]
+name = "soft_hyphen_width"
+path = "tests/soft_hyphen_width.rs"
+
+[[test]]
 name = "issue502_altscreen_attrs"
 path = "tests/issue502_altscreen_attrs.rs"
 
@@ -80,6 +84,26 @@ path = "tests/issue641_scrollback_compaction.rs"
 [[test]]
 name = "issue685_osc4_palette"
 path = "tests/issue685_osc4_palette.rs"
+
+[[test]]
+name = "issue749_emoji_clusters"
+path = "tests/issue749_emoji_clusters.rs"
+
+[[test]]
+name = "program_status"
+path = "tests/program_status.rs"
+
+[[test]]
+name = "query_detector"
+path = "tests/query_detector.rs"
+
+[[test]]
+name = "issue919_input_buffer_size"
+path = "tests/issue919_input_buffer_size.rs"
+
+[[test]]
+name = "issue962_sgr_bold_dim_overline"
+path = "tests/issue962_sgr_bold_dim_overline.rs"
 
 [dependencies.itoa]
 version = "1.0.18"
@@ -105,7 +129,10 @@ version = "1.0.229"
 features = ["derive"]
 
 [dev-dependencies.serde_json]
-version = "1.0.151"
+version = "1.0.154"
 
 [dev-dependencies.terminal_size]
 version = "0.4.4"
+
+
+

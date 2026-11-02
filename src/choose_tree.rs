@@ -69,6 +69,8 @@
 
 use std::collections::HashSet;
 
+use crossterm::event::{KeyCode, KeyModifiers};
+
 /// What a row in the flat chooser list represents. psmux stores rows as
 /// `(is_win, win_id, pane_id, label, session)`, where a session header is
 /// `is_win == true` with `win_id == usize::MAX`.
@@ -106,6 +108,160 @@ pub fn depth(kind: RowKind) -> usize {
 pub fn parent_of(kinds: &[RowKind], idx: usize) -> Option<usize> {
     let want = depth(*kinds.get(idx)?).checked_sub(1)?;
     (0..idx).rev().find(|&i| depth(kinds[i]) == want)
+}
+
+/// Which of the two client choosers a choose-tree command opens: the tree
+/// prefix+w opens, or the session list prefix+s opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChooserKind {
+    Tree,
+    Session,
+}
+
+impl ChooserKind {
+    /// The directive the server sends to open this chooser on a client.
+    pub fn directive(self) -> &'static str {
+        match self {
+            ChooserKind::Tree => "CHOOSE-TREE",
+            ChooserKind::Session => "CHOOSE-SESSION",
+        }
+    }
+
+    /// The chooser a directive line names, if it names one.
+    pub fn from_directive(line: &str) -> Option<ChooserKind> {
+        parse_directive(line).map(|(kind, _)| kind)
+    }
+}
+
+/// The line that opens `kind` on a client, carrying the choose-tree template
+/// when there is one. The template goes as a JSON string after a space, so a
+/// newline or any quote in it cannot end the line or be misread.
+pub fn directive_line(kind: ChooserKind, template: Option<&str>) -> String {
+    match template {
+        Some(t) => format!(
+            "{} {}",
+            kind.directive(),
+            serde_json::to_string(t).unwrap_or_else(|_| "\"\"".to_string())
+        ),
+        None => kind.directive().to_string(),
+    }
+}
+
+/// The chooser and template a directive line carries, the reverse of
+/// [`directive_line`].
+pub fn parse_directive(line: &str) -> Option<(ChooserKind, Option<String>)> {
+    let (head, rest) = match line.split_once(' ') {
+        Some((h, r)) => (h, Some(r)),
+        None => (line, None),
+    };
+    let kind = match head {
+        "CHOOSE-TREE" => ChooserKind::Tree,
+        "CHOOSE-SESSION" => ChooserKind::Session,
+        _ => return None,
+    };
+    match rest {
+        None => Some((kind, None)),
+        Some(json) => serde_json::from_str::<String>(json).ok().map(|t| (kind, Some(t))),
+    }
+}
+
+/// The template argument of `choose-tree [flags] [template]` (and of the
+/// choose-window and choose-session aliases), as tmux's window_tree_init
+/// reads it: `args_string(args, 0)`, the first word after the flags, or
+/// `None` when there is none and the chooser keeps its own action
+/// (`WINDOW_TREE_DEFAULT_COMMAND`, `switch-client -Zt '%%'`). An empty
+/// template is kept: tmux then runs nothing on Enter.
+pub fn chooser_template<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    let flags = crate::cli::expand_flag_clusters("choose-tree", args);
+    let mut i = 0;
+    while i < flags.len() {
+        let f = flags[i].as_str();
+        if f == "--" {
+            i += 1;
+            break;
+        }
+        let mut chars = f.chars();
+        if chars.next() != Some('-') {
+            break;
+        }
+        let Some(c) = chars.next() else { break };
+        if chars.next().is_some() {
+            break;
+        }
+        if crate::cli::flag_takes_value("choose-tree", c) {
+            i += 1;
+        }
+        i += 1;
+    }
+    flags.get(i).cloned()
+}
+
+/// tmux window_tree_get_target for a session row: `=name:`.
+pub fn session_row_target(session: &str) -> String {
+    format!("={}:", session)
+}
+
+/// tmux window_tree_get_target for a window row: `=name:index.`.
+pub fn window_row_target(session: &str, index: usize) -> String {
+    format!("={}:{}.", session, index)
+}
+
+/// tmux window_tree_get_target for a pane row: `=name:index.%id`.
+pub fn pane_row_target(session: &str, index: usize, pane_id: usize) -> String {
+    format!("={}:{}.%{}", session, index, pane_id)
+}
+
+/// The command a choose-tree template runs for a row, tmux's
+/// mode_tree_run_command: `cmd_template_replace(template, target, 1)`, so the
+/// first `%%` and every `%1` become the row's target. tmux escapes a `'` in
+/// the target for `%%` (cmd.c, `quote == SQ`), so a session called `it's`
+/// still fits in `'%%'`; [`crate::copy_prompt::template_replace`] does the
+/// same inside single quotes, in the spelling psmux's parser reads.
+pub fn template_command(template: &str, target: &str) -> String {
+    crate::copy_prompt::template_replace(template, target, 1)
+}
+
+/// The chooser `name args...` opens. tmux's window_tree_init (window-tree.c)
+/// lets `-s` win over `-w`:
+///
+/// ```text
+/// if (args_has(args, 's'))
+///         data->type = WINDOW_TREE_SESSION;
+/// else if (args_has(args, 'w'))
+///         data->type = WINDOW_TREE_WINDOW;
+/// ```
+///
+/// `args` are choose-tree's own. choose-window and choose-session reach it
+/// through tmux's default command aliases (`choose-tree -w`, `choose-tree -s`),
+/// which append the caller's words, so `choose-window -s` is
+/// `choose-tree -w -s` and opens the sessions. The flags are split as
+/// `args_parse` splits them, so `-Zs` and `-sZ` both carry `-s` and the value
+/// of `-F '#{s}'` is not read as a flag.
+pub fn chooser_kind<S: AsRef<str>>(args: &[S]) -> ChooserKind {
+    let flags = crate::cli::expand_flag_clusters("choose-tree", args);
+    let mut i = 0;
+    while i < flags.len() {
+        let f = flags[i].as_str();
+        if f == "--" {
+            break;
+        }
+        let mut chars = f.chars();
+        if chars.next() != Some('-') {
+            break;
+        }
+        let Some(c) = chars.next() else { break };
+        if chars.next().is_some() {
+            break;
+        }
+        if c == 's' {
+            return ChooserKind::Session;
+        }
+        if crate::cli::flag_takes_value("choose-tree", c) {
+            i += 1;
+        }
+        i += 1;
+    }
+    ChooserKind::Tree
 }
 
 /// tmux `window_tree_build_window` under `choose-tree -w`: every window row
@@ -278,6 +434,88 @@ pub fn has_children(kinds: &[RowKind], idx: usize) -> bool {
     matches!(kinds.get(idx + 1), Some(next) if depth(*next) > d)
 }
 
+/// tmux `mode_tree_key`, `KEYC_PPAGE` / `C-b` (mode-tree.c:1318-1325 in 3.7b):
+///
+/// ```text
+/// for (i = 0; i < mtd->height; i++) {
+///         if (mtd->current == 0)
+///                 break;
+///         mode_tree_up(mtd, 1);
+/// }
+/// ```
+///
+/// A page is the height of the list as drawn, not a fixed count, so a tall
+/// chooser pages further than a short one (discussion #776).
+pub fn page_up(current: usize, height: usize) -> usize {
+    current.saturating_sub(height)
+}
+
+/// tmux `mode_tree_key`, `KEYC_NPAGE` / `C-f` (mode-tree.c:1326-1333): down
+/// by the list height, stopping on the last line.
+pub fn page_down(current: usize, len: usize, height: usize) -> usize {
+    current.saturating_add(height).min(len.saturating_sub(1))
+}
+
+/// A key `mode_tree_key` gives a meaning that psmux's choosers spell with a
+/// different key. Each one is turned into the key the chooser already
+/// handles, so the alias and the original can never drift apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeKey {
+    /// `q`, `C-g` (and Escape, `C-[`): `return (1)`, the mode exits.
+    Exit,
+    /// `C-p`, as Up.
+    Up,
+    /// `C-n`, as Down.
+    Down,
+    /// `C-b`, as Page Up.
+    PageUp,
+    /// `C-f`, as Page Down.
+    PageDown,
+    /// `h` and `-` in a tree, as Left (collapse).
+    Collapse,
+    /// `l` and `+` in a tree, as Right (expand).
+    Expand,
+}
+
+/// Resolve a key to its `mode_tree_key` meaning when psmux spells that
+/// meaning differently (mode-tree.c:1288-1412 in 3.7b). `tree` is true for
+/// the tree chooser, whose rows have depth; the session and buffer choosers
+/// are flat lists, where tmux's `line->flat` makes `h`/`l` plain movement,
+/// which those choosers already do, so `h`, `l`, `+` and `-` are left alone
+/// there.
+///
+/// Returns `None` for every key the chooser already handles itself.
+pub fn mode_tree_alias(code: KeyCode, mods: KeyModifiers, tree: bool) -> Option<ModeKey> {
+    let ctrl = mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT);
+    let plain = !mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT);
+    match code {
+        KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+            'g' => Some(ModeKey::Exit),
+            'p' => Some(ModeKey::Up),
+            'n' => Some(ModeKey::Down),
+            'b' => Some(ModeKey::PageUp),
+            'f' => Some(ModeKey::PageDown),
+            _ => None,
+        },
+        KeyCode::Char('q') if plain => Some(ModeKey::Exit),
+        KeyCode::Char('h') | KeyCode::Char('-') if plain && tree => Some(ModeKey::Collapse),
+        KeyCode::Char('l') | KeyCode::Char('+') if plain && tree => Some(ModeKey::Expand),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests-rs/test_issue625_choose_tree_lines.rs"]
 mod tests_issue625_choose_tree_lines;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_disc776_chooser_parity.rs"]
+mod tests_disc776_chooser_parity;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_choose_tree_kind.rs"]
+mod tests_choose_tree_kind;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue912_choose_tree_template.rs"]
+mod tests_issue912_choose_tree_template;

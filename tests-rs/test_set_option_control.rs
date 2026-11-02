@@ -15,7 +15,8 @@ fn dispatched_assignment(args: &[&str], expansion: &str) -> (String, String) {
                 CtrlReq::ExpandFormat(_, resp) => {
                     let _ = resp.send(expansion.clone());
                 }
-                CtrlReq::SetOptionQuiet(name, value, _) | CtrlReq::SetOption(name, value) => {
+                CtrlReq::SetOptionQuiet(name, value, _)
+                | CtrlReq::SetOption(name, value) => {
                     assignment = Some((name, value));
                     break;
                 }
@@ -27,18 +28,15 @@ fn dispatched_assignment(args: &[&str], expansion: &str) -> (String, String) {
     assert!(dispatch_control_command(
         "set-option",
         args,
-        &request_tx,
+        &crate::server::connection::TargetedSender::new(&request_tx, None),
         response_tx,
         None,
         false,
         None,
-        0,
+        0, &Default::default(), false, &Default::default(),
     ));
     drop(request_tx);
-    server
-        .join()
-        .unwrap()
-        .expect("an option assignment must reach the store")
+    server.join().unwrap().expect("an option assignment must reach the store")
 }
 
 fn rejected_control_command(command: &str, args: &[&str]) -> String {
@@ -47,12 +45,12 @@ fn rejected_control_command(command: &str, args: &[&str]) -> String {
     assert!(dispatch_control_command(
         command,
         args,
-        &request_tx,
+        &crate::server::connection::TargetedSender::new(&request_tx, None),
         response_tx,
         None,
         false,
         None,
-        0,
+        0, &Default::default(), false, &Default::default(),
     ));
     let response = response_rx.recv().unwrap();
     assert!(response.starts_with("\u{0001}ERR\u{0001}"));
@@ -65,7 +63,12 @@ fn rejected_control_command(command: &str, args: &[&str]) -> String {
 
 #[test]
 fn combined_target_flags_consume_the_target_before_the_option_name() {
-    let parsed = parse_set_option_args(&["-gat", "target", "history-limit", "42"]);
+    let parsed = parse_set_option_args(&[
+        "-gat",
+        "target",
+        "history-limit",
+        "42",
+    ]);
     assert_eq!(parsed.flag_chars, "gat");
     assert_eq!(parsed.target, Some("target"));
     assert_eq!(parsed.positionals, ["history-limit", "42"]);
@@ -73,11 +76,21 @@ fn combined_target_flags_consume_the_target_before_the_option_name() {
 
 #[test]
 fn target_last_is_supported_and_dash_dash_preserves_literal_target_tokens() {
-    let target_last = parse_set_option_args(&["mouse", "on", "-t", "target"]);
+    let target_last = parse_set_option_args(&[
+        "mouse",
+        "on",
+        "-t",
+        "target",
+    ]);
     assert_eq!(target_last.target, Some("target"));
     assert_eq!(target_last.positionals, ["mouse", "on"]);
 
-    let literal = parse_set_option_args(&["@value", "--", "-t", "target"]);
+    let literal = parse_set_option_args(&[
+        "@value",
+        "--",
+        "-t",
+        "target",
+    ]);
     assert_eq!(literal.target, None);
     assert_eq!(literal.positionals, ["@value", "-t", "target"]);
 }
@@ -88,13 +101,20 @@ fn dangling_target_is_rejected_without_dispatch() {
     assert!(parsed.missing_target);
     assert!(parsed.validate(false).is_err());
 
-    let response = rejected_control_command("set-option", &["-g", "mouse", "off", "-t"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-g", "mouse", "off", "-t"],
+    );
     assert!(response.contains("target required"));
 }
 
 #[test]
 fn malformed_flag_tokens_remain_flags_for_cli_rejection() {
-    let parsed = parse_set_option_args(&["-g1", "history-limit", "42"]);
+    let parsed = parse_set_option_args(&[
+        "-g1",
+        "history-limit",
+        "42",
+    ]);
     assert_eq!(parsed.flag_chars, "g1");
     assert_eq!(parsed.target, None);
     assert_eq!(parsed.positionals, ["history-limit", "42"]);
@@ -102,7 +122,10 @@ fn malformed_flag_tokens_remain_flags_for_cli_rejection() {
 
 #[test]
 fn control_mode_rejects_malformed_flag_tokens() {
-    let response = rejected_control_command("set-option", &["-g1t", ":1", "history-limit", "42"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-g1t", ":1", "history-limit", "42"],
+    );
     assert!(response.contains("unknown flag -1"));
 }
 
@@ -114,19 +137,28 @@ fn missing_option_name_is_rejected_without_dispatch() {
 
 #[test]
 fn targeted_invalid_assignment_is_rejected_without_dispatch() {
-    let response = rejected_control_command("set-option", &["-gt", ":1", "history-limit"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-gt", ":1", "history-limit"],
+    );
     assert!(response.contains("empty value"));
 }
 
 #[test]
 fn multi_token_integer_is_rejected_without_dispatch() {
-    let response = rejected_control_command("set-option", &["-g", "history-limit", "42", "junk"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-g", "history-limit", "42", "junk"],
+    );
     assert!(response.contains("42 junk"));
 }
 
 #[test]
 fn negative_integer_is_rejected_without_dispatch() {
-    let response = rejected_control_command("set-option", &["-g", "history-limit", "-1"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-g", "history-limit", "-1"],
+    );
     assert!(response.contains("-1"));
 }
 
@@ -188,12 +220,12 @@ fn main_pane_dimensions_are_strings_that_accept_percentages() {
         }
     }
 
-    // psmux stores both as a percentage, so the documented tmux spelling has to
-    // reach the stored value, not just survive validation.
+    // tmux keeps the value as written (a cell count or a percentage) and
+    // resolves it when the layout is applied, so the percent has to survive.
     use crate::server::options::parse_main_pane_size;
-    assert_eq!(parse_main_pane_size("50%"), Some(50));
-    assert_eq!(parse_main_pane_size("50"), Some(50));
-    assert_eq!(parse_main_pane_size(" 10% "), Some(10));
+    assert_eq!(parse_main_pane_size("50%").as_deref(), Some("50%"));
+    assert_eq!(parse_main_pane_size("50").as_deref(), Some("50"));
+    assert_eq!(parse_main_pane_size(" 10% ").as_deref(), Some("10%"));
     assert_eq!(parse_main_pane_size("wide"), None);
 }
 
@@ -221,10 +253,7 @@ fn out_of_range_integers_are_reported_as_out_of_range() {
     let repeat_low = parse_set_option_args(&["-g", "repeat-time", "-5"])
         .validate(false)
         .expect_err("repeat-time must reject -5");
-    assert!(
-        repeat_low.contains("value is too small: -5"),
-        "got {repeat_low}"
-    );
+    assert!(repeat_low.contains("value is too small: -5"), "got {repeat_low}");
 
     let repeat_high = parse_set_option_args(&["-g", "repeat-time", "2000001"])
         .validate(false)
@@ -304,7 +333,8 @@ fn dash_f_is_an_accepted_flag_on_every_route() {
 #[test]
 fn dash_f_defers_value_validation_to_the_expansion() {
     assert_eq!(
-        parse_set_option_args(&["-gF", "pane-border-indicators", "#{@wanted}"]).validate(false),
+        parse_set_option_args(&["-gF", "pane-border-indicators", "#{@wanted}"])
+            .validate(false),
         Ok(()),
     );
     assert!(

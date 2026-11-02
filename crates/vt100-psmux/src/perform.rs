@@ -1,10 +1,45 @@
 const BASE64: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
+/// tmux's `input-buffer-size` default (`INPUT_BUF_DEFAULT_SIZE`, tmux.h), which
+/// is also the option's minimum (options-table.c).
+pub const DEFAULT_INPUT_BUFFER_SIZE: usize = 1 << 20;
+
+/// The most a sixel DCS may hold before it is thrown away: tmux's
+/// `input-buffer-size`, past which `input_input` sets `INPUT_DISCARD` and the
+/// image is never drawn.  Without a limit a pane that writes `ESC P q` and no
+/// ST grew the server by twice what it wrote.  One per process because tmux
+/// keeps it in a static (`input_buffer_size`, input.c) that every pane's
+/// parser reads; psmux stores it here so the parser can do the same.
+static INPUT_BUFFER_SIZE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_INPUT_BUFFER_SIZE);
+
+/// Record the `input-buffer-size` server option for every pane parser in this
+/// process, as tmux's `input_set_buffer_size` (input.c) does.
+///
+/// Only a sixel DCS is held to it here; tmux also holds OSC and APC strings
+/// to it.
+pub fn set_input_buffer_size(bytes: usize) {
+    INPUT_BUFFER_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `input-buffer-size` last given to [`set_input_buffer_size`].
+#[must_use]
+pub fn input_buffer_size() -> usize {
+    INPUT_BUFFER_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub struct WrappedScreen<CB: crate::callbacks::Callbacks = ()> {
     pub screen: crate::screen::Screen,
     pub callbacks: CB,
+    /// Set by `hook` when a sixel DCS (final `q`, no intermediates) begins, so
+    /// `put`/`unhook` know to accumulate and materialise the image.  Any other
+    /// DCS leaves this `false`, preserving the pre-existing no-op behaviour.
+    dcs_active: bool,
+    /// Accumulates the exact re-emit bytes of an in-progress sixel DCS:
+    /// `ESC P` + params + intermediates + `q` (from `hook`), the payload (from
+    /// `put`), and a trailing `ST` (appended in `unhook`).
+    dcs_buf: Vec<u8>,
 }
 
 impl WrappedScreen<()> {
@@ -26,6 +61,19 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
                 scrollback_len,
             ),
             callbacks,
+            dcs_active: false,
+            dcs_buf: Vec::new(),
+        }
+    }
+
+    /// Wrap an existing screen, with no DCS in progress.  Used by
+    /// `Parser::snapshot`, which clones the screen but starts a fresh parser.
+    pub(crate) fn from_screen(screen: crate::screen::Screen, callbacks: CB) -> Self {
+        Self {
+            screen,
+            callbacks,
+            dcs_active: false,
+            dcs_buf: Vec::new(),
         }
     }
 }
@@ -72,6 +120,8 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 b'8' => self.screen.decrc(),
                 b'=' => self.screen.deckpam(),
                 b'>' => self.screen.deckpnm(),
+                b'D' => self.screen.ind(),
+                b'E' => self.screen.nel(),
                 b'M' => self.screen.ri(),
                 b'c' => self.screen.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -94,6 +144,9 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
         _ignore: bool,
         c: char,
     ) {
+        if let Some(query) = crate::queries::csi_query(params, intermediates, _ignore, c) {
+            self.screen.query(query);
+        }
         let unhandled = |screen: &mut crate::screen::Screen| {
             self.callbacks.unhandled_csi(
                 screen,
@@ -194,6 +247,28 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                     );
                 }
             },
+            // XTMODKEYS (`CSI > 4 ; n m`) and its reset (`CSI > 4 n`): the
+            // extended key mode tmux keeps per pane (issue #860).  The
+            // callback still runs, as it did before for every `>` sequence.
+            Some(b'>') if c == 'm' || c == 'n' => {
+                let mut it = params.iter();
+                // tmux input_get(ictx, 0, 0, 0) / (ictx, 1, 0, 0): a missing
+                // parameter reads as 0.
+                let resource = it.next().and_then(|x| x.first().copied()).unwrap_or(0);
+                if c == 'm' {
+                    let level = it.next().and_then(|x| x.first().copied()).unwrap_or(0);
+                    self.screen.xtmodkeys_set(resource, level);
+                } else {
+                    self.screen.xtmodkeys_off(resource);
+                }
+                self.callbacks.unhandled_csi(
+                    &mut self.screen,
+                    Some(b'>'),
+                    intermediates.get(1).copied(),
+                    &params.iter().collect::<Vec<_>>(),
+                    c,
+                );
+            }
             Some(i) => {
                 self.callbacks.unhandled_csi(
                     &mut self.screen,
@@ -207,6 +282,10 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
+        if let Some(query) = crate::queries::osc_query(params, self.screen.program_status_enabled()) {
+            self.screen.query(query);
+            return;
+        }
         match params {
             [b"0", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
@@ -223,22 +302,20 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             // ---- OSC 4 : set one or more palette entries (issue #685) ----
             // `\e]4;<i>;<colour>[;<i>;<colour>]*\e\\`.  vte splits on ';', so
             // the pairs arrive as flat params.  tmux parses exactly the same
-            // shape in `input_osc_4` (input.c:2927).  A `?` spec is a QUERY,
-            // which psmux answers on the raw output scan in the pane reader
-            // thread (pane.rs `scan_color_queries`, issue #473), preferring
-            // this pane's own entry when it has one; nothing to do here.
+            // shape in `input_osc_4` (input.c:2927), and so does
+            // `palette_pairs`, which stops at a bad index (input.c:2941
+            // `bad = 1; break;`).  A `?` for one of the sixteen ANSI colours
+            // is a QUERY, taken in the order written with the pane's own entry
+            // as it stands at that pair, so a set before it in the same OSC
+            // is what it reports, as in tmux.  psmux answers it in stream
+            // order with the other queries (issue #473).
             [b"4", rest @ ..] if !rest.is_empty() => {
-                let mut i = 0usize;
-                while i + 1 < rest.len() {
-                    let Some(idx) = crate::palette::parse_palette_index(rest[i])
-                    else {
-                        // tmux stops the whole sequence on a bad index
-                        // (input.c:2941 `bad = 1; break;`).
-                        break;
-                    };
-                    let spec = rest[i + 1];
-                    i += 2;
+                for (idx, spec) in crate::queries::palette_pairs(rest) {
                     if spec == b"?" {
+                        if crate::queries::is_palette_query(idx, spec) {
+                            let own = self.screen.palette_entry(idx);
+                            self.screen.query(crate::TerminalQuery::PaletteColour { index: idx, own });
+                        }
                         continue;
                     }
                     if let Some(rgb) = crate::palette::parse_x11_colour(spec) {
@@ -298,6 +375,14 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 }
                 self.screen.set_path_literal(&cwd);
             }
+            [b"7501", body @ ..] if self.screen.program_status_enabled() => {
+                // vte excludes OSC/ST and semicolon separators from params.
+                let sequence_len = 2 + params.iter().map(|p| p.len()).sum::<usize>()
+                    + params.len().saturating_sub(1) + if _bel_terminated { 1 } else { 2 };
+                if sequence_len <= 4096 {
+                    self.screen.program_status_mut().report(&body.join(&b';'));
+                }
+            }
             [b"9999", ..] => {
                 self.screen.squelch_cleared = true;
             }
@@ -355,6 +440,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             // Extras (k=i, cl=line, aid=...) are optional kitty/ghostty
             // parameters; we ignore them via `..`.
             [b"133", b"A", ..] => {
+                self.screen.program_status_mut().expire();
                 self.screen.set_shell_command(None);
             }
             // 133;C with cmdline_url= parameter (kitty's fish integration).
@@ -426,6 +512,486 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             }
         }
     }
+
+    // --- DCS (Device Control String) handling ------------------------------
+    //
+    // vte drives the DCS state machine and, for any DCS, calls hook (once, with
+    // the parsed params/intermediates/final byte), then put per payload byte,
+    // then unhook at the terminator.  Historically WrappedScreen left all three
+    // as trait defaults, so sixel graphics (DCS `q`) were parsed and silently
+    // discarded (issue #431).  We now capture ONLY sixel and leave every other
+    // DCS (e.g. DECRQSS `ESC P $ q ... ST`) a no-op exactly as before.
+
+    fn hook(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        // Sixel is DCS with final byte 'q' and NO intermediates.  DECRQSS also
+        // ends in 'q' but carries the '$' (0x24) intermediate, so gating on an
+        // empty intermediates slice keeps DECRQSS (and all other DCS) untouched.
+        if action == 'q' && intermediates.is_empty() {
+            self.dcs_buf.clear();
+            // Reconstruct the exact introducer: ESC P + params + intermediates
+            // + 'q'.  (intermediates is empty here but appended for fidelity.)
+            self.dcs_buf.push(0x1b); // ESC
+            self.dcs_buf.push(b'P');
+            for (i, param) in params.iter().enumerate() {
+                if i > 0 {
+                    self.dcs_buf.push(b';');
+                }
+                // A single top-level param may carry colon-separated
+                // subparams; rejoin them with ':' so the blob round-trips.
+                for (j, sub) in param.iter().enumerate() {
+                    if j > 0 {
+                        self.dcs_buf.push(b':');
+                    }
+                    self.dcs_buf.extend_from_slice(sub.to_string().as_bytes());
+                }
+            }
+            self.dcs_buf.extend_from_slice(intermediates);
+            self.dcs_buf.push(b'q');
+            self.dcs_active = true;
+        }
+        // Any other DCS: no-op (do NOT set active, do NOT route anywhere).
+    }
+
+    fn put(&mut self, byte: u8) {
+        if self.dcs_active {
+            if self.dcs_buf.len() >= input_buffer_size() {
+                self.dcs_active = false;
+                self.dcs_buf = Vec::new();
+                return;
+            }
+            self.dcs_buf.push(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        if !self.dcs_active {
+            return;
+        }
+        // Terminate the reconstructed blob with ST (ESC \).
+        self.dcs_buf.push(0x1b);
+        self.dcs_buf.push(b'\\');
+
+        let (row, top, bottom) = self.screen.sixel_text_area();
+        let (_, col) = self.screen.cursor_position();
+        let (rows, cols) = self.screen.size();
+        let (layout, cell_masks) =
+            sixel_cell_masks(&self.dcs_buf, bottom + 1 - row, bottom + 1 - top, (cols, rows));
+        let (px_width, px_height) = (layout.px_width, layout.px_height);
+        let (cell_width, cell_height) =
+            crate::image::cell_dims_from_px(px_width, px_height);
+
+        let img = crate::image::SixelImage {
+            id: 0,             // assigned by add_image
+            raw: bound_background(&self.dcs_buf, &layout),
+            px_width,
+            px_height,
+            cell_width,
+            cell_height,
+            anchor_line: 0,    // filled by add_image
+            anchor_col: 0,     // filled by add_image
+            on_alt: false,     // filled by add_image
+            erased: Vec::new(),
+            cell_masks,
+            hid: Vec::new(), // filled by add_image
+        };
+        self.screen.add_image(img);
+
+        // The pane's real terminal is the console host, and the text it sends
+        // after the image (a CR LF, a prompt, cursor moves) assumes the cursor
+        // is where that host left it.  tmux moves to the line below the image
+        // (screen-write.c:2947), but OpenConsole, the only host that passes
+        // sixel through, follows Windows Terminal: same column, on the row
+        // holding the top of the last sixel band.  Following tmux here put
+        // every later line one row lower than the host had it.
+        let final_row = row
+            .saturating_add(layout.cursor_rows)
+            .saturating_sub(layout.scroll_rows)
+            .max(top)
+            .min(bottom);
+        self.screen
+            .finish_sixel(layout.scroll_rows, final_row, col);
+
+        self.dcs_active = false;
+        // Let go of the image's bytes rather than keep the capacity.
+        self.dcs_buf = Vec::new();
+    }
+}
+
+/// Where a sixel lands and where it leaves the text cursor, in the units the
+/// pane's console host uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SixelLayout {
+    /// Image width in pixels: the widest band, or the raster width if larger.
+    pub px_width: u32,
+    /// Image height in pixels: down to the bottom of the last band that drew
+    /// something, or the raster height if larger.
+    pub px_height: u32,
+    /// Rows from the image's top row down to the row the cursor ends on.
+    pub cursor_rows: u16,
+    /// Lines the text scrolls up first so the image fits above the bottom
+    /// margin.
+    pub scroll_rows: u16,
+    /// Pixel aspect ratio the introducer selects, before any raster command.
+    pub aspect: u32,
+}
+
+/// The blob with a raster command `"aspect;1;width;height` put right after the
+/// introducer, so a terminal that fills the background stops at the image.
+///
+/// With background select 0 (the default) and no raster size, Windows
+/// Terminal fills from the image to the bottom right of the page with colour
+/// 0 (`_fillImageBackground`).  Text written afterwards erases that fill,
+/// which hides it when an application prints the image once.  The client
+/// draws the image again whenever the set of images changes, though, and
+/// ratatui does not rewrite unchanged cells, so the fill blanked every row
+/// below the image, other panes to its right and the status line.
+///
+/// The aspect ratio is the one the introducer already selects, so the image
+/// keeps its shape, and a raster command of the image's own comes after this
+/// one and still wins.
+fn bound_background(buf: &[u8], layout: &SixelLayout) -> Vec<u8> {
+    let Some(q) = buf.iter().position(|&b| b == b'q') else {
+        return buf.to_vec();
+    };
+    let raster = format!(
+        "\"{};1;{};{}",
+        layout.aspect, layout.px_width, layout.px_height
+    );
+    let mut out = Vec::with_capacity(buf.len() + raster.len());
+    out.extend_from_slice(&buf[..=q]);
+    out.extend_from_slice(raster.as_bytes());
+    out.extend_from_slice(&buf[q + 1..]);
+    out
+}
+
+/// Lays out a reconstructed sixel DCS the way Windows Terminal's
+/// `SixelParser` does (microsoft/terminal, src/terminal/adapter/SixelParser.cpp
+/// at c829d4ca), since OpenConsole runs that parser for the pane and its
+/// later output assumes the result.  `avail_rows` is the room from the cursor
+/// row to the bottom margin and `margin_rows` the height of the margins.
+///
+/// - Cells are 10 by 20 pixels (`CellSizeForLevel`).
+/// - A sixel band is 6 pixels times the pixel aspect ratio.  The ratio comes
+///   from the first introducer parameter, 2:1 when it is 0 or omitted
+///   (`_initRasterAttributes`), and a raster command `"Pan;Pad;...` replaces
+///   it with `ceil(Pan / Pad)` (`_updateRasterAttributes`).
+/// - Each graphics new line (`-`) first scrolls the text while the band does
+///   not fit with a pixel to spare, then moves down one band
+///   (`_executeNextLine`, `_maybeFlushImageBuffer`).  The end of the sequence
+///   runs the same scroll check.
+/// - The cursor ends on the row holding the top of the last band
+///   (`_updateTextCursor`).
+pub(crate) fn sixel_layout(buf: &[u8], avail_rows: u16, margin_rows: u16) -> SixelLayout {
+    sixel_layout_painting(buf, avail_rows, margin_rows, &mut |_, _, _, _, _| {})
+}
+
+/// [`sixel_layout`], calling `paint(x, y, aspect, bits, n)` for each sixel
+/// that draws: the six `bits` at pixel column `x`, `n` columns wide, the top
+/// bit on pixel row `y` and each bit `aspect` rows tall.
+fn sixel_layout_painting(
+    buf: &[u8],
+    avail_rows: u16,
+    margin_rows: u16,
+    paint: &mut dyn FnMut(u32, i64, i64, u8, u32),
+) -> SixelLayout {
+    let cell_h = i64::from(crate::image::DEFAULT_CELL_PX.1);
+
+    // The introducer sits between ESC P and the first 'q'.
+    let q = buf.iter().position(|&b| b == b'q').unwrap_or(buf.len());
+    let intro = buf.get(2..q).unwrap_or(&[]);
+    let macro_param = intro
+        .split(|&b| b == b';')
+        .next()
+        .and_then(|p| std::str::from_utf8(p).ok())
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    let intro_aspect: u32 = match macro_param {
+        0 | 1 | 5 | 6 => 2,
+        2 => 5,
+        3 | 4 => 3,
+        _ => 1,
+    };
+    let mut aspect = i64::from(intro_aspect);
+    let margin_px = i64::from(margin_rows) * cell_h;
+    let max_aspect = (margin_px / 6).max(1);
+    let mut sixel_h = 6 * aspect;
+    let mut segment_h = sixel_h;
+    let mut avail = i64::from(avail_rows) * cell_h;
+    let mut y: i64 = 0;
+    let mut scroll: i64 = 0;
+    let mut cur_x: u32 = 0;
+    let mut max_x: u32 = 0;
+    let mut drawn_bottom: i64 = 0;
+    let mut raster = (0u32, 0u32);
+
+    let fit = |segment_h: i64, avail: &mut i64, scroll: &mut i64| {
+        if segment_h > *avail {
+            while *avail < margin_px && segment_h >= *avail {
+                *scroll += 1;
+                *avail += cell_h;
+            }
+        }
+    };
+
+    let payload = buf.get(q + 1..).unwrap_or(&[]);
+    let mut i = 0usize;
+    // Reads `;` separated decimal fields starting at `payload[i]`.
+    let read_fields = |i: &mut usize| -> Vec<u32> {
+        let mut fields = vec![0u32];
+        while *i < payload.len() {
+            match payload[*i] {
+                b @ b'0'..=b'9' => {
+                    let last = fields.last_mut().expect("never empty");
+                    *last = last.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+                }
+                b';' => fields.push(0),
+                _ => break,
+            }
+            *i += 1;
+        }
+        fields
+    };
+    while i < payload.len() {
+        match payload[i] {
+            b'"' => {
+                i += 1;
+                let f = read_fields(&mut i);
+                let (pan, pad) = (f.first().copied().unwrap_or(0), f.get(1).copied().unwrap_or(0));
+                if pad > 0 {
+                    aspect = (i64::from(pan.div_ceil(pad))).clamp(1, max_aspect);
+                    sixel_h = 6 * aspect;
+                    segment_h = segment_h.max(sixel_h);
+                }
+                raster = (
+                    f.get(2).copied().filter(|&w| w > 0).unwrap_or(raster.0),
+                    f.get(3).copied().filter(|&h| h > 0).unwrap_or(raster.1),
+                );
+                max_x = max_x.max(cur_x);
+                cur_x = 0;
+                continue;
+            }
+            b'#' => {
+                i += 1;
+                let _ = read_fields(&mut i);
+                continue;
+            }
+            b'!' => {
+                i += 1;
+                let n = read_fields(&mut i).first().copied().unwrap_or(0).max(1);
+                if i < payload.len() && (0x3f..=0x7e).contains(&payload[i]) {
+                    paint(cur_x, y, aspect, payload[i] - 0x3f, n);
+                    cur_x = cur_x.saturating_add(n);
+                    drawn_bottom = drawn_bottom.max(y + sixel_h);
+                    i += 1;
+                }
+                continue;
+            }
+            b'$' => {
+                max_x = max_x.max(cur_x);
+                cur_x = 0;
+            }
+            b'-' => {
+                max_x = max_x.max(cur_x);
+                cur_x = 0;
+                fit(segment_h, &mut avail, &mut scroll);
+                segment_h = sixel_h;
+                if avail > 0 {
+                    y += sixel_h;
+                    avail -= sixel_h;
+                }
+            }
+            c @ 0x3f..=0x7e => {
+                paint(cur_x, y, aspect, c - 0x3f, 1);
+                cur_x = cur_x.saturating_add(1);
+                drawn_bottom = drawn_bottom.max(y + sixel_h);
+            }
+            0x1b => break, // ESC of the ST terminator
+            _ => {}
+        }
+        i += 1;
+    }
+    fit(segment_h, &mut avail, &mut scroll);
+    max_x = max_x.max(cur_x);
+
+    let to_u32 = |v: i64| u32::try_from(v.max(0)).unwrap_or(u32::MAX);
+    let to_u16 = |v: i64| u16::try_from(v.max(0)).unwrap_or(u16::MAX);
+    SixelLayout {
+        px_width: max_x.max(raster.0).max(1),
+        px_height: to_u32(drawn_bottom).max(raster.1).max(1),
+        cursor_rows: to_u16(y / cell_h),
+        scroll_rows: to_u16(scroll),
+        aspect: intro_aspect,
+    }
+}
+
+/// The most work [`sixel_cell_masks`] does for one sixel, in pixel rows
+/// visited plus bitset words written.  A raster command can make every sixel
+/// thousands of pixels tall and `$` draws the same columns again, so a few
+/// bytes could otherwise cost millions of writes.  Past this the sixel's
+/// pixels are taken as unknown, which only keeps the images under it.
+const PAINT_MAX_WORK: u64 = 1 << 24;
+
+/// The widest and tallest sixel [`sixel_cell_masks`] traces, in pixels.
+const PAINT_MAX_SIDE: u32 = 4096;
+
+/// The pixels a sixel sets, one bitset per pixel row.
+#[derive(Default)]
+struct PaintedPixels {
+    rows: Vec<Vec<u64>>,
+    work: u64,
+}
+
+impl PaintedPixels {
+    /// Sets the pixels of one sixel, as `sixel_layout_painting` reports it.
+    fn paint(&mut self, x: u32, y: i64, aspect: i64, bits: u8, n: u32) {
+        let x1 = x.saturating_add(n).min(PAINT_MAX_SIDE);
+        if bits == 0 || x >= x1 {
+            return;
+        }
+        let to_usize = |v: u32| usize::try_from(v).unwrap_or(usize::MAX);
+        let (x0, x1) = (to_usize(x), to_usize(x1));
+        let words = (x1 + 63) / 64;
+        for k in 0..6 {
+            if bits & (1 << k) == 0 {
+                continue;
+            }
+            let top = y + i64::from(k) * aspect;
+            for r in top.max(0)..(top + aspect).min(i64::from(PAINT_MAX_SIDE)) {
+                if self.work > PAINT_MAX_WORK {
+                    return;
+                }
+                let r = usize::try_from(r).unwrap_or(usize::MAX);
+                if self.rows.len() <= r {
+                    self.rows.resize_with(r + 1, Vec::new);
+                }
+                let row = &mut self.rows[r];
+                if row.len() < words {
+                    row.resize(words, 0);
+                }
+                for (w, word) in row.iter_mut().enumerate().take(words).skip(x0 / 64) {
+                    let lo = (w * 64).max(x0) - w * 64;
+                    let hi = ((w + 1) * 64).min(x1) - w * 64;
+                    *word |= if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+                }
+                self.work = self
+                    .work
+                    .saturating_add(u64::try_from(words - x0 / 64).unwrap_or(u64::MAX))
+                    .saturating_add(1);
+            }
+        }
+    }
+}
+
+/// The introducer's background select, its second parameter, 0 when absent.
+fn background_select(buf: &[u8]) -> u32 {
+    let q = buf.iter().position(|&b| b == b'q').unwrap_or(buf.len());
+    buf.get(2..q)
+        .unwrap_or(&[])
+        .split(|&b| b == b';')
+        .nth(1)
+        .and_then(|p| std::str::from_utf8(p).ok())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Lays a sixel out as [`sixel_layout`] does, and also tells which pixels of
+/// each of its cells it sets (see [`crate::image::SixelImage::cell_masks`]),
+/// or nothing when that is not known.
+///
+/// Windows Terminal draws a sixel into each row's `ImageSlice` pixel by pixel
+/// and leaves a pixel the sixel does not set as it was
+/// (`_maybeFlushImageBuffer`, src/terminal/adapter/SixelParser.cpp), so an
+/// older image under a newer one stays visible only where the newer one
+/// leaves a pixel unset.  With background select 0 or 2 the background fill
+/// sets every pixel of the image (`_initRasterAttributes`,
+/// `_fillImageBackground`; the raster is the one [`bound_background`] puts
+/// in), and with 1 only the sixels drawn do.
+pub(crate) fn sixel_cell_masks(
+    buf: &[u8],
+    avail_rows: u16,
+    margin_rows: u16,
+    pane_cells: (u16, u16),
+) -> (SixelLayout, Vec<crate::image::CellMask>) {
+    let transparent = background_select(buf) == 1;
+    let mut pixels = PaintedPixels::default();
+    let layout = if transparent {
+        sixel_layout_painting(buf, avail_rows, margin_rows, &mut |x, y, aspect, bits, n| {
+            pixels.paint(x, y, aspect, bits, n);
+        })
+    } else {
+        sixel_layout(buf, avail_rows, margin_rows)
+    };
+    let (cell_px_w, cell_px_h) = crate::image::DEFAULT_CELL_PX;
+    let (cells_w, cells_h) = crate::image::cell_dims_from_px(layout.px_width, layout.px_height);
+    // The masks are sized from the image, and a raster command sets that from
+    // a few bytes: `"1;1;4096;4096` asks for 410 by 205 cells in any pane, 2.7
+    // MB of masks for 34 bytes of output, and every later image compared
+    // itself with all of them.  An image bigger than the pane is no animation
+    // frame drawn in one place, so it gets no mask and hides nothing.
+    let (pane_cols, pane_rows) = pane_cells;
+    if layout.px_width > PAINT_MAX_SIDE
+        || layout.px_height > PAINT_MAX_SIDE
+        || cells_w > pane_cols
+        || cells_h > pane_rows
+        || (transparent && pixels.work > PAINT_MAX_WORK)
+    {
+        return (layout, Vec::new());
+    }
+    let cw = usize::from(cells_w);
+    let mut masks = vec![[0u64; 4]; cw * usize::from(cells_h)];
+    let to_u32 = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+    // How far into its cell `cell` an image `px` pixels wide or tall reaches.
+    let reach = |px: u32, cell: usize, cell_px: u32| {
+        px.saturating_sub(to_u32(cell).saturating_mul(cell_px)).min(cell_px)
+    };
+    if !transparent {
+        for (i, mask) in masks.iter_mut().enumerate() {
+            *mask = crate::image::cell_mask_reaching(
+                reach(layout.px_width, i % cw, cell_px_w),
+                reach(layout.px_height, i / cw, cell_px_h),
+            );
+        }
+        return (layout, masks);
+    }
+    // One pass over the pixel rows the sixel painted, ten bits a cell at a
+    // time, rather than one lookup per pixel of the image.
+    let to_usize = |v: u32| usize::try_from(v).unwrap_or(usize::MAX);
+    let px_h = to_usize(layout.px_height);
+    let (cpw, cph) = (to_usize(cell_px_w), to_usize(cell_px_h));
+    for (y, row) in pixels.rows.iter().enumerate().take(px_h) {
+        if row.is_empty() {
+            continue;
+        }
+        let first = (y / cph) * cw;
+        for c in 0..cw {
+            let bits = row_bits(row, c * cpw, reach(layout.px_width, c, cell_px_w));
+            if bits == 0 {
+                continue;
+            }
+            if let Some(mask) = masks.get_mut(first + c) {
+                crate::image::or_cell_mask_row(mask, to_u32(y % cph), bits);
+            }
+        }
+    }
+    (layout, masks)
+}
+
+/// The `w` bits (at most 64) of a pixel row bitset from bit `x0` on.
+fn row_bits(row: &[u64], x0: usize, w: u32) -> u64 {
+    if w == 0 {
+        return 0;
+    }
+    let (word, off) = (x0 / 64, x0 % 64);
+    let lo = row.get(word).copied().unwrap_or(0) >> off;
+    let hi = if off == 0 { 0 } else { row.get(word + 1).copied().unwrap_or(0) << (64 - off) };
+    let keep = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    (lo | hi) & keep
 }
 
 // ---------------------------------------------------------------------------
@@ -556,3 +1122,7 @@ fn canonicalize_params_decstbm(
 
     (top, bottom)
 }
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_issue431_sixel_parse.rs"]
+mod test_issue431_sixel_parse;

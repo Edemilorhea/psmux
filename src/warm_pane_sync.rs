@@ -42,7 +42,22 @@ use crate::types::AppState;
 pub enum WarmPaneSync {
     Noop,
     Patch(WarmPanePatch),
+    /// Kill the pooled spares AND refuse the refills still in flight: what
+    /// changed was captured by the child at `CreateProcessW` (its environment
+    /// block, its shell binary, its command line), so a spare issued before
+    /// the change is stale however fresh it lands. The claim's environment
+    /// adoption (#659), `default-shell`, `set-environment`, predictions and
+    /// the post config respawns are this kind.
     Respawn(&'static str),
+    /// Kill the pooled spares only; a refill still in flight is kept when it
+    /// lands. For changes the landing already reconciles: a client resize is
+    /// absorbed by the transplant (`need_resize`), and a host colour change is
+    /// checked per spare by `land_spare`, which drops a stale palette. Refusing
+    /// the in flight spare on these cost an attached launch its first warm
+    /// creation, because the client reports its colours right after the
+    /// trickle has issued the first spare (test_pr255_active_border, sweeps
+    /// 2026-10-05_19-58-06 and 2026-10-06_05-29-09).
+    RespawnKeepInflight(&'static str),
 }
 
 /// In-place mutations safe to perform on a running warm pane.
@@ -125,7 +140,7 @@ pub fn for_resize(app: &AppState, new_rows: u16, new_cols: u16) -> WarmPaneSync 
     if !app.warm_pane.is_empty() && app.warm_pane.iter().all(|wp| wp.rows == new_rows && wp.cols == new_cols) {
         WarmPaneSync::Noop
     } else {
-        WarmPaneSync::Respawn("client resized")
+        WarmPaneSync::RespawnKeepInflight("client resized")
     }
 }
 
@@ -152,7 +167,7 @@ pub fn for_host_colors_change(app: &AppState) -> WarmPaneSync {
     if app.warm_pane.iter().all(|wp| wp.host_colors == app.host_colors) {
         WarmPaneSync::Noop
     } else {
-        WarmPaneSync::Respawn("host colors changed")
+        WarmPaneSync::RespawnKeepInflight("host colors changed")
     }
 }
 
@@ -181,9 +196,21 @@ pub fn for_post_config(app: &AppState) -> WarmPaneSync {
     // Config injected env vars (e.g. via set -g default-terminal,
     // set-environment in the config, or update-environment passing
     // through client env): the early child has them missing.
+    // Names the update-environment seed wrote (#775) carry the start
+    // environment's values, which the early child inherited already; a seeded
+    // removal is a name the start environment never had.  Config removals and
+    // hidden entries, though, are names the early child still has.
+    let seeded = &app.env_scopes.seeded;
     let needs_env = app.environment.iter().any(|(k, _)| {
         !k.starts_with("PSMUX_TARGET_SESSION") && k != "TMUX" && k != "TMUX_PANE"
-    });
+            && !seeded.contains(k)
+    }) || app.env_scopes.session_removed.iter().chain(app.env_scopes.session_hidden.keys())
+        .any(|k| !seeded.contains(k))
+        || !app.env_scopes.global_removed.is_empty()
+        // A config `set-environment -g` (#775 keeps global values in the
+        // process environment, not in `app.environment`): the early pane was
+        // born before the config ran, so it lacks the value.
+        || !app.env_scopes.global_set.is_empty();
     if needs_env {
         return WarmPaneSync::Respawn("post-config: env vars set");
     }
@@ -221,7 +248,8 @@ pub fn apply(
     match sync {
         WarmPaneSync::Noop => {}
         WarmPaneSync::Patch(patch) => apply_patch(app, patch),
-        WarmPaneSync::Respawn(_reason) => respawn(app, pty_system),
+        WarmPaneSync::Respawn(_reason) => respawn(app, pty_system, true),
+        WarmPaneSync::RespawnKeepInflight(_reason) => respawn(app, pty_system, false),
     }
 }
 
@@ -297,7 +325,7 @@ fn apply_patch_to_existing_panes(app: &mut AppState, patch: &WarmPanePatch) {
     }
 }
 
-fn respawn(app: &mut AppState, _pty_system: &dyn portable_pty::PtySystem) {
+fn respawn(app: &mut AppState, _pty_system: &dyn portable_pty::PtySystem, refuse_inflight: bool) {
     // Kill every spare — there is no in-place way to swap shell binaries or
     // environment blocks, and a pool where only the head was refreshed would
     // hand a stale shell to the second creation.
@@ -308,9 +336,38 @@ fn respawn(app: &mut AppState, _pty_system: &dyn portable_pty::PtySystem) {
     // loop for the length of a CreateProcess. `warm_enabled` and
     // `warm-pool-size 0` are honoured there: a target of zero simply never
     // produces a deficit, so an opted-out user's pool stays empty.
-    let killed = app.warm_pane.len();
-    app.warm_pane.kill_all();
-    crate::warm_trace!("pool: respawn requested, killed {} spare(s), target={}", killed, app.warm_pane.target);
+    // Out of the pool now, killed off the loop thread (see `retire_all`).
+    let killed = app.warm_pane.retire_all();
+    // The spares still being spawned are just as stale: a refill issued before
+    // this point captured the old environment block (or shell) the moment its
+    // CreateProcessW began, and it lands in the pool AFTER `kill_all` has run.
+    // A standby trickles its pool one spare at a time, each spawn 75 to 270 ms
+    // inside CreateProcessW, so a claim that adopts the client's environment
+    // (#659) has a real chance of arriving inside that window; the spare then
+    // landed with the standby's environment and `new-window` handed it out
+    // (test_issue659_warm_claim_environment, 3 of 10 runs). Every spare issued
+    // so far has an id below `next_pane_id`, so raising the floor there makes
+    // `WarmPool::push` refuse and kill each one on arrival, the same gate a
+    // cold creation uses against late arrivals (ebce952).
+    //
+    // Not for every reason, though: see `RespawnKeepInflight`. A client resize
+    // and a host colour report are reconciled when the spare lands, and both
+    // fire right after an attached launch has issued its first trickled spare,
+    // so refusing it there cost the first creation its warm shell.
+    let inflight = app.warm_pane.inflight;
+    if refuse_inflight {
+        let floor = app.next_pane_id;
+        let refused_floor = app.warm_pane.set_issued_floor(floor);
+        crate::warm_trace!(
+            "pool: respawn requested, killed {} spare(s), {} in flight refused below floor {} (dropped {}), target={}",
+            killed, inflight, floor, refused_floor, app.warm_pane.target
+        );
+    } else {
+        crate::warm_trace!(
+            "pool: respawn requested, killed {} spare(s), {} in flight kept, target={}",
+            killed, inflight, app.warm_pane.target
+        );
+    }
 }
 
 /// Helper for warm-pane consume sites in `pane.rs`.  When a warm
@@ -331,6 +388,31 @@ pub fn reconcile_consumed_parser(parser: &mut vt100::Parser, app: &AppState) {
         if need_alt {
             s.set_allow_alternate_screen(app.allow_alternate_screen);
         }
+    }
+    let mode = parser.screen().extended_keys_mode();
+    let want = consumed_extended_keys_mode(mode, vt100::extended_keys_option());
+    if want != mode {
+        parser.screen_mut().set_extended_keys_mode(want);
+    }
+}
+
+/// The extended key mode a pane adopted now should have, given the mode its
+/// parser holds (`current`) and the `extended-keys` option (`ek`: 0 off,
+/// 1 on, 2 always).  Issue #860: tmux puts a screen into mode 1 when it is
+/// CREATED under `always` (screen.c screen_reinit, screen-write.c
+/// screen_write_reset), but a spare, a warm claimed pane and the early boot
+/// pane were all created before the config (or a later `set`) chose the
+/// option, so their parsers took the mode of an older value.  Adopting the
+/// pane is the moment tmux would have created it:
+///   * under `always` a pane still in the standard mode goes to mode 1;
+///   * under `off` no request could have counted (input.c INPUT_CSI_MODSET
+///     ignores it), so any mode left over from an earlier value is dropped;
+///   * under `on` the mode is whatever the application asked for, kept.
+pub fn consumed_extended_keys_mode(current: u8, ek: u8) -> u8 {
+    match ek {
+        2 if current == 0 => 1,
+        0 => 0,
+        _ => current,
     }
 }
 
@@ -392,9 +474,13 @@ pub mod inflight {
     /// The spawner has a pid. Returns false when the server is tearing down, in
     /// which case the caller owns the kill: the entry is dropped here so the
     /// reaper does not also chase a pid the spawner is already killing.
+    ///
+    /// On the teardown answer the entry is deliberately LEFT in place: the
+    /// caller kills its child and then calls [`release`]. Removing it here
+    /// let a reaper that was still polling see an empty registry, return,
+    /// and `process::exit` before the spawner's kill had run.
     pub fn record_pid(pane_id: usize, pid: Option<u32>) -> bool {
         if is_tearing_down() {
-            with(|m| m.remove(&pane_id));
             return false;
         }
         with(|m| {
@@ -472,16 +558,34 @@ pub mod inflight {
 /// kill goes through the platform kill guard, which validates each pid's
 /// creation time before terminating, so a pid recycled between the spawn and
 /// this call is never touched.
+/// How long a teardown waits for spare spawns caught inside CreateProcessW.
+///
+/// Such a spawn cannot be killed until CreateProcessW returns its pid, and for
+/// the Store pwsh (which refuses the job list, see portable-pty spawn_command)
+/// the shell it creates is SUSPENDED AND OUTSIDE ITS JOB until the spawner
+/// assigns it. A `process::exit` in that window ends the spawner thread right
+/// there, so the shell is never assigned, never resumed and never killed: an
+/// orphan of a dead server, for ever. The budget therefore has to outlast a
+/// slow CreateProcessW, not a typical one. It was 400 ms (twice, about 900 ms
+/// in all), and a sweep whose median CreateProcessW was 736 ms left 3 orphan
+/// pwsh in one round. `PSMUX_TEST_SLOW_CREATE_MS` reproduces that window.
+///
+/// The wait only happens while a spawn is in flight without a pid; an idle
+/// shutdown returns at once, and each spawn ends the wait the moment it either
+/// registers its pid or kills its own child.
+pub const INFLIGHT_REAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(4000);
+
+/// How long a one-shot `kill-server` connection is held open before it is
+/// answered anyway. The caller force-kills the server 50 ms after this socket
+/// closes, so it must outlast the whole shutdown, reaper wait included, or the
+/// force-kill lands in the window the reaper is waiting out.
+pub const KILL_SERVER_HOLD: std::time::Duration = std::time::Duration::from_millis(5000);
+
 pub fn reap_inflight_spares() -> usize {
-    // The budget only applies while a spawn is actually in flight without a pid
-    // yet, ie a thread inside CreateProcessW; an idle shutdown returns from here
-    // immediately. 400ms is what a CreateProcessW costs on a machine under load
-    // (a 150ms budget let two shells through during a concurrent test sweep),
-    // and the shutdown path calls this twice with its client courtesies in
-    // between, so the real grace is about twice this. Both fit inside the
-    // 1500ms the kill-server handler holds its socket open for, which is what
-    // keeps the caller's force-kill fallback from cutting the shutdown short.
-    let pids = inflight::reap(std::time::Duration::from_millis(400), std::thread::sleep);
+    // The shutdown path calls this twice with its client courtesies in between;
+    // the first call does any waiting, the second sweeps a pid that registered
+    // on the way out.
+    let pids = inflight::reap(INFLIGHT_REAP_BUDGET, std::thread::sleep);
     for pid in &pids {
         crate::platform::process_kill::kill_pid_tree(*pid);
     }
@@ -494,6 +598,10 @@ pub fn reap_inflight_spares() -> usize {
 #[cfg(test)]
 #[path = "../tests-rs/test_warm_pane_sync.rs"]
 mod test_warm_pane_sync;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue860_adopted_key_mode.rs"]
+mod test_issue860_adopted_key_mode;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue686_pool_reap.rs"]
@@ -510,3 +618,7 @@ mod test_issue661_warm_pool_depth;
 #[cfg(test)]
 #[path = "../tests-rs/test_pane_id_monotonic_claim.rs"]
 mod test_pane_id_monotonic_claim;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue659_respawn_refuses_inflight.rs"]
+mod test_issue659_respawn_refuses_inflight;

@@ -114,13 +114,7 @@ fn a_server_refusal_is_handed_back_untouched() {
     // `show-options -p -t %99` against a pane that does not exist must still
     // report the refusal rather than being swallowed by the name filter.
     assert_eq!(
-        select_pane_option_line(
-            "ERROR: can't find pane: %99",
-            "remain-on-exit",
-            true,
-            false,
-            none
-        ),
+        select_pane_option_line("ERROR: can't find pane: %99", "remain-on-exit", true, false, none),
         "ERROR: can't find pane: %99\n"
     );
 }

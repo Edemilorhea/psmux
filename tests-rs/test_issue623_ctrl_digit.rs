@@ -37,7 +37,8 @@
 //! the only encoding left, and these tests pin its exact wire form.
 
 use crate::input::{
-    ctrl_char_send_keys_byte, ctrl_key_win32_seq, ctrl_modifier_is_lost_in_vt, win32_input_key_seq,
+    ctrl_char_send_keys_byte, ctrl_key_win32_seq, ctrl_modifier_is_lost_in_vt,
+    win32_input_key_seq,
 };
 
 const LEFT_CTRL: u32 = 0x0008;
@@ -58,17 +59,11 @@ fn only_digits_and_space_lose_ctrl_in_vt() {
     // Letters survive: ConPTY rebuilds VK + LEFT_CTRL_PRESSED from the C0 byte,
     // which is why psmux must NOT also inject a record for them (issue #363).
     for c in 'a'..='z' {
-        assert!(
-            !ctrl_modifier_is_lost_in_vt(c),
-            "Ctrl+{c} is carried by its C0 byte"
-        );
+        assert!(!ctrl_modifier_is_lost_in_vt(c), "Ctrl+{c} is carried by its C0 byte");
     }
     // Punctuation whose Ctrl form IS a C0 code keeps the byte path too.
     for c in ['/', '-', '?', '[', ']', '\\', '@', '^', '_'] {
-        assert!(
-            !ctrl_modifier_is_lost_in_vt(c),
-            "Ctrl+{c} is carried by its C0 byte"
-        );
+        assert!(!ctrl_modifier_is_lost_in_vt(c), "Ctrl+{c} is carried by its C0 byte");
     }
 }
 
@@ -108,32 +103,16 @@ fn ctrl_one_is_the_measured_win32_sequence() {
 #[test]
 fn every_ctrl_digit_carries_its_own_virtual_key() {
     for (c, vk) in [
-        ('0', 0x30u16),
-        ('1', 0x31),
-        ('2', 0x32),
-        ('3', 0x33),
-        ('4', 0x34),
-        ('5', 0x35),
-        ('6', 0x36),
-        ('7', 0x37),
-        ('8', 0x38),
-        ('9', 0x39),
+        ('0', 0x30u16), ('1', 0x31), ('2', 0x32), ('3', 0x33), ('4', 0x34),
+        ('5', 0x35), ('6', 0x36), ('7', 0x37), ('8', 0x38), ('9', 0x39),
     ] {
         let seq = ctrl_key_win32_seq(c, false).expect("digit needs a record encoding");
         let press = seq.split('_').next().unwrap();
         let fields: Vec<&str> = press.trim_start_matches("\x1b[").split(';').collect();
-        assert_eq!(
-            fields[0],
-            vk.to_string(),
-            "Ctrl+{c} must carry VK 0x{vk:02X}"
-        );
+        assert_eq!(fields[0], vk.to_string(), "Ctrl+{c} must carry VK 0x{vk:02X}");
         assert_eq!(fields[2], "0", "Ctrl+{c} must carry no character");
         assert_eq!(fields[3], "1", "first record is the press");
-        assert_eq!(
-            fields[4],
-            LEFT_CTRL.to_string(),
-            "Ctrl+{c} must carry LEFT_CTRL_PRESSED"
-        );
+        assert_eq!(fields[4], LEFT_CTRL.to_string(), "Ctrl+{c} must carry LEFT_CTRL_PRESSED");
     }
 }
 
@@ -180,10 +159,6 @@ fn press_and_release_are_both_emitted() {
     let parts: Vec<&str> = seq.split('_').filter(|s| !s.is_empty()).collect();
     assert_eq!(parts.len(), 2, "one press and one release");
     assert!(parts[0].ends_with(";1;8;1"), "press has Kd=1: {}", parts[0]);
-    assert!(
-        parts[1].ends_with(";0;8;1"),
-        "release has Kd=0: {}",
-        parts[1]
-    );
+    assert!(parts[1].ends_with(";0;8;1"), "release has Kd=0: {}", parts[1]);
     assert!(seq.ends_with('_'), "a win32 sequence is terminated by _");
 }

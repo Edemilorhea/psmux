@@ -16,10 +16,7 @@ fn mock_app() -> AppState {
 fn apply_set_option_stores_monitor_silence() {
     let mut app = mock_app();
     apply_set_option(&mut app, "monitor-silence", "10", false);
-    assert_eq!(
-        app.monitor_silence, 10,
-        "set-option must store the interval"
-    );
+    assert_eq!(app.monitor_silence, 10, "set-option must store the interval");
 }
 
 #[test]

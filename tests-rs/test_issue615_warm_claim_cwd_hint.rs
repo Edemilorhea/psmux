@@ -58,6 +58,8 @@ const COLS: u16 = 60;
 
 #[derive(Debug)]
 struct DummyWriter;
+impl crate::pane::PaneInputSink for DummyWriter {}
+
 impl std::io::Write for DummyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
@@ -118,12 +120,13 @@ fn make_pane(child_pid: Option<u32>) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
         mouse_input_cache: None,
-        win32_input_latched: false,
+        win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,

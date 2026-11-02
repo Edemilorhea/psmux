@@ -61,6 +61,17 @@ Key bindings now distinguish between lowercase and uppercase letters exactly lik
 
 `set -g prefix C-Space` now works correctly. Previously, multi-character key names like `Space` were parsed as single character fallbacks.
 
+### No Prefix (`set prefix None`)
+
+`None`, in any case, is a key for `prefix` and `prefix2`, as in tmux: `set prefix None` turns the prefix off, `show -v prefix` prints `None`, and `set -u prefix` brings it back (#802). This is the first half of the usual nested session toggle:
+
+```text
+bind -T root F12 set prefix None \; set key-table off \; set status-left "OFF"
+bind -T off  F12 set -u prefix \; set -u key-table \; set -u status-left
+```
+
+A value that is not a key is refused with tmux's `bad key: <value>` on every route (CLI, command prompt, config file, where it lands in `config-warnings.log`), and the option keeps its value. It used to be dropped without a word.
+
 ### Wrapped Directional Pane Navigation
 
 Directional pane navigation (`select-pane -U/-D/-L/-R`) now wraps at layout edges, matching tmux behavior. Navigating past the rightmost pane wraps to the leftmost, and so on. Wrap is also correctly suppressed while zoomed.
@@ -104,6 +115,17 @@ Multiple commands can be chained with `;` on a single line, matching tmux behavi
 ```tmux
 bind-key M-s split-window -h \; select-pane -L
 ```
+
+From the command line, a `;` or `\;` given as its own argument separates commands the same way. The commands run in order; the first command that fails (including an unknown command) ends the list, and its error is printed with exit status 1:
+
+```powershell
+psmux select-pane -t work ';' set-option -t work @ready yes
+psmux new-session -d -s dev ';' split-window -h ';' select-layout even-horizontal
+```
+
+Commands that stay on the session the first command was routed to go to its server over one connection. A command that names another session (or a `%N`, `@N` or `$N` id, whose owner the CLI looks up), and commands that work on the client or across every session (`list-sessions`, `kill-server`, `has-session`, `kill-session`, `run-shell`, `if-shell`, `switch-client`, `detach-client`), run as their own invocation, exactly as they do alone. After `new-session`, the rest of the list runs on the session it created, before the client attaches. `bind-key`, `set-hook`, `confirm-before`, `command-prompt`, `display-menu`, `start-server` and `attach-session` still take the whole line as their own arguments.
+
+Unlike tmux, which parses the whole list before running any of it, commands before an unknown command have already run when it is reported.
 
 ### Run Shell Output
 
@@ -162,11 +184,11 @@ The `-F` flag on `bind-key` now properly expands format variables, enabling plug
 
 ### Set Environment
 
-`set-environment` and `show-environment` are fully functional. Environment variables set with `set-environment -g` are inherited by all new panes at the process level (no shell commands echoed). The `new-session -e VAR=val` flag also sets session environment correctly.
+`set-environment` and `show-environment` follow tmux: `-g` global vs session scope, `-u`, `-r` removal markers (`-NAME`), `-h` hidden entries, `-F`, `show-environment NAME` with `unknown variable: NAME` at exit 1, and `-s` shell output. The global environment is the session server's start environment, since psmux runs one server per session. Variables are inherited by new panes at the process level (no shell commands echoed). The `new-session -e VAR=val` flag also sets session environment correctly.
 
 ### Unbind All Keys
 
-`unbind-key -a` correctly removes all key bindings across all key tables. You can also target specific tables: `unbind-key -a -T prefix`, `unbind-key -a -T root`, `unbind-key -a -T copy-mode`.
+`unbind-key -a` removes every binding in the `prefix` table, as in tmux; other tables keep theirs. Target a table with `-T`: `unbind-key -a -T root` (or `-n`), `unbind-key -a -T copy-mode`, `unbind-key -a -T copy-mode-vi`. To clear everything, run it once per table.
 
 ### Client Prefix Format Variable
 
@@ -208,6 +230,10 @@ The `#{window_zoomed_flag}` format variable is correctly maintained during zoom/
 
 `select-pane -T` and `select-pane -P` set the pane title or style without moving the active window or pane, matching tmux (#592). Only a direction flag or `-l` changes focus.
 
+### Pane Input Off (`select-pane -d` / `-e`)
+
+`select-pane -d` stops input from reaching a pane's program and `select-pane -e` lets it through again, tmux's `PANE_INPUTOFF`; `#{pane_input_off}` reports which. Neither selects the pane. While input is off, typed keys, `send-keys` in every form, `paste-buffer` and forwarded mouse events are dropped and `synchronize-panes` leaves the pane out, while copy mode, `send-keys -X` and psmux's answers to the program's terminal queries keep working. The flag survives `respawn-pane`. See [tmux_args_reference.md](tmux_args_reference.md) for the details. Earlier releases accepted both flags and ignored them.
+
 ### Bare Command Routing
 
 A command with no `-t` reaches the session with the most recent activity, the same choice tmux's `cmd_find_best_session` makes, rather than whichever session was attached last according to a stale file (#603). A bare `attach` with nothing to attach to prints `no sessions` (#605).
@@ -223,6 +249,8 @@ A command with no `-t` reaches the session with the most recent activity, the sa
 ### UTF-8 and CJK Support
 
 Multi-byte UTF-8 characters (box-drawing, emoji, CJK text) render correctly in panes. Pasting CJK text no longer crashes the session. Japanese and Korean IME input is handled with minimal latency (the paste-detection heuristic was tuned to avoid misidentifying rapid IME bursts).
+
+Emoji clusters take the columns tmux gives them (#749). A ZWJ sequence such as a family, an emoji with a skin tone modifier, a flag spelled with two regional indicators, and a character followed by the variation selector U+FE0F each occupy one cell two columns wide, so `U+1F468 ZWJ U+1F469 ZWJ U+1F467 ZWJ U+1F466` moves the cursor two columns, not eight. The rules are tmux's `utf8_should_combine` (utf8-combined.c) and `screen_write_combine` (screen-write.c), including tmux's 32 byte limit on one cell, and command prompts count columns with the same rule. Windows Terminal, VS Code, JetBrains, WezTerm, Alacritty, ConEmu and conhost draw these sequences as one glyph too; mintty is the known outlier and draws the parts separately.
 
 ### Window-scoped Options
 
@@ -250,6 +278,22 @@ Which store a write lands in follows the option NAME, as in tmux, so `setw statu
 Before #648 psmux kept a single ordinary option store and `-w` selected the same map as `-g`. The visible symptom was a reporting one (`zero=on one=on global=on`), but the pane reaper read that one flag for every window, so ordinary panes in an untargeted window stopped closing after `exit`. `-t` also dropped the window NAME and acted on the active window; it now resolves names, indices, `@id` and tmux's symbolic window spellings on the CLI, TCP, command-prompt and config-file routes alike.
 
 Two window options keep a dedicated field alongside the table because other code reads them directly: `automatic-rename` still reports `off` for a window born with `-n NAME` (#266) and `window-size` still drives `resize-window`. Both stay in step with the table on a write and on a `-u`.
+
+### Session-scoped Options
+
+A session option set without `-g` belongs to the session, and the global table is its parent, as in tmux (#803):
+
+```text
+psmux set -g -t pr prefix C-a      # global C-a, session C-a (inherited)
+psmux set    -t pr prefix C-x      # global C-a, session C-x
+psmux set -u -t pr prefix          # global C-a, session C-a again
+```
+
+`set -g` writes only the global value, even while the session holds its own, and `set -u` drops the session's value so the global shows through again; with no session value it changes nothing. `-o` without `-g` asks the session's own value, `-a` appends to the scope it names, and a boolean named with no value toggles at that scope. `show -g` prints the global values, `show -A` marks every session option the session inherits with tmux's `*`, and `show` and `show -v <name>` print the value the session uses. This is what makes the nested session toggle (see `set prefix None` above) give back the user's own prefix and `status-left` on the way out.
+
+What "global" means: psmux runs one server per session, so the global table is global to that session's server, the same as `set-environment -g`. A `set -g` sent to one session never reaches a session in another server, and it never did.
+
+Scope follows the option name, as in tmux: only options tmux keeps per session (`prefix`, `status-left`, `key-table`, `mouse`, and the other session options) get a session value. Server and window options and `@user` options keep the stores they had. A startup config runs before the session has a window, so a `set` line without `-g` there keeps landing in the global table, the rule an untargeted `-w` line follows; the command prompt, key bindings and a runtime `source-file` write the session's value. Two differences from tmux remain: a session that sets nothing still lists every option under `show` (tmux lists only the session's own entries there), and `show -v <name>` prints the inherited value where tmux prints nothing, so existing scripts keep working.
 
 ### Value-only `show-options -v`
 
@@ -349,6 +393,14 @@ set -g @kill-descendants off
 ```
 
 Explicit `kill-pane`, `kill-window`, and `kill-session` always terminate the pane's full process tree regardless of this option. See the Dead Panes section in [configuration.md](configuration.md) for details.
+
+### `default-terminal`: keep `xterm-256color` on Windows
+
+On Unix the program in a tmux pane talks to tmux's own terminal emulator, so `tmux-256color` describes it accurately. On Windows every pane program talks to the Windows console (conhost, or OpenConsole with `PSMUX_CONPTY_DIR`), and psmux sees what the console renders. The terminal the program really writes to is therefore the console, which behaves like an xterm.
+
+`tmux-256color` and `screen-256color` also cause a real problem with Neovim on Windows (#806). Their terminfo moves the cursor down one row with a bare line feed (`cud1=^J`). On its way to the Windows console that line feed becomes CR LF (Neovim's source blames libuv's implicit conversion), so the cursor lands in column 0 and the next write goes to the wrong place: in a vertical split the top row shows the right window's text at the left edge. Neovim already replaces `cud1` with `CSI B` on Windows, but only for xterm type terminals (`patch_terminfo_bugs` in `src/nvim/tui/tui.c`, neovim #10558). It reproduces the same way in a bare ConPTY with no psmux at all.
+
+Keep the default `set -g default-terminal "xterm-256color"`. On Windows it loses nothing, and truecolor still works through `terminal-overrides`.
 
 ## Format Variables
 

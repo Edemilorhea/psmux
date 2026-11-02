@@ -48,7 +48,7 @@ fn open_pane_pty(
 ) -> (
     Box<dyn portable_pty::MasterPty>,
     Box<dyn portable_pty::Child + Send + Sync>,
-    Box<dyn std::io::Write + Send>,
+    Box<dyn crate::pane::PaneInputSink>,
 ) {
     let (master, writer) = crate::util::stub_pane_pty(portable_pty::PtySize {
         rows,
@@ -78,11 +78,12 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None, win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,
@@ -363,7 +364,7 @@ fn type_search(app: &mut AppState, opener: &str, term: &str) {
     if opener.len() == 1 {
         crate::input::send_text_to_active(app, opener).unwrap();
     } else {
-        crate::input::send_key_to_active(app, opener, false).unwrap();
+        crate::input::send_key_to_active(app, opener).unwrap();
     }
     assert!(matches!(app.mode, Mode::CopySearch { .. }),
         "{opener} must open the copy mode search prompt");
@@ -371,7 +372,7 @@ fn type_search(app: &mut AppState, opener: &str, term: &str) {
         crate::input::send_text_to_active(app, &ch.to_string()).unwrap();
     }
     // The CLI lowercases named keys before they reach this dispatcher.
-    crate::input::send_key_to_active(app, "enter", false).unwrap();
+    crate::input::send_key_to_active(app, "enter").unwrap();
 }
 
 #[test]

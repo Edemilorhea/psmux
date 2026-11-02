@@ -128,10 +128,15 @@ fn powershell_classifies_powershell_however_it_is_spelled() {
     assert_family("powershell", RehomeSyntax::PowerShell);
 }
 
-/// Nushell has its own dialect: the PowerShell form's `$PWD.ProviderPath` is a
-/// Nushell parse error, so every spelling of nushell must select it.
+/// Nushell used to keep the platform default — the PowerShell form, which
+/// is a parse error in nu (`nu::parser::env_var_not_var` on `$PWD`, so the
+/// `cd` never ran either); tests-rs/test_nu_rehome.rs pins its own dialect
+/// now. #672 is about SPELLING, not about which family a shell is in, so
+/// what is pinned here is that every spelling of nushell lands in the same
+/// place as every other: the fallback must not be reached for some spellings
+/// and skipped for others.
 #[test]
-fn nushell_classifies_nu_however_it_is_spelled() {
+fn nushell_classifies_the_same_however_it_is_spelled() {
     assert_family("nu", RehomeSyntax::Nu);
 }
 

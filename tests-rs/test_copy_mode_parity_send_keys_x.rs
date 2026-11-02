@@ -61,12 +61,12 @@ fn make_pane() -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None,
-        win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,
@@ -74,8 +74,7 @@ fn make_pane() -> crate::types::Pane {
         bell_pending: Arc::new(AtomicBool::new(false)),
         cpr_pending: Arc::new(AtomicBool::new(false)),
         color_query_pending: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        copy_state: None,
-        live_term: None,
+        copy_state: None, live_term: None,
         pane_style: None,
         pane_options: Default::default(),
         squelch_until: None,
@@ -126,10 +125,7 @@ fn send_keys_x_outside_copy_mode_is_not_in_a_mode() {
     let mut a = app(false);
     let r = run_send_keys_x(&mut a, "history-top", 1);
     assert_eq!(r, Err("not in a mode".to_string()));
-    assert!(
-        matches!(a.mode, Mode::Passthrough),
-        "tmux never enters a mode for -X"
-    );
+    assert!(matches!(a.mode, Mode::Passthrough), "tmux never enters a mode for -X");
     assert_eq!(a.copy_scroll_offset, 0);
 }
 
@@ -146,10 +142,7 @@ fn cancel_through_send_keys_x_leaves_copy_mode_and_a_second_is_refused() {
     let mut a = app(true);
     assert_eq!(run_send_keys_x(&mut a, "cancel", 1), Ok(()));
     assert!(matches!(a.mode, Mode::Passthrough));
-    assert_eq!(
-        run_send_keys_x(&mut a, "cancel", 1),
-        Err("not in a mode".to_string())
-    );
+    assert_eq!(run_send_keys_x(&mut a, "cancel", 1), Err("not in a mode".to_string()));
 }
 
 // ══════════════ 4. the -N count ══════════════
@@ -223,14 +216,112 @@ fn page_up_copy_mode_commands_are_read_by_their_flags() {
     assert!(pages_up("copy-mode -u \\; send-keys -X cursor-up"));
     assert!(!pages_up("copy-mode"));
     assert!(!pages_up("copy-mode -H"));
-    assert!(
-        !pages_up("copy-mode -t my-ubuntu"),
-        "a target containing -u is not the -u flag"
-    );
+    assert!(!pages_up("copy-mode -t my-ubuntu"), "a target containing -u is not the -u flag");
     assert!(!pages_up("copy-mode -tsess-u"));
     assert!(!pages_up("new-window -u"));
-    assert!(
-        !pages_up("select-pane \\; copy-mode -u"),
-        "only the first command decides, as before"
-    );
+    assert!(!pages_up("select-pane \\; copy-mode -u"), "only the first command decides, as before");
+}
+
+// ══════════════ copy-selection and copy-pipe variants ══════════════
+//
+// tmux window-copy.c, measured with tmux 3.4 (select two cells, run the
+// command, read pane_in_mode / selection_present):
+//   copy-selection             stays in copy mode, selection cleared
+//   copy-selection-no-clear    stays, selection kept
+//   copy-selection-and-cancel  leaves copy mode
+//   copy-pipe / -no-clear / -and-cancel  the same three
+// psmux kept the selection after copy-selection and copy-pipe, and ran
+// `copy-pipe-no-clear` as copy-pipe with the pipe command "-no-clear".
+
+fn selected(cmd: &str) -> AppState {
+    let mut a = app(true);
+    a.copy_pos = Some((ROWS - 3, 0));
+    assert_eq!(run_send_keys_x(&mut a, "begin-selection", 1), Ok(()));
+    assert_eq!(run_send_keys_x(&mut a, "cursor-right", 2), Ok(()));
+    assert!(a.copy_anchor.is_some(), "a selection before {}", cmd);
+    assert_eq!(run_send_keys_x(&mut a, cmd, 1), Ok(()));
+    a
+}
+
+#[test]
+fn copy_selection_clears_and_stays() {
+    let a = selected("copy-selection");
+    assert!(a.mode.in_copy());
+    assert!(a.copy_anchor.is_none(), "copy-selection clears the selection");
+    assert!(!a.paste_buffers.is_empty(), "and copied it");
+}
+
+#[test]
+fn copy_selection_no_clear_keeps_it() {
+    let a = selected("copy-selection-no-clear");
+    assert!(a.mode.in_copy());
+    assert!(a.copy_anchor.is_some());
+}
+
+#[test]
+fn copy_selection_and_cancel_leaves() {
+    let a = selected("copy-selection-and-cancel");
+    assert!(!a.mode.in_copy());
+}
+
+#[test]
+fn copy_pipe_variants_follow_tmux() {
+    let a = selected("copy-pipe");
+    assert!(a.mode.in_copy() && a.copy_anchor.is_none(), "copy-pipe clears and stays");
+    let a = selected("copy-pipe-no-clear");
+    assert!(a.mode.in_copy() && a.copy_anchor.is_some(), "copy-pipe-no-clear keeps the selection");
+    let a = selected("copy-pipe-and-cancel");
+    assert!(!a.mode.in_copy(), "copy-pipe-and-cancel leaves");
+}
+
+// ══════════════ the copy-line family and append-selection ══════════════
+//
+// tmux 3.4 (window_copy_do_copy_line / _end_of_line, append_selection):
+// only the -and-cancel spellings leave copy mode; the others copy, clear the
+// selection and keep the cursor. psmux left copy mode on copy-end-of-line
+// and copy-line (copy-line also kept the selection), ignored
+// copy-pipe-end-of-line, copy-line-and-cancel and both copy-pipe-line verbs,
+// and kept the selection after append-selection.
+
+fn at_line(cmd: &str) -> (AppState, Option<(u16, u16)>) {
+    let mut a = app(true);
+    a.copy_pos = Some((ROWS - 3, 2));
+    let before = a.copy_pos;
+    assert_eq!(run_send_keys_x(&mut a, cmd, 1), Ok(()));
+    (a, before)
+}
+
+#[test]
+fn copy_line_family_stays_unless_cancel() {
+    for cmd in ["copy-line", "copy-end-of-line", "copy-pipe-line", "copy-pipe-end-of-line"] {
+        let (a, before) = at_line(cmd);
+        assert!(a.mode.in_copy(), "{} stays in copy mode", cmd);
+        assert!(a.copy_anchor.is_none(), "{} leaves no selection", cmd);
+        assert_eq!(a.copy_pos, before, "{} keeps the cursor", cmd);
+        assert!(!a.paste_buffers.is_empty(), "{} copied", cmd);
+    }
+    for cmd in ["copy-line-and-cancel", "copy-end-of-line-and-cancel",
+                "copy-pipe-line-and-cancel", "copy-pipe-end-of-line-and-cancel"] {
+        let (a, _) = at_line(cmd);
+        assert!(!a.mode.in_copy(), "{} leaves copy mode", cmd);
+        assert!(!a.paste_buffers.is_empty(), "{} copied", cmd);
+    }
+}
+
+#[test]
+fn copy_line_copies_the_whole_line_and_end_of_line_the_rest() {
+    let (a, _) = at_line("copy-line");
+    let line = a.paste_buffers[0].data.clone();
+    let (b, _) = at_line("copy-end-of-line");
+    let rest = b.paste_buffers[0].data.clone();
+    assert!(line.starts_with("line"), "{:?}", line);
+    assert!(line.ends_with(&rest) && rest.len() + 2 == line.len(), "line {:?} rest {:?}", line, rest);
+}
+
+#[test]
+fn append_selection_clears_and_stays() {
+    let a = selected("append-selection");
+    assert!(a.mode.in_copy() && a.copy_anchor.is_none());
+    let a = selected("append-selection-and-cancel");
+    assert!(!a.mode.in_copy() && a.copy_anchor.is_none());
 }

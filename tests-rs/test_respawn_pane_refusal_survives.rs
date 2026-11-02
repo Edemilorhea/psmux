@@ -58,12 +58,13 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
         mouse_input_cache: None,
-        win32_input_latched: false,
+        win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,
@@ -254,7 +255,11 @@ fn both_respawn_arms_report_the_error_to_the_requesting_client() {
         ("CtrlReq::RespawnWindow(", "respawn window failed: "),
     ] {
         let at = body.find(arm).unwrap_or_else(|| panic!("{arm} arm not found"));
-        let window = &body[at..(at + 2200).min(body.len())];
+        // The arm runs up to the next `CtrlReq::` arm. A fixed length broke
+        // when the RespawnPane arm grew a floating pane branch (#793).
+        let rest = &body[at + arm.len()..];
+        let end = rest.find("CtrlReq::").map_or(body.len(), |e| at + arm.len() + e);
+        let window = &body[at..end];
         assert!(
             window.contains("resp.send(Err("),
             "{arm} must return its refusal to the originating request"
@@ -285,6 +290,8 @@ fn both_respawn_arms_report_the_error_to_the_requesting_client() {
 ///     vestigial. NOT user-reachable.
 ///   * `dump_layout_json*` / `list_windows_json*` / `list_tree_json` —
 ///     `serde_json` on plain owned structs. NOT user-reachable.
+///   * `refresh_program_status_tabs` — its only fallible operation delegates
+///     to `list_windows_json_with_tabs` above. NOT user-reachable.
 ///   * `send_{text,key,bytes,paste}_to_active` — every branch swallows its
 ///     write and lock failures and returns `Ok(())`. NOT user-reachable.
 ///   * `map_err` / `ok_or_else` / `resolve_window_spec` — inside the
@@ -303,6 +310,7 @@ fn every_question_mark_in_the_event_loop_is_a_classified_one() {
         "dump_layout_json_fast",
         "list_windows_json",
         "list_windows_json_with_tabs",
+        "refresh_program_status_tabs",
         "list_tree_json",
         "send_text_to_active",
         "send_key_to_active",

@@ -13,6 +13,11 @@
 /// `bind-key -n PageUp copy-mode -u`.
 pub const ROOT_DEFAULTS: &[(&str, &str)] = &[];
 
+/// The arguments of the `'` entry in PREFIX_DEFAULTS after `command-prompt`.
+/// The client opens the window index prompt from these when the key arrives
+/// before the first state sync, and for the old `select-window-index` name.
+pub const WINDOW_INDEX_PROMPT_ARGS: &str = "-T window-target -p index \"select-window -t ':%%'\"";
+
 /// Default prefix-table keybindings.
 /// Each entry is `(key_string, command_string)`.
 /// The overlay and `list-keys` both use this as the canonical source
@@ -34,7 +39,15 @@ pub const PREFIX_DEFAULTS: &[(&str, &str)] = &[
     ("w",       "choose-tree"),
     ("&",       "confirm-before -p 'kill-window #W? (y/n)' kill-window"),
     (",",       "rename-window"),
-    ("'",       "select-window-index"),
+    // tmux binds `'` to a plain prompt (key-bindings.c:364, tag 3.7c):
+    //     command-prompt -T window-target -pindex { select-window -t ':%%' }
+    // so the answer goes through the prompt editor every other prompt uses,
+    // with its history, and `select-window` resolves an index or a name. It
+    // used to be `select-window-index`, a box of the client's own that took
+    // four keys and let the rest reach the pane (#821). `-T window-target` is
+    // kept for the reason given for `.` below. The client opens the same
+    // prompt from WINDOW_INDEX_PROMPT_ARGS before the first state sync.
+    ("'",       "command-prompt -T window-target -p index \"select-window -t ':%%'\""),
     // tmux binds `.` by default: prompt for an index and move the current
     // window there. Measured on tmux 3.6a, `list-keys -T prefix` renders it as
     //     command-prompt -T target { move-window -t "%%" }
@@ -79,6 +92,8 @@ pub const PREFIX_DEFAULTS: &[(&str, &str)] = &[
     ("{",       "swap-pane -U"),
     ("}",       "swap-pane -D"),
     ("!",       "break-pane"),
+    // tmux key-bindings.c: `bind -N 'New floating pane' * { new-pane }` (#767).
+    ("*",       "new-pane"),
 
     // ── Pane resize (Ctrl+Arrow = 1 cell) ──
     ("C-Up",    "resize-pane -U"),
@@ -122,9 +137,13 @@ pub const PREFIX_DEFAULTS: &[(&str, &str)] = &[
     ("?",       "list-keys"),
     ("i",       "display-message"),
     ("t",       "clock-mode"),
-    ("s",       "choose-session"),
+    ("s",       "choose-tree -Zs"),
     ("(",       "switch-client -p"),
     (")",       "switch-client -n"),
+    // tmux: bind -N 'Switch to the last client' L { switch-client -l }
+    // (key-bindings.c:419). The server resolves it from this client's own
+    // history (issue #566), so it is sent there, never cycled client side.
+    ("L",       "switch-client -l"),
     ("v",       "rectangle-toggle"),
     ("y",       "copy-yank"),
 ];
@@ -137,8 +156,8 @@ pub const PREFIX_DEFAULTS: &[(&str, &str)] = &[
 /// takes them away. psmux runs these keys through its built-in handlers
 /// (`input.rs`), so these lists record what those handlers do, each written as
 /// the `send-keys -X` command that does the same thing. They describe PSMUX,
-/// not tmux: where the built-in handler differs from tmux's default (vi `v`
-/// begins a selection here, `y` copies) the psmux behaviour is what is listed,
+/// not tmux: where the built-in handler differs from tmux's default (`y`
+/// copies, emacs `v` begins a selection) the psmux behaviour is what is listed,
 /// and keys the handlers do not treat (BSpace, the tmux `command-prompt -N`
 /// digit bindings) are left out. Digits still work as a repeat count, and
 /// `i`/`a` still start a text object; neither has a `send-keys -X` spelling,
@@ -157,13 +176,14 @@ pub const COPY_MODE_VI_DEFAULTS: &[(&str, &str)] = &[
     ("C-v", "send-keys -X rectangle-toggle"),
     ("C-y", "send-keys -X scroll-up"),
     ("Enter", "send-keys -X copy-pipe-and-cancel"),
-    ("Escape", "send-keys -X cancel"),
+    ("Escape", "send-keys -X clear-selection"),
     ("Space", "send-keys -X begin-selection"),
     ("$", "send-keys -X end-of-line"),
     ("%", "send-keys -X next-matching-bracket"),
     (",", "send-keys -X jump-reverse"),
     ("/", "send-keys -X search-forward"),
     ("0", "send-keys -X start-of-line"),
+    (":", "command-prompt -p'(goto line)' { send -X goto-line -- '%%' }"),
     (";", "send-keys -X jump-again"),
     ("?", "send-keys -X search-backward"),
     ("A", "send-keys -X append-selection-and-cancel"),
@@ -198,7 +218,7 @@ pub const COPY_MODE_VI_DEFAULTS: &[(&str, &str)] = &[
     ("q", "send-keys -X cancel"),
     ("r", "send-keys -X refresh-from-pane"),
     ("t", "send-keys -X jump-to-forward"),
-    ("v", "send-keys -X begin-selection"),
+    ("v", "send-keys -X rectangle-toggle"),
     ("w", "send-keys -X next-word"),
     ("y", "send-keys -X copy-selection-and-cancel"),
     ("z", "send-keys -X scroll-middle"),
@@ -341,7 +361,7 @@ pub fn copy_mode_vi_lines() -> Vec<String> {
 
 const COPY_MODE_VI: &[(&str, &str)] = &[
     // Exit
-    ("Escape",    "cancel (exit copy mode)"),
+    ("Escape",    "clear-selection (stay in copy mode)"),
     ("q",         "cancel (exit copy mode)"),
     // Cursor movement
     ("h",         "cursor-left"),
@@ -411,6 +431,8 @@ const COPY_MODE_VI: &[(&str, &str)] = &[
     ("?",         "search-backward"),
     ("n",         "search-again"),
     ("N",         "search-reverse"),
+    // Goto line
+    (":",         "command-prompt -p'(goto line)' { send -X goto-line -- '%%' }"),
     // Registers / text objects
     ("\"{a-z}",   "set register for next yank"),
     ("aw",        "select-word (a word)"),
@@ -517,7 +539,7 @@ const CLI_COMMANDS: &[(&str, &str, &str)] = &[
     ("capture-pane",      "capturep", "Capture pane contents to buffer"),
     ("display-panes",     "displayp", "Show pane numbers"),
     ("join-pane",         "joinp",    "Move a pane into another window"),
-    ("kill-pane",         "killp",    "Kill the active pane"),
+    ("kill-pane",         "killp",    "Kill the active pane (-a: all others)"),
     ("last-pane",         "lastp",    "Select the previously active pane"),
     ("move-pane",         "movep",    "Move a pane to another window"),
     ("pipe-pane",         "pipep",    "Pipe pane output to a command"),
@@ -558,7 +580,6 @@ const CLI_COMMANDS: &[(&str, &str, &str)] = &[
     ("display-message",   "display",  "Display a message / pane info"),
     ("display-popup",     "popup",    "Display a popup window"),
     ("list-commands",     "lscm",     "List available commands"),
-    ("server-info",       "info",     "Show server information"),
     // Misc
     ("confirm-before",    "confirm",  "Confirm before running command"),
     ("if-shell",          "if",       "Conditional command execution"),
@@ -591,23 +612,27 @@ const OPTIONS_REF: &[(&str, &str)] = &[
     ("prefix",                     "C-b"),
     ("prefix2",                    "none"),
     // Behaviour
-    ("escape-time",                "500"),
+    ("escape-time",                "10"),
     ("base-index",                 "0"),
     ("pane-base-index",            "0"),
     ("history-limit",              "2000"),
     ("mouse",                      "on"),
     ("mode-keys",                  "emacs"),
     ("focus-events",               "off"),
+    ("program-status",             "off"),
     ("remain-on-exit",             "off"),
+    ("remain-on-exit-format",      "Pane is dead (...)"),
     ("renumber-windows",           "off"),
     ("aggressive-resize",          "off"),
     ("automatic-rename",           "on"),
     ("synchronize-panes",          "off"),
     ("set-titles",                 "off"),
     ("allow-passthrough",          "off"),
+    ("sixel",                      "auto"),
+    ("input-buffer-size",          "1048576"),
     ("priority",                   "above-normal"),
     ("default-command",            "(system shell)"),
-    ("word-separators",            "\" -_@\""),
+    ("word-separators",            "\"!\\\"#$%&'()*+,-./:;<=>?@[\\\\]^`{|}~\""),
     // Display timing
     ("display-time",               "750"),
     ("display-panes-time",         "1000"),
@@ -621,6 +646,8 @@ const OPTIONS_REF: &[(&str, &str)] = &[
     ("status-left-length",         "10"),
     ("status-right-length",        "40"),
     ("status-style",               "bg=green,fg=black"),
+    ("status-bg",                  "default"),
+    ("status-fg",                  "default"),
     ("status-left-style",          "\"\""),
     ("status-right-style",         "\"\""),
     // Window status
@@ -648,17 +675,17 @@ const OPTIONS_REF: &[(&str, &str)] = &[
     ("visual-bell",                "off"),
     ("bell-action",                "any"),
     // Layout
-    ("main-pane-width",            "0 (60% heuristic)"),
-    ("main-pane-height",           "0 (60% heuristic)"),
+    ("main-pane-width",            "80"),
+    ("main-pane-height",           "24"),
     // Copy / Clipboard
     ("copy-command",               "\"\""),
     // Unicode
     ("codepoint-widths",           "\"\""),
-    ("terminal-overrides",         "\"\""),
-    ("set-clipboard",              "on"),
+    ("terminal-overrides",         "linux*:AX@"),
+    ("set-clipboard",              "external"),
     ("set-titles-string",          "\"\""),
     // psmux extensions
-    ("cursor-style",               "\"\""),
+    ("cursor-style",               "default"),
     ("cursor-blink",               "off"),
     ("prediction-dimming",         "off"),
     ("allow-predictions",          "off"),

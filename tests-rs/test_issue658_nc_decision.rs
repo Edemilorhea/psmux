@@ -42,10 +42,7 @@ fn nothing_changed_is_answered_nc() {
 
 #[test]
 fn a_pending_metadata_change_defeats_nc() {
-    let after_window_switch = NcInputs {
-        meta_dirty: true,
-        ..quiet()
-    };
+    let after_window_switch = NcInputs { meta_dirty: true, ..quiet() };
     assert!(
         !nc_allowed(after_window_switch),
         "meta_dirty is set and nothing else is: that is exactly a window switch \
@@ -56,45 +53,24 @@ fn a_pending_metadata_change_defeats_nc() {
 
 #[test]
 fn pane_output_still_defeats_nc() {
-    assert!(!nc_allowed(NcInputs {
-        state_dirty: true,
-        ..quiet()
-    }));
+    assert!(!nc_allowed(NcInputs { state_dirty: true, ..quiet() }));
 }
 
 #[test]
 fn every_other_reason_still_defeats_nc() {
     assert!(
-        !nc_allowed(NcInputs {
-            allow_nc: false,
-            ..quiet()
-        }),
+        !nc_allowed(NcInputs { allow_nc: false, ..quiet() }),
         "a one-shot connection holds no previous frame, so NC would mean nothing to it"
     );
-    assert!(!nc_allowed(NcInputs {
-        bell_forward: true,
-        ..quiet()
-    }));
-    assert!(!nc_allowed(NcInputs {
-        has_squelch: true,
-        ..quiet()
-    }));
-    assert!(!nc_allowed(NcInputs {
-        have_cached_frame: false,
-        ..quiet()
-    }));
+    assert!(!nc_allowed(NcInputs { bell_forward: true, ..quiet() }));
+    assert!(!nc_allowed(NcInputs { has_squelch: true, ..quiet() }));
+    assert!(!nc_allowed(NcInputs { have_cached_frame: false, ..quiet() }));
     assert!(
-        !nc_allowed(NcInputs {
-            version_matches: false,
-            ..quiet()
-        }),
+        !nc_allowed(NcInputs { version_matches: false, ..quiet() }),
         "the cached frame no longer describes the live state"
     );
     assert!(
-        !nc_allowed(NcInputs {
-            seen_full_frame: false,
-            ..quiet()
-        }),
+        !nc_allowed(NcInputs { seen_full_frame: false, ..quiet() }),
         "this client has never been sent a frame, so there is nothing for NC to \
          refer back to"
     );

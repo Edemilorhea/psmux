@@ -147,6 +147,13 @@ function Get-PerfBinaryVersion {
 function Get-PerfMachineLoad {
     param([int]$SampleMs = 1000)
     $pct = $null
+    # Per process CPU over the same second the counter samples, so a loaded
+    # sample can say WHO loaded it.  Sweep 2026-10-02 failed five perf gates on
+    # a box where 48 orphaned pstop.exe each burned half a core, and the gates
+    # only said "load 100%".
+    $cpuBefore = @{}
+    $swTop = [System.Diagnostics.Stopwatch]::StartNew()
+    try { foreach ($p in Get-Process -ErrorAction SilentlyContinue) { try { $cpuBefore[$p.Id] = $p.TotalProcessorTime.TotalMilliseconds } catch { } } } catch { }
     try {
         $s = Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 1 -MaxSamples 1 -ErrorAction Stop
         $pct = [math]::Round([double]($s.CounterSamples | Select-Object -First 1 -ExpandProperty CookedValue), 1)
@@ -161,12 +168,50 @@ function Get-PerfMachineLoad {
         if ($pct -gt 100) { $pct = 100.0 }
     }
     $procs = 0
-    try { $procs = @(Get-Process -ErrorAction SilentlyContinue).Count } catch { }
+    $top = ""
+    try {
+        $after = @(Get-Process -ErrorAction SilentlyContinue)
+        $procs = $after.Count
+        if ($null -ne $pct -and $pct -ge 5) {
+            $wallMs = [math]::Max(1.0, $swTop.Elapsed.TotalMilliseconds)
+            $cores = [Environment]::ProcessorCount
+            $rows = foreach ($p in $after) {
+                if (-not $cpuBefore.ContainsKey($p.Id)) { continue }
+                $d = 0.0
+                try { $d = $p.TotalProcessorTime.TotalMilliseconds - $cpuBefore[$p.Id] } catch { continue }
+                if ($d -le 0) { continue }
+                [pscustomobject]@{ Id = $p.Id; Name = $p.ProcessName; Pct = $d * 100.0 / ($wallMs * $cores) }
+            }
+            $best = @($rows | Sort-Object Pct -Descending | Select-Object -First 5)
+            if ($best.Count) {
+                $parents = @{}
+                try {
+                    $ids = ($best | ForEach-Object { "ProcessId=$($_.Id)" }) -join ' OR '
+                    foreach ($c in Get-CimInstance Win32_Process -Filter $ids -ErrorAction Stop) { $parents[[int]$c.ProcessId] = [int]$c.ParentProcessId }
+                } catch { }
+                $top = ($best | ForEach-Object {
+                    $pp = if ($parents.ContainsKey($_.Id)) { " ppid " + $parents[$_.Id] } else { "" }
+                    "{0}:{1}{2} {3:N1}% ({4:N2} cores)" -f $_.Name, $_.Id, $pp, $_.Pct, ($_.Pct * $cores / 100.0)
+                }) -join ", "
+            }
+        }
+    } catch { }
     return [ordered]@{
         at          = (Get-Date).ToString("o")
         cpu_pct     = $pct
         process_cnt = $procs
+        # Empty when the box was under 5 percent; otherwise the five busiest
+        # processes over the sampled second, in percent of TOTAL cpu.
+        top_cpu     = $top
     }
+}
+
+# One line naming the busiest processes of the most loaded sample, for a
+# gate's "machine load" line.  Empty when no sample reached 5 percent.
+function Get-PerfLoadTopText {
+    $worst = $script:PerfLoadSamples | Where-Object { $null -ne $_.cpu_pct } | Sort-Object { $_.cpu_pct } -Descending | Select-Object -First 1
+    if (-not $worst -or -not $worst.top_cpu) { return "" }
+    return ("  top cpu at the {0}% sample: {1}" -f $worst.cpu_pct, $worst.top_cpu)
 }
 
 # Samples accumulate for the life of the suite process. A gate calls
@@ -242,6 +287,9 @@ function Get-PerfEnvelope {
 
 function Get-PerfMetricsDir {
     param([string]$MetricsDir = "")
+    # PSMUX_METRICS_DIR sends an A/B or bisect run (old builds, forced options)
+    # somewhere else, so it never lands in the trend tests\perf_summary.ps1 reads.
+    if (-not $MetricsDir -and $env:PSMUX_METRICS_DIR) { $MetricsDir = $env:PSMUX_METRICS_DIR }
     if (-not $MetricsDir) { $MetricsDir = Join-Path $env:USERPROFILE ".psmux-test-data\metrics" }
     if (-not (Test-Path $MetricsDir)) { New-Item -ItemType Directory -Force -Path $MetricsDir | Out-Null }
     return $MetricsDir
@@ -286,7 +334,8 @@ function Get-PerfDataDir {
 function Get-PerfServerPid {
     param([string]$Ns, [string]$Session, [string]$DataDir = "")
     if (-not $DataDir) { $DataDir = Get-PerfDataDir }
-    $f = Join-Path $DataDir "${Ns}__$Session.pid"
+    # No namespace is the default socket, whose anchor carries no prefix.
+    $f = if ($Ns) { Join-Path $DataDir "${Ns}__$Session.pid" } else { Join-Path $DataDir "$Session.pid" }
     if (-not (Test-Path $f)) { return 0 }
     $txt = ""
     try { $txt = (Get-Content -LiteralPath $f -Raw).Trim() } catch { return 0 }
@@ -389,6 +438,52 @@ function Measure-PerfIdleCpu {
     }
 }
 
+# The whole process tree under one root (the server): pane shells, the spare
+# shells of the warm pool, their console hosts, the standby server. The server's
+# own working set is ~16 MB while each spare pwsh and its console host is ~45 to
+# 50 MB, so the pool's memory is invisible in the server+client numbers and
+# shows up only here. Matched by parent pid with a creation time check, so a
+# recycled pid cannot pull a stranger's process into the sum.
+function Get-PerfTreeMemory {
+    param([int]$RootPid)
+    $o = [ordered]@{ processes = 0; ws_mb = 0.0; private_mb = 0.0; by_name = [ordered]@{}; pids = @() }
+    if ($RootPid -le 0) { return $o }
+    try { $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, WorkingSetSize, PrivatePageCount, CreationDate -ErrorAction Stop) }
+    catch { return $o }
+    $byParent = @{}
+    foreach ($p in $all) {
+        $k = [int]$p.ParentProcessId
+        if (-not $byParent.ContainsKey($k)) { $byParent[$k] = New-Object System.Collections.Generic.List[object] }
+        $byParent[$k].Add($p)
+    }
+    $root = $all | Where-Object { $_.ProcessId -eq $RootPid } | Select-Object -First 1
+    if (-not $root) { return $o }
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue($root)
+    $seen = @{}
+    while ($queue.Count -gt 0) {
+        $p = $queue.Dequeue()
+        if ($seen.ContainsKey([int]$p.ProcessId)) { continue }
+        $seen[[int]$p.ProcessId] = $true
+        $o.processes++
+        $o.pids += [int]$p.ProcessId
+        $o.ws_mb += [double]$p.WorkingSetSize / 1MB
+        $o.private_mb += [double]$p.PrivatePageCount / 1MB
+        $n = [IO.Path]::GetFileNameWithoutExtension([string]$p.Name).ToLower()
+        if (-not $o.by_name.Contains($n)) { $o.by_name[$n] = 0 }
+        $o.by_name[$n]++
+        if ($byParent.ContainsKey([int]$p.ProcessId)) {
+            foreach ($c in $byParent[[int]$p.ProcessId]) {
+                if ($c.CreationDate -and $p.CreationDate -and $c.CreationDate -lt $p.CreationDate) { continue }
+                $queue.Enqueue($c)
+            }
+        }
+    }
+    $o.ws_mb = [math]::Round($o.ws_mb, 1)
+    $o.private_mb = [math]::Round($o.private_mb, 1)
+    return $o
+}
+
 # Working set / private bytes of a snapshot, flattened for the JSON, plus the
 # server+client totals that are the number the owner actually reads.
 function Get-PerfMemorySummary {
@@ -421,4 +516,109 @@ function Format-PerfResourceLine {
     }
     if ($parts.Count -eq 0) { return "$Label : no process found" }
     return ("{0} : {1}" -f $Label, ($parts -join "  |  "))
+}
+
+# ── splitting a shell keystroke into the shell's part and psmux's part ──
+#
+# With pwsh in the pane, keystroke to screen is two terms in series: the time
+# the pane's own shell and conhost take to put the echo on the pseudoconsole
+# output pipe, and every psmux hop around it (client, socket, server loop, pty
+# write, and after the read: parse, frame, socket, client draw). Only the second
+# is psmux's. The first is a PSReadLine redraw that conhost serialises in two
+# frames with a timer wait between them, and how long that wait lasts depends
+# on the machine's timer state, not on psmux.
+#
+# That is why a floor measured in ANOTHER pseudoconsole host is not a like for
+# like baseline on its own. Measured 2026-09-30 on one machine, same minutes:
+# the standalone host (tests/conpty_echolat.cs) read 11.1ms while pwsh in a
+# psmux pane took 15.0ms from pty write to the read carrying the character; on
+# every earlier day both read about 15.7. Neither psmux build moved it: an A/B
+# of 39ac085 against 99bfd9e, three interleaved pairs, agreed to 0.1ms, and a
+# later run caught the pane itself at 11.8. Subtracting a floor that sits in a
+# different timer state from the pane reported 4 to 5ms of "psmux overhead"
+# that psmux never spent.
+#
+# So the shell cell runs with PSMUX_PTY_TRACE on and splits every keystroke
+# with the server's own QPC stamps (src/pty_trace.rs): `w` is psmux finishing
+# the pty write of the key, and the first `r` after it whose visible text holds
+# the character is the pane's echo coming back. shell = r - w, and
+# psmux = (appear - inject) - shell, per keystroke, on one clock (QPC is system
+# wide, and keylat logs its QPC base).
+#
+# Returns $null when the trace or the keylat log is unusable, so the caller
+# reports that instead of passing on missing data.
+function Get-PerfShellSplit {
+    param([string]$KeylatOut, [string]$TraceBase)
+    if (-not (Test-Path $KeylatOut)) { return $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $klog = Get-Content $KeylatOut
+    $base = $null; $freq = $null
+    $trials = @()
+    foreach ($l in $klog) {
+        $m = [regex]::Match($l, '^QPCBASE (\d+) freq (\d+)')
+        if ($m.Success) { $base = [int64]$m.Groups[1].Value; $freq = [double]$m.Groups[2].Value; continue }
+        $m = [regex]::Match($l, '^TRIALT (\d+) char=(\S) t0_ms=([0-9.]+) appear_ms=([0-9.]+)')
+        if ($m.Success) {
+            $trials += [pscustomobject]@{
+                ch = $m.Groups[2].Value
+                t0 = [double]::Parse($m.Groups[3].Value, $inv)
+                ap = [double]::Parse($m.Groups[4].Value, $inv)
+            }
+        }
+    }
+    if ($null -eq $base -or $trials.Count -eq 0) { return $null }
+
+    # The server is the one process that writes keys into a pane; the client's
+    # file and any warm standby's carry no `w`.
+    $dir = Split-Path -Parent $TraceBase
+    $leaf = Split-Path -Leaf $TraceBase
+    $events = $null
+    foreach ($f in @(Get-ChildItem -Path $dir -Filter "$leaf.*" -ErrorAction SilentlyContinue)) {
+        $ev = New-Object System.Collections.Generic.List[object]
+        $hasW = $false
+        foreach ($l in (Get-Content $f.FullName)) {
+            $p = $l.Split(' ', 5)
+            if ($p.Count -lt 5) { continue }
+            $st = $p[1]
+            if ($st -cne 'w' -and $st -cne 'r') { continue }
+            if ($st -ceq 'w') { $hasW = $true }
+            $ev.Add([pscustomobject]@{ t = [int64]$p[0]; s = $st; x = $p[4] })
+        }
+        if ($hasW) { $events = $ev; break }
+    }
+    if ($null -eq $events) { return $null }
+
+    $shell = New-Object System.Collections.Generic.List[double]
+    $own = New-Object System.Collections.Generic.List[double]
+    $cursor = 0
+    foreach ($tr in $trials) {
+        $t0q = $base + [int64]($tr.t0 * $freq / 1000.0)
+        $apq = $base + [int64]($tr.ap * $freq / 1000.0)
+        $wi = -1
+        for ($i = $cursor; $i -lt $events.Count; $i++) {
+            $e = $events[$i]
+            if ($e.t -gt $apq) { break }
+            if ($e.s -ceq 'w' -and $e.t -ge $t0q -and $e.x -ceq $tr.ch) { $wi = $i; break }
+        }
+        if ($wi -lt 0) { continue }
+        $cursor = $wi + 1
+        for ($j = $wi + 1; $j -lt $events.Count; $j++) {
+            $e = $events[$j]
+            if ($e.t -gt $apq) { break }
+            if ($e.s -cne 'r') { continue }
+            # Visible text only: drop CSI and OSC sequences, then any other
+            # escaped byte, so a colour code can never fake a match.
+            $vis = [regex]::Replace($e.x, '<E>\[[0-9;?<=>]*[ -/]*[@-~]', '')
+            $vis = [regex]::Replace($vis, '<E>\].*?(<07>|<E>\\)', '')
+            $vis = [regex]::Replace($vis, '<(E|CR|LF|[0-9A-F]{2})>', '')
+            if ($vis.Contains($tr.ch)) {
+                $s = ($e.t - $events[$wi].t) * 1000.0 / $freq
+                $shell.Add($s)
+                $own.Add(($tr.ap - $tr.t0) - $s)
+                break
+            }
+        }
+    }
+    if ($shell.Count -eq 0) { return $null }
+    return [pscustomobject]@{ Trials = $trials.Count; ShellMs = $shell.ToArray(); PsmuxMs = $own.ToArray() }
 }

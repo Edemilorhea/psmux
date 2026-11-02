@@ -55,10 +55,7 @@ fn old_build_with_a_record_reader_keeps_the_pipe() {
     // Issue #98: injected marker bytes reach an INPUT_RECORD reader as the
     // literal characters [ 2 0 0 ~.  The guard holds on every build and under
     // every override.
-    assert_eq!(
-        choose_paste_route(true, OLD, false, None, false),
-        PasteRoute::Pipe
-    );
+    assert_eq!(choose_paste_route(true, OLD, false, None, false), PasteRoute::Pipe);
     assert_eq!(
         choose_paste_route(true, OLD, false, Some(true), false),
         PasteRoute::Pipe
@@ -71,18 +68,12 @@ fn old_build_with_a_record_reader_keeps_the_pipe() {
 
 #[test]
 fn new_build_keeps_the_pipe_because_it_carries_the_markers() {
-    assert_eq!(
-        choose_paste_route(true, NEW, true, None, false),
-        PasteRoute::Pipe
-    );
+    assert_eq!(choose_paste_route(true, NEW, true, None, false), PasteRoute::Pipe);
 }
 
 #[test]
 fn an_unknown_build_keeps_todays_behaviour() {
-    assert_eq!(
-        choose_paste_route(true, None, true, None, false),
-        PasteRoute::Pipe
-    );
+    assert_eq!(choose_paste_route(true, None, true, None, false), PasteRoute::Pipe);
 }
 
 #[test]
@@ -92,13 +83,7 @@ fn the_boundary_build_is_on_the_pipe_side() {
         PasteRoute::Pipe
     );
     assert_eq!(
-        choose_paste_route(
-            true,
-            Some(PASTE_PIPE_BRACKET_MIN_BUILD - 1),
-            true,
-            None,
-            false
-        ),
+        choose_paste_route(true, Some(PASTE_PIPE_BRACKET_MIN_BUILD - 1), true, None, false),
         PasteRoute::Inject
     );
 }
@@ -124,25 +109,13 @@ fn a_supplied_host_takes_the_pipe_on_an_old_build() {
     // markers on the pipe (502 bytes, both markers, wide payload byte exact,
     // measured with PSMUX_PASTE_INJECT=0).  The build number describes the
     // inbox host, so it must not send such a pane through AttachConsole.
+    assert_eq!(choose_paste_route(true, OLD, true, None, true), PasteRoute::Pipe);
     assert_eq!(
-        choose_paste_route(true, OLD, true, None, true),
-        PasteRoute::Pipe
-    );
-    assert_eq!(
-        choose_paste_route(
-            true,
-            Some(PASTE_PIPE_BRACKET_MIN_BUILD - 1),
-            true,
-            None,
-            true
-        ),
+        choose_paste_route(true, Some(PASTE_PIPE_BRACKET_MIN_BUILD - 1), true, None, true),
         PasteRoute::Pipe
     );
     // Unknown build under a supplied host: still the pipe.
-    assert_eq!(
-        choose_paste_route(true, None, true, None, true),
-        PasteRoute::Pipe
-    );
+    assert_eq!(choose_paste_route(true, None, true, None, true), PasteRoute::Pipe);
 }
 
 #[test]
@@ -158,10 +131,7 @@ fn a_supplied_host_never_relaxes_the_other_guards() {
         PasteRoute::Pipe
     );
     // An unbracketed paste is the pipe under every host.
-    assert_eq!(
-        choose_paste_route(false, OLD, true, None, true),
-        PasteRoute::Pipe
-    );
+    assert_eq!(choose_paste_route(false, OLD, true, None, true), PasteRoute::Pipe);
 }
 
 // ── paste-buffer flags ────────────────────────────────────────────────────
@@ -191,20 +161,13 @@ fn a_flag_value_is_never_read_as_another_flag() {
 
 #[test]
 fn dash_r_implies_a_newline_separator_and_dash_s_wins() {
+    assert_eq!(parse_paste_buffer_args(&["-r"]).separator.as_deref(), Some("\n"));
     assert_eq!(
-        parse_paste_buffer_args(&["-r"]).separator.as_deref(),
-        Some("\n")
-    );
-    assert_eq!(
-        parse_paste_buffer_args(&["-r", "-s", "|"])
-            .separator
-            .as_deref(),
+        parse_paste_buffer_args(&["-r", "-s", "|"]).separator.as_deref(),
         Some("|")
     );
     assert_eq!(
-        parse_paste_buffer_args(&["-s", "|", "-r"])
-            .separator
-            .as_deref(),
+        parse_paste_buffer_args(&["-s", "|", "-r"]).separator.as_deref(),
         Some("|")
     );
 }
@@ -228,8 +191,12 @@ fn separator_replaces_every_newline() {
     assert_eq!(apply_separator("nolines", "|"), "nolines");
     assert_eq!(apply_separator("", "|"), "");
     assert_eq!(apply_separator("\n\n", "-"), "--");
-    // A CRLF buffer keeps its CR, exactly as tmux's memchr('\n') split does.
-    assert_eq!(apply_separator("a\r\nb", "|"), "a\r|b");
+    // Issue #719: a CRLF is ONE line break.  tmux's memchr('\n') split would
+    // keep the CR, which on Windows (a CRLF file through load-buffer, a
+    // clipboard paste) submits every line twice once the default CR
+    // separator is applied.  A lone CR is still data.
+    assert_eq!(apply_separator("a\r\nb", "|"), "a|b");
+    assert_eq!(apply_separator("a\rb", "|"), "a\rb");
 }
 
 // ── the default binding ───────────────────────────────────────────────────

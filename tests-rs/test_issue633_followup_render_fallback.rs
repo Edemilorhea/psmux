@@ -99,9 +99,6 @@ fn append_on_malformed_buffer_errs_and_leaves_buffer_intact() {
     let mut buf = String::from("not a json object");
     let before = buf.clone();
     let res = append_client_render_options_json(&mut buf, &formats.client_render_options);
-    assert!(
-        res.is_err(),
-        "a buffer without a closing brace must be refused"
-    );
+    assert!(res.is_err(), "a buffer without a closing brace must be refused");
     assert_eq!(buf, before, "a refused append must not corrupt the buffer");
 }

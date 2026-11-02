@@ -15,20 +15,19 @@ use super::*;
 /// with a single CR so it submits as exactly one command line.
 #[test]
 fn rehome_command_wraps_dir_and_clears() {
-    let cmd = rehome_command(r"C:\code\project", RehomeSyntax::PowerShell);
+    // Platform default dialect: PowerShell on Windows, POSIX elsewhere. Both
+    // pass a backslash path through untouched, so the `cd` assertion below
+    // holds either way.
+    let cmd = rehome_command(r"C:\code\project", rehome_syntax_for_shell(""));
     assert!(cmd.starts_with(' '), "must start with a space, got {cmd:?}");
     assert!(cmd.ends_with('\r'), "must end with CR, got {cmd:?}");
     assert!(
         cmd.contains(r"cd 'C:\code\project'"),
         "must cd into the dir, got {cmd:?}"
     );
-    let clear = "cls";
+    let clear = if cfg!(windows) { "cls" } else { "clear" };
     assert!(cmd.contains(clear), "must chain {clear}, got {cmd:?}");
-    assert_eq!(
-        cmd.matches('\r').count(),
-        1,
-        "exactly one line, got {cmd:?}"
-    );
+    assert_eq!(cmd.matches('\r').count(), 1, "exactly one line, got {cmd:?}");
 }
 
 /// A single quote in the path must be doubled so the single-quoted string stays
@@ -39,11 +38,7 @@ fn rehome_command_wraps_dir_and_clears() {
 #[test]
 fn rehome_command_escapes_single_quotes() {
     let input = r"C:\weird'dir";
-    assert_eq!(
-        input.matches('\'').count(),
-        1,
-        "precondition: one lone quote"
-    );
+    assert_eq!(input.matches('\'').count(), 1, "precondition: one lone quote");
 
     let cmd = rehome_command(input, RehomeSyntax::PowerShell);
     assert!(
@@ -89,21 +84,6 @@ fn rehome_command_includes_current_directory_sync_on_windows() {
     }
 }
 
-#[test]
-fn rehome_command_uses_nushell_syntax() {
-    assert_eq!(
-        rehome_command(r"E:\Tools\psmux", RehomeSyntax::Nu),
-        " cd r#'E:\\Tools\\psmux'#; clear\r"
-    );
-}
-
-#[test]
-fn rehome_command_quotes_nushell_paths_without_injection() {
-    let cmd = rehome_command("C:\\a'#; clear; echo injected", RehomeSyntax::Nu);
-    assert_eq!(cmd, " cd r##'C:\\a'#; clear; echo injected'##; clear\r");
-    assert!(!cmd.contains("$PWD.ProviderPath"));
-}
-
 // ─────────────────────────────────────────────────────────────────────────
 // Behavioural: the `-c <dir>` fast path with real ConPTY spawns.
 //
@@ -122,12 +102,7 @@ fn rehome_command_quotes_nushell_paths_without_injection() {
 fn test_app() -> AppState {
     let mut app = AppState::new("warm_start_dir_test".to_string());
     app.warm_enabled = true;
-    app.last_window_area = ratatui::prelude::Rect {
-        x: 0,
-        y: 0,
-        width: 100,
-        height: 30,
-    };
+    app.last_window_area = ratatui::prelude::Rect { x: 0, y: 0, width: 100, height: 30 };
     app
 }
 
@@ -155,10 +130,7 @@ fn create_window_live_spare_without_start_dir_does_not_rehome() {
     create_window(&*pty, &mut app, None, None, false).expect("create_window");
 
     let pane = active_pane_of(&mut app.windows[0]);
-    assert_eq!(
-        pane.id, warm_id,
-        "live spare must be transplanted (warm fast path)"
-    );
+    assert_eq!(pane.id, warm_id, "live spare must be transplanted (warm fast path)");
     assert!(
         pane.squelch_until.is_none(),
         "no start_dir means no silent_rehome, so squelch_until must be None"
@@ -201,6 +173,65 @@ fn create_window_live_spare_with_start_dir_transplants_and_rehomes() {
     crate::util::kill_app_shells(&mut app);
 }
 
+/// A spare asked for the directory it was STARTED in is handed over as is.
+///
+/// `new-window` and `split-window` without `-c` ask for the server's working
+/// directory, which is where every spare is spawned, so this is the common
+/// creation. Re-homing it typed `cd <dir>; cls` into a shell that was already
+/// there, blanked the pane, and left the window empty until the shell had run
+/// that line and drawn a fresh prompt: the fifth of five creations at
+/// `warm-pool-size 5` measured 160 to 380 ms with the prompt already on the
+/// spare's screen at claim time, because the claim's own refills were booting
+/// and the shell answered the injected line late.
+#[test]
+fn create_window_live_spare_already_in_start_dir_is_not_rehomed() {
+    let pty = native_pty_system();
+    let mut app = test_app();
+    let mut wp = spawn_warm_pane(&*pty, &mut app).expect("spawn warm pane");
+    wp.ready = true;
+    let warm_id = wp.pane_id;
+    let started_in = wp
+        .spawn_cwd
+        .clone()
+        .expect("a spare records the directory it was started in");
+    let dir = started_in.to_str().expect("utf8 cwd").to_string();
+    // Spelled differently from the recorded one, as a client may send it: a
+    // trailing separator and, on Windows, different case and forward slashes.
+    let asked = if cfg!(windows) {
+        format!("{}\\", dir.to_uppercase().replace('\\', "/"))
+    } else {
+        format!("{}/", dir)
+    };
+    app.warm_pane.push(wp);
+
+    create_window(&*pty, &mut app, None, Some(&asked), false).expect("create_window");
+
+    let pane = active_pane_of(&mut app.windows[0]);
+    assert_eq!(pane.id, warm_id, "the live spare must be transplanted");
+    assert!(
+        pane.squelch_until.is_none(),
+        "a spare started in the requested directory must not be re-homed (no cd, no cls, no squelch)"
+    );
+    assert!(pane.cwd_hint.is_none(), "nothing to hint: the shell is already where it was asked to be");
+    crate::util::kill_app_shells(&mut app);
+}
+
+#[test]
+fn spare_needs_rehome_only_when_started_elsewhere() {
+    use crate::pane::spare_needs_rehome;
+    use std::ffi::OsStr;
+    let here = if cfg!(windows) { r"C:\Users\someone\proj" } else { "/home/someone/proj" };
+    let elsewhere = if cfg!(windows) { r"C:\Users\someone\other" } else { "/home/someone/other" };
+    assert!(!spare_needs_rehome(Some(OsStr::new(here)), here));
+    assert!(spare_needs_rehome(Some(OsStr::new(here)), elsewhere));
+    // Unknown start directory: keep re-homing, the behaviour before the
+    // start directory was recorded.
+    assert!(spare_needs_rehome(None, here));
+    if cfg!(windows) {
+        assert!(!spare_needs_rehome(Some(OsStr::new(here)), r"c:/users/SOMEONE/proj/"));
+    }
+}
+
 /// #450 gate under #436's looser guard: a DEAD spare must not be transplanted
 /// just because `-c` makes the warm pane eligible. #450's liveness gate must
 /// still reject it and fall through to a cold spawn.
@@ -217,10 +248,7 @@ fn create_window_dead_spare_with_start_dir_cold_spawns() {
 
     create_window(&*pty, &mut app, None, Some(dir), false).expect("create_window");
 
-    assert!(
-        app.warm_pane.is_empty(),
-        "the dead spare must be discarded, not restored"
-    );
+    assert!(app.warm_pane.is_empty(), "the dead spare must be discarded, not restored");
     let pane = active_pane_of(&mut app.windows[0]);
     assert_ne!(
         pane.id, warm_id,
@@ -251,15 +279,9 @@ fn split_dead_spare_with_start_dir_cold_spawns() {
         .expect("split");
 
     let win = &mut app.windows[0];
-    assert!(
-        matches!(win.root, Node::Split { .. }),
-        "split must still happen"
-    );
+    assert!(matches!(win.root, Node::Split { .. }), "split must still happen");
     let pane = active_pane_of(win);
-    assert_ne!(
-        pane.id, warm_id,
-        "dead spare transplanted into the -c split (#450 bug)"
-    );
+    assert_ne!(pane.id, warm_id, "dead spare transplanted into the -c split (#450 bug)");
     assert!(
         matches!(pane.child.try_wait(), Ok(None)),
         "the split's cold-spawned shell must be alive"

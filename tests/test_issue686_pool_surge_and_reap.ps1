@@ -32,6 +32,21 @@
 #      spawns that overlap in time, which was ~322ms serialised and is under
 #      30ms concurrent, and does not depend on how fast this machine is.
 #
+#      The spread is taken over what psmux owns of each spawn: its whole cost
+#      minus the time inside CreateProcessW, which the trace line reports
+#      separately. A psmux lock that serialises spawns makes the waiting ones
+#      wait OUTSIDE their own CreateProcessW, so it still shows in full. What
+#      no longer counts is Windows: the Store pwsh is created through package
+#      activation, and measured with no psmux and no job object at all (an
+#      unpackaged C# probe, eight threads, Windows 11 26200), eight concurrent
+#      CreateProcessW calls of it took ~300ms each and returned in batches at
+#      the same instant, one batch 86 to 250ms after another, where cmd.exe
+#      took 2 to 17ms. That batching failed this gate on builds with and
+#      without the pane job object (spread 154.6ms on 10/02 before the job
+#      existed, 185.9ms after: three spares landing together and a fourth
+#      one batch later, its whole delay inside CreateProcessW). The whole cost
+#      spread is still printed.
+#
 #   2. The user visible number that follows from it: the p50 of a ten call
 #      burst. This one is a guard rather than the discriminator, because the
 #      serialised build's p50 was 57ms with the damage in its tail. It is here
@@ -154,7 +169,10 @@ if (-not (Test-Path $TraceFile)) {
         if ($l -match '^\[\s*([\d\.]+)\s+pid=\d+\]\s+pool: spawned spare pane=(\d+).* in ([\d\.]+)ms') {
             $end = [double]$Matches[1]
             $cost = [double]$Matches[3]
-            $spawns += [pscustomobject]@{ Pane = [int]$Matches[2]; End = $end; Start = $end - $cost; Cost = $cost }
+            $pane = [int]$Matches[2]
+            # The OS share; absent from builds older than the field.
+            $os = if ($l -match 'in CreateProcessW ([\d\.]+)ms') { [double]$Matches[1] } else { 0.0 }
+            $spawns += [pscustomobject]@{ Pane = $pane; End = $end; Start = $end - $cost; Cost = $cost; Os = $os; Own = $cost - $os }
         }
     }
     Write-Info "$($spawns.Count) spare spawns traced"
@@ -168,28 +186,74 @@ if (-not (Test-Path $TraceFile)) {
         # consecutive waves, whose costs legitimately differ with machine load.
         $worstSpread = 0.0
         $worstGroup = $null
+        $worstWhole = 0.0
+        $worstWholeGroup = $null
         foreach ($a in $spawns) {
             $group = @($spawns | Where-Object { [math]::Abs($_.Start - $a.Start) -le 30 })
             if ($group.Count -lt 4) { continue }
-            $costs = $group | ForEach-Object { $_.Cost }
-            $spread = (($costs | Measure-Object -Maximum).Maximum) - (($costs | Measure-Object -Minimum).Minimum)
+            $own = $group | ForEach-Object { $_.Own }
+            $spread = (($own | Measure-Object -Maximum).Maximum) - (($own | Measure-Object -Minimum).Minimum)
             if ($spread -gt $worstSpread) { $worstSpread = $spread; $worstGroup = $group }
+            $costs = $group | ForEach-Object { $_.Cost }
+            $whole = (($costs | Measure-Object -Maximum).Maximum) - (($costs | Measure-Object -Minimum).Minimum)
+            if ($whole -gt $worstWhole) { $worstWhole = $whole; $worstWholeGroup = $group }
         }
-        if ($null -eq $worstGroup) {
+        if ($null -eq $worstGroup -and $null -eq $worstWholeGroup) {
             Write-Fail "no four spare spawns ever started together; the surge did not run concurrently at all"
         } else {
-            $desc = ($worstGroup | Sort-Object Pane | ForEach-Object { "pane=$($_.Pane):$([math]::Round($_.Cost,1))ms" }) -join ' '
-            Write-Info "worst group of spawns that started together ($($worstGroup.Count) spawns): $desc"
+            if ($null -eq $worstGroup) { $worstGroup = $worstWholeGroup }
+            $fmt = { param($g) ($g | Sort-Object Pane | ForEach-Object { "pane=$($_.Pane):$([math]::Round($_.Cost,1))ms(os $([math]::Round($_.Os,1)))" }) -join ' ' }
+            Write-Info "whole cost spread $([math]::Round($worstWhole,1))ms, Windows included: $(& $fmt $worstWholeGroup)"
+            Write-Info "worst group by psmux's own share ($($worstGroup.Count) spawns): $(& $fmt $worstGroup)"
             if ($worstSpread -le $SpreadLimitMs) {
-                Write-Pass "spawns that started together cost within $([math]::Round($worstSpread,1))ms of each other (limit ${SpreadLimitMs}ms): the surge is not serialised"
+                Write-Pass "spawns that started together spent within $([math]::Round($worstSpread,1))ms of each other outside CreateProcessW (limit ${SpreadLimitMs}ms): the surge is not serialised"
             } else {
-                Write-Fail "spawns that started together are a staircase: spread $([math]::Round($worstSpread,1))ms over $($worstGroup.Count) of them (limit ${SpreadLimitMs}ms) -- each is queued behind the previous one's CreateProcessW"
+                Write-Fail "spawns that started together are a staircase: psmux's own share spreads $([math]::Round($worstSpread,1))ms over $($worstGroup.Count) of them (limit ${SpreadLimitMs}ms) -- each is queued behind the previous one's CreateProcessW"
             }
         }
     }
 }
 
-if ($p50 -le $P50LimitMs) {
+# The p50 is judged on what psmux owns of it, like the spread above. Once the
+# burst drains the pool a call waits for the spare already in flight to land,
+# so its cost is one CreateProcessW of the Store pwsh: 40 to 60 ms when package
+# activation is warm, 158 to 185 ms when several activations run beside it
+# (run 2026-10-04_02-20-44: whole cost 164 to 186 ms of which 158 to 180 inside
+# CreateProcessW, burst p50 166 against the 110 limit, with the spread gate
+# passing at 21.8 ms). The 110 was calibrated on 2026-09-16 with the warm OS
+# cost inside it, so it read Windows' activation tiers as psmux stalling.
+#
+# Two gates replace the bare number. The regression the old gate was set
+# against (unserialised spawns with no cap: "every claim cold spawns and
+# retires the batch in flight") shows in the trace as claims with
+# got_warming=false, so that is counted directly: at most one claim in the
+# burst may cold spawn. Then the p50 is bounded by one CreateProcessW of this
+# run's own spawns (their median) plus 60 ms for the pool's bookkeeping, the
+# landing, the claim and the CLI round trip, or by the old 110 when the
+# machine is quick enough for that to hold. Without a trace the whole p50 is
+# judged as before.
+$osMedian = 0.0
+$coldClaims = -1
+if ($spawns -and $spawns.Count -ge 4) {
+    $osSorted = @($spawns | ForEach-Object { $_.Os } | Sort-Object)
+    $osMedian = [double]$osSorted[[int]([math]::Floor($osSorted.Count / 2))]
+    $misses = @($lines | Where-Object { $_ -match 'claim\(new-window\): NO READY SPARE \(depth=\d+ got_warming=(true|false)\)' })
+    $coldClaims = @($misses | Where-Object { $_ -match 'got_warming=false' }).Count
+    Write-Info "burst p50 ${p50}ms whole; $($misses.Count) of $Burst calls found no ready spare, $coldClaims cold spawned; median CreateProcessW of this run's spawns $([math]::Round($osMedian,1))ms"
+}
+if ($coldClaims -ge 0) {
+    if ($coldClaims -le 1) {
+        Write-Pass "at most one call in the burst cold spawned ($coldClaims): the surge served the rest from spares already in flight"
+    } else {
+        Write-Fail "$coldClaims calls in the burst cold spawned: the surge is not keeping spares in flight ahead of the claims"
+    }
+    $p50Limit = [math]::Max($P50LimitMs, [int][math]::Round($osMedian + 60))
+    if ($p50 -le $p50Limit) {
+        Write-Pass "burst p50 ${p50}ms is within one CreateProcessW plus 60ms (limit ${p50Limit}ms)"
+    } else {
+        Write-Fail "burst p50 ${p50}ms exceeds one CreateProcessW plus 60ms (limit ${p50Limit}ms): the majority of a burst is stalling on the pool"
+    }
+} elseif ($p50 -le $P50LimitMs) {
     Write-Pass "burst p50 ${p50}ms is within ${P50LimitMs}ms"
 } else {
     Write-Fail "burst p50 ${p50}ms exceeds ${P50LimitMs}ms: the majority of a burst is stalling on the pool"
@@ -229,6 +293,47 @@ if ($leaked -eq 0) {
     Write-Pass "no orphan pane shells over $LeakRounds rounds of kill-server during a surge"
 } else {
     Write-Fail "$leaked orphan pane shell(s) over $LeakRounds rounds: a spare whose spawn was in flight outlived the server"
+}
+
+Cleanup
+
+# ------------------------------------------- 3. the teardown leak, made certain
+# The rounds above only catch the leak when Windows happens to be slow. A sweep
+# whose median Store pwsh CreateProcessW was 736 ms left 3 orphans in one round
+# (2026-10-09): the reaper waited 400 ms twice, and a spawn still inside
+# CreateProcessW after that was ended by process::exit with its shell created
+# SUSPENDED and not yet in its job (the Store pwsh refuses the job list, so it
+# is assigned after creation). PSMUX_TEST_SLOW_CREATE_MS holds every created
+# shell for that long before the assign, which reproduces the window every
+# time: 9 orphans over 3 rounds before the fix, all suspended pwsh.
+Write-Test "kill-server while every spawn is held 1500 ms inside its create leaves no orphan pane shells"
+$env:PSMUX_TEST_SLOW_CREATE_MS = "1500"
+$slowLeaked = 0
+for ($r = 1; $r -le $LeakRounds; $r++) {
+    & $Binary -L $Ns new-session -d -s "slow$r" 2>&1 | Out-Null
+    Start-Sleep -Milliseconds 900
+    $srvPid = Get-ServerPid
+    if ($srvPid -eq 0) { Write-Fail "slow round ${r}: no server"; continue }
+    for ($i = 1; $i -le 6; $i++) { & $Binary -L $Ns new-window -t "slow${r}:" 2>&1 | Out-Null }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & $Binary -L $Ns kill-server 2>&1 | Out-Null
+    $killMs = $sw.ElapsedMilliseconds
+    Start-Sleep -Seconds 4
+    $stillAlive = @(Get-CimInstance Win32_Process -Filter "ProcessId=$srvPid" -EA SilentlyContinue)
+    if ($stillAlive.Count -gt 0) { Write-Fail "slow round ${r}: server $srvPid survived kill-server" }
+    $orph = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$srvPid" -EA SilentlyContinue)
+    Write-Info "slow round ${r}: kill-server took ${killMs}ms, $($orph.Count) orphan(s) $(($orph | ForEach-Object { "$($_.Name)/$($_.ProcessId)" }) -join ' ')"
+    if ($orph.Count -gt 0) {
+        $slowLeaked += $orph.Count
+        foreach ($o in $orph) { try { Stop-Process -Id $o.ProcessId -Force -EA Stop } catch {} }
+    }
+    Start-Sleep -Milliseconds 300
+}
+Remove-Item Env:PSMUX_TEST_SLOW_CREATE_MS -ErrorAction SilentlyContinue
+if ($slowLeaked -eq 0) {
+    Write-Pass "no orphan pane shells over $LeakRounds rounds with every create held 1500 ms"
+} else {
+    Write-Fail "$slowLeaked orphan pane shell(s) over $LeakRounds rounds with every create held 1500 ms: teardown gave up on a spawn still inside CreateProcessW"
 }
 
 Cleanup

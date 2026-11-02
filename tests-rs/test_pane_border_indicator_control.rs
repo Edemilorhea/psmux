@@ -1,7 +1,6 @@
 use super::*;
 use std::io::{BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 const TEST_KEY: &str = "pane-border-indicator-test-key";
@@ -26,7 +25,7 @@ fn simple_tcp_command(command: &str) -> (String, mpsc::Receiver<CtrlReq>) {
             stream,
             request_tx,
             TEST_KEY,
-            Arc::new(RwLock::new(std::collections::HashMap::new())),
+            Default::default(),
         );
     });
 
@@ -54,12 +53,12 @@ fn rejected_control_command(command: &str, args: &[&str]) -> String {
     assert!(dispatch_control_command(
         command,
         args,
-        &request_tx,
+        &crate::server::connection::TargetedSender::new(&request_tx, None),
         response_tx,
         None,
         false,
         None,
-        0,
+        0, &Default::default(), false, &Default::default(),
     ));
     let response = response_rx.recv().unwrap();
     assert!(response.starts_with("\u{0001}ERR\u{0001}"));
@@ -74,28 +73,41 @@ fn rejected_control_command(command: &str, args: &[&str]) -> String {
 fn control_mode_rejects_the_complete_indicator_value_without_dispatch() {
     let response = rejected_control_command(
         "set-option",
-        &["-gt", ":1", "pane-border-indicators", "arrows", "-junk"],
+        &[
+            "-gt",
+            ":1",
+            "pane-border-indicators",
+            "arrows",
+            "-junk",
+        ],
     );
     assert!(response.contains("arrows -junk"));
 }
 
 #[test]
 fn quiet_control_mode_preserves_indicator_validation_error() {
-    let response =
-        rejected_control_command("set-option", &["-gq", "pane-border-indicators", "sideways"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-gq", "pane-border-indicators", "sideways"],
+    );
     assert!(response.contains("sideways"));
 }
 
 #[test]
 fn targeted_indicator_missing_operand_is_rejected_without_dispatch() {
-    let response = rejected_control_command("set-option", &["-gt", ":1", "pane-border-indicators"]);
+    let response = rejected_control_command(
+        "set-option",
+        &["-gt", ":1", "pane-border-indicators"],
+    );
     assert!(response.contains("empty value"));
 }
 
 #[test]
 fn window_scoped_indicator_is_rejected_without_dispatch() {
-    let response =
-        rejected_control_command("set-window-option", &["pane-border-indicators", "arrows"]);
+    let response = rejected_control_command(
+        "set-window-option",
+        &["pane-border-indicators", "arrows"],
+    );
     assert!(response.contains("does not support local window overrides"));
 }
 
@@ -111,16 +123,10 @@ fn control_mode_rejects_append_for_indicator_choices() {
 #[test]
 fn direct_validation_accepts_global_window_forms() {
     for (command, args) in [
-        (
-            "set-window-option",
-            vec!["-g", "pane-border-indicators", "off"],
-        ),
+        ("set-window-option", vec!["-g", "pane-border-indicators", "off"]),
         ("setw", vec!["-g", "pane-border-indicators", "colour"]),
         ("setw", vec!["-s", "pane-border-indicators", "arrows"]),
-        (
-            "set-option",
-            vec!["-gw", "pane-border-indicators", "arrows"],
-        ),
+        ("set-option", vec!["-gw", "pane-border-indicators", "arrows"]),
         ("set-option", vec!["-sw", "pane-border-indicators", "both"]),
         ("set", vec!["-wg", "pane-border-indicators", "both"]),
     ] {
@@ -136,10 +142,7 @@ fn direct_validation_accepts_global_window_forms() {
 #[test]
 fn direct_validation_rejects_local_window_forms() {
     for (command, args) in [
-        (
-            "set-window-option",
-            vec!["pane-border-indicators", "arrows"],
-        ),
+        ("set-window-option", vec!["pane-border-indicators", "arrows"]),
         ("setw", vec!["-t", ":1", "pane-border-indicators", "arrows"]),
         ("set-option", vec!["-w", "pane-border-indicators", "arrows"]),
         ("set", vec!["-wt", ":1", "pane-border-indicators", "arrows"]),
@@ -199,17 +202,26 @@ fn config_rejects_local_window_forms() {
 #[test]
 fn config_set_unset_and_only_if_unset_preserve_indicator_state() {
     let mut app = crate::types::AppState::new("indicator-config".to_string());
-    crate::config::parse_config_content(&mut app, "set -g pane-border-indicators arrows\n");
+    crate::config::parse_config_content(
+        &mut app,
+        "set -g pane-border-indicators arrows\n",
+    );
     assert_eq!(
         app.user_options.get("pane-border-indicators").unwrap(),
         "arrows",
     );
 
-    crate::config::parse_config_content(&mut app, "set -gu pane-border-indicators\n");
+    crate::config::parse_config_content(
+        &mut app,
+        "set -gu pane-border-indicators\n",
+    );
     assert!(!app.user_options.contains_key("pane-border-indicators"));
     assert!(!app.user_set_options.contains("pane-border-indicators"));
 
-    crate::config::parse_config_content(&mut app, "set -go pane-border-indicators both\n");
+    crate::config::parse_config_content(
+        &mut app,
+        "set -go pane-border-indicators both\n",
+    );
     assert_eq!(
         app.user_options.get("pane-border-indicators").unwrap(),
         "both",
@@ -229,14 +241,16 @@ fn config_rejects_invalid_and_append_indicator_assignments() {
         app.user_options.get("pane-border-indicators").unwrap(),
         "arrows",
     );
-    assert!(app
-        .config_warnings
-        .iter()
-        .any(|warning| warning.contains("sideways")),);
-    assert!(app
-        .config_warnings
-        .iter()
-        .any(|warning| warning.contains("does not support append")),);
+    assert!(
+        app.config_warnings
+            .iter()
+            .any(|warning| warning.contains("sideways")),
+    );
+    assert!(
+        app.config_warnings
+            .iter()
+            .any(|warning| warning.contains("does not support append")),
+    );
 }
 
 #[test]
@@ -323,19 +337,23 @@ fn persistent_control_accepts_global_window_forms() {
             vec!["-sw", "pane-border-indicators", "both"],
             "both",
         ),
-        ("set", vec!["-wg", "pane-border-indicators", "both"], "both"),
+        (
+            "set",
+            vec!["-wg", "pane-border-indicators", "both"],
+            "both",
+        ),
     ] {
         let (request_tx, request_rx) = mpsc::channel();
         let (response_tx, response_rx) = mpsc::channel();
         assert!(dispatch_control_command(
             command,
             &args,
-            &request_tx,
+            &crate::server::connection::TargetedSender::new(&request_tx, None),
             response_tx,
             None,
             false,
             None,
-            0,
+            0, &Default::default(), false, &Default::default(),
         ));
         assert_eq!(response_rx.recv().unwrap(), "");
         assert_indicator_request(request_rx.recv().unwrap(), expected);
@@ -349,9 +367,18 @@ fn persistent_control_rejects_local_window_forms_before_dispatch() {
             "set-window-option",
             vec!["pane-border-indicators", "arrows"],
         ),
-        ("setw", vec!["-t", ":1", "pane-border-indicators", "arrows"]),
-        ("set-option", vec!["-w", "pane-border-indicators", "arrows"]),
-        ("set", vec!["-wt", ":1", "pane-border-indicators", "arrows"]),
+        (
+            "setw",
+            vec!["-t", ":1", "pane-border-indicators", "arrows"],
+        ),
+        (
+            "set-option",
+            vec!["-w", "pane-border-indicators", "arrows"],
+        ),
+        (
+            "set",
+            vec!["-wt", ":1", "pane-border-indicators", "arrows"],
+        ),
     ] {
         let response = rejected_control_command(command, &args);
         assert!(

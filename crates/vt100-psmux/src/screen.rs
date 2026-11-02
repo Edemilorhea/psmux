@@ -115,6 +115,10 @@ pub struct Screen {
     /// DECSET 1049 restored the app's colors instead of the shell's, and every
     /// line printed afterwards inherited them.
     alternate_saved_attrs: crate::attrs::Attrs,
+    /// Where the cursor was on the main screen when the alternate screen was
+    /// entered, `None` while it is not in use (tmux's `saved_cx`/`saved_cy`,
+    /// set by screen_alternate_on and reset by screen_alternate_off).
+    alternate_saved_cursor: Option<(u16, u16)>,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -141,6 +145,10 @@ pub struct Screen {
     /// 3=indeterminate,4=warning} and value ∈ 0..=100. `None` until first set;
     /// stays `Some` after that so a clear (state=0) is also forwarded.
     osc94_progress: Option<(u8, u8)>,
+    program_status: crate::ProgramStatuses,
+    program_status_enabled: bool,
+    capture_queries: bool,
+    pending_queries: Vec<crate::TerminalQuery>,
 
     /// Pending OSC 52 clipboard payload emitted by the child process inside
     /// this pane.  Format: `Some((selector_bytes, base64_payload))`.  The
@@ -157,6 +165,13 @@ pub struct Screen {
     /// per-screen hyperlink table.  Grows for the life of the screen, which is
     /// fine: real workloads use a bounded set of distinct URIs.
     hyperlinks: Vec<String>,
+
+    /// Sixel images captured from the pane's DCS stream, a side-channel
+    /// mirroring `hyperlinks`/`osc94_progress`.  Each carries its own re-emit
+    /// blob plus an absolute-line anchor so it survives scrolling; images are
+    /// pruned once their anchor falls off retained scrollback (or on the wrong
+    /// grid).  See [`crate::image`].
+    sixel_images: Vec<crate::image::SixelImage>,
 
     /// Currently-running command as announced by the shell via shell-integration
     /// OSC sequences (issue #299). `None` when the shell is idle (at the prompt)
@@ -212,6 +227,85 @@ pub struct Screen {
     /// tmux approach) does not preserve content on this platform.
     /// Copy-on-exit is the equivalent end-user behaviour.
     pub(crate) allow_alternate_screen: bool,
+
+    /// True once the output stream asked its terminal for win32 input mode
+    /// (`CSI ?9001h`).  On a psmux pane that request comes from the pane's
+    /// console host itself, as the very first bytes it writes (`ESC[?9001h
+    /// ESC[?1004h` on build 26200), and it is the host's way of saying it can
+    /// parse `ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _` key records written into its
+    /// input.  A host that predates win32 input mode (the Windows 10 19041
+    /// inbox conhost, OpenConsole 1.0) never sends it.  Issue #845.
+    ///
+    /// Sticky: `CSI ?9001l` does not clear it, because a program in the pane
+    /// that turns the mode off again on exit says nothing about the host, and
+    /// RIS keeps it because a reset of the screen is not a new host.
+    win32_input_requested: bool,
+
+    /// tmux's `MODE_KEYS_EXTENDED` / `MODE_KEYS_EXTENDED_2` (tmux.h), the
+    /// extended key reporting mode this pane's application asked for:
+    /// 0 is the standard (VT10x) mode, 1 is xterm modifyOtherKeys=1 and 2
+    /// is modifyOtherKeys=2.  Set by `CSI > 4 ; n m` and cleared by
+    /// `CSI > 4 n`, both filtered through the `extended-keys` server option
+    /// exactly as tmux's input.c does (INPUT_CSI_MODSET / INPUT_CSI_MODOFF),
+    /// and reset by RIS.  Issue #860.
+    extended_keys_mode: u8,
+}
+
+/// The `extended-keys` server option as a number, tmux's
+/// `options_table_extended_keys_list` order: 0 off, 1 on, 2 always.  One per
+/// process because tmux reads it from `global_options` while it parses pane
+/// output; psmux stores it here so the parser can do the same.
+static EXTENDED_KEYS_OPTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Record the `extended-keys` server option (0 off, 1 on, 2 always) for every
+/// pane parser in this process.  See [`Screen::extended_keys_mode`].
+pub fn set_extended_keys_option(value: u8) {
+    EXTENDED_KEYS_OPTION.store(value.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `extended-keys` server option last given to
+/// [`set_extended_keys_option`].
+#[must_use]
+pub fn extended_keys_option() -> u8 {
+    EXTENDED_KEYS_OPTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The mode a fresh or reset screen starts in: tmux's `screen_reinit` and
+/// `screen_write_reset` put a screen into mode 1 when `extended-keys` is
+/// `always`, and into the standard mode otherwise.
+fn initial_extended_keys_mode() -> u8 {
+    if extended_keys_option() == 2 { 1 } else { 0 }
+}
+
+/// The extended key mode after `CSI > resource ; level m` arrives in a pane
+/// whose mode is `current`, with the `extended-keys` option at `ek` (0 off,
+/// 1 on, 2 always).  tmux input.c INPUT_CSI_MODSET: only resource 4 counts,
+/// nothing changes while the option is off, level 2 is mode 2, and level 1
+/// (or any level under `always`) is mode 1.  Pure, so the state machine is
+/// pinned by unit tests whatever the process option holds.
+#[must_use]
+pub fn xtmodkeys_set_mode(current: u8, ek: u8, resource: u16, level: u16) -> u8 {
+    if resource != 4 || ek == 0 {
+        return current;
+    }
+    if level == 2 {
+        2
+    } else if level == 1 || ek == 2 {
+        1
+    } else {
+        0
+    }
+}
+
+/// The extended key mode after `CSI > resource n`.  tmux input.c
+/// INPUT_CSI_MODOFF: resource 4 clears the mode, then `always` puts mode 1
+/// back.
+#[must_use]
+pub fn xtmodkeys_off_mode(current: u8, ek: u8, resource: u16) -> u8 {
+    if resource != 4 {
+        return current;
+    }
+    if ek == 2 { 1 } else { 0 }
 }
 
 impl Screen {
@@ -228,6 +322,7 @@ impl Screen {
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
             alternate_saved_attrs: crate::attrs::Attrs::default(),
+            alternate_saved_cursor: None,
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
@@ -236,8 +331,13 @@ impl Screen {
             osc_title: String::new(),
             osc7_path: None,
             osc94_progress: None,
+            program_status: crate::ProgramStatuses::default(),
+            program_status_enabled: false,
+            capture_queries: false,
+            pending_queries: Vec::new(),
             osc52_clipboard: None,
             hyperlinks: Vec::new(),
+            sixel_images: Vec::new(),
             osc_shell_command: None,
             palette: None,
             palette_generation: 0,
@@ -245,6 +345,8 @@ impl Screen {
             squelch_clear_pending: false,
             audible_bell_count: 0,
             allow_alternate_screen: true,
+            win32_input_requested: false,
+            extended_keys_mode: initial_extended_keys_mode(),
         }
     }
 
@@ -289,6 +391,16 @@ impl Screen {
         self.grid.scrollback_filled()
     }
 
+    /// Returns the number of rows held in the scrollback of the grid that
+    /// is in use, the one `cell` and `set_scrollback` work on: none while
+    /// the alternate grid is up, since it keeps no scrollback.  A reader
+    /// that walks lines by moving the scrollback offset needs this count,
+    /// not `scrollback_filled`, or it reads rows the offset cannot reach.
+    #[must_use]
+    pub fn active_scrollback_filled(&self) -> usize {
+        self.grid().scrollback_filled()
+    }
+
     /// Returns roughly how many bytes the main grid's scrollback holds: the
     /// cells the history rows actually store, plus per-row bookkeeping.  Since
     /// a row is compacted to its used width when it becomes history (issue
@@ -324,7 +436,12 @@ impl Screen {
         let palette = self.palette.take();
         let palette_generation = self.palette_generation;
         let allow_alternate_screen = self.allow_alternate_screen;
+        let mut program_status = std::mem::take(&mut self.program_status);
+        program_status.clear();
+        let program_status_enabled = self.program_status_enabled;
         *self = Self::new(size, scrollback_len);
+        self.program_status = program_status;
+        self.program_status_enabled = program_status_enabled;
         self.grid.put_scrollback(history);
         self.hyperlinks = hyperlinks;
         self.palette = palette;
@@ -852,6 +969,51 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Whether the output stream has asked for win32 input mode
+    /// (`CSI ?9001h`) at any point.  See the field for why it is sticky.
+    #[must_use]
+    pub fn win32_input_requested(&self) -> bool {
+        self.win32_input_requested
+    }
+
+    /// The extended key reporting mode of this pane: 0 standard (VT10x), 1
+    /// for xterm modifyOtherKeys=1, 2 for modifyOtherKeys=2.  tmux's
+    /// `#{pane_key_mode}` shows it as `VT10x`, `Ext 1` and `Ext 2`.
+    #[must_use]
+    pub fn extended_keys_mode(&self) -> u8 {
+        self.extended_keys_mode
+    }
+
+    /// Carry [`Self::extended_keys_mode`] into a fresh screen that replaces
+    /// this one for the same application (clear-history swaps the parser).
+    pub fn set_extended_keys_mode(&mut self, mode: u8) {
+        self.extended_keys_mode = mode.min(2);
+    }
+
+    /// `CSI > n ; m m` (xterm XTMODKEYS), tmux input.c INPUT_CSI_MODSET:
+    /// only resource 4 (modifyOtherKeys) counts, the request is ignored
+    /// while `extended-keys` is off, level 2 selects mode 2, and level 1 (or
+    /// any level under `always`) selects mode 1.
+    pub(crate) fn xtmodkeys_set(&mut self, resource: u16, level: u16) {
+        self.extended_keys_mode =
+            xtmodkeys_set_mode(self.extended_keys_mode, extended_keys_option(), resource, level);
+    }
+
+    /// `CSI > n n` (xterm disable modifiers), tmux input.c INPUT_CSI_MODOFF:
+    /// resource 4 drops back to the standard mode, or to mode 1 under
+    /// `extended-keys always`.
+    pub(crate) fn xtmodkeys_off(&mut self, resource: u16) {
+        self.extended_keys_mode =
+            xtmodkeys_off_mode(self.extended_keys_mode, extended_keys_option(), resource);
+    }
+
+    /// Carry [`Self::win32_input_requested`] into a fresh screen that replaces
+    /// this one for the same output stream (clear-history swaps the parser
+    /// while the console host behind it stays the same).
+    pub fn set_win32_input_requested(&mut self, requested: bool) {
+        self.win32_input_requested = requested;
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -962,6 +1124,51 @@ impl Screen {
         }
     }
 
+    /// Live OSC 7501 records, independent of the active terminal grid.
+    pub fn program_status(&self) -> &crate::ProgramStatuses {
+        &self.program_status
+    }
+
+    /// Mutable records for acknowledgement and attached-process exit cleanup.
+    pub fn program_status_mut(&mut self) -> &mut crate::ProgramStatuses {
+        &mut self.program_status
+    }
+
+    /// Whether OSC 7501 is accepted. Off, the default, reports are not stored
+    /// and the capability query draws no reply: the sequence is handled as an
+    /// unknown OSC, exactly as before OSC 7501 support. Turning it off
+    /// withdraws every stored record.
+    pub fn set_program_status_enabled(&mut self, enabled: bool) {
+        if self.program_status_enabled == enabled { return; }
+        self.program_status_enabled = enabled;
+        if !enabled { self.program_status.clear(); }
+    }
+
+    /// See [`Screen::set_program_status_enabled`].
+    pub fn program_status_enabled(&self) -> bool {
+        self.program_status_enabled
+    }
+
+    /// Enable ordered query capture. The host must drain queries after processing.
+    pub fn capture_queries(&mut self, enabled: bool) {
+        self.capture_queries = enabled;
+        if !enabled { self.pending_queries.clear(); }
+    }
+
+    /// Drain queries in parser dispatch order. Snapshots do not capture queries.
+    pub fn take_queries(&mut self) -> Vec<crate::TerminalQuery> {
+        std::mem::take(&mut self.pending_queries)
+    }
+
+    /// Queries past [`crate::MAX_PENDING_QUERIES`] before the host drains them
+    /// are not captured, so pane output cannot make the host build and send
+    /// replies without bound.
+    pub(crate) fn query(&mut self, query: crate::TerminalQuery) {
+        if self.capture_queries && self.pending_queries.len() < crate::MAX_PENDING_QUERIES {
+            self.pending_queries.push(query);
+        }
+    }
+
     /// Returns the most recent OSC 9;4 progress indicator state, if any.
     /// `Some((state, value))` once an OSC 9;4 has been received, even when
     /// state==0 (hide); `None` when none has ever been received. Consumers
@@ -978,6 +1185,226 @@ impl Screen {
         let s = state.min(4);
         let v = value.min(100);
         self.osc94_progress = Some((s, v));
+    }
+
+    /// Records a sixel image at the current cursor position and returns its
+    /// assigned id.  The image is tagged with the active grid (`on_alt`), its
+    /// absolute-line anchor and current column, then pruned against the active
+    /// grid.  Mirrors the `set_progress` side-channel; called by the parser
+    /// from `unhook` once a full sixel DCS has been reconstructed.
+    ///
+    /// An image under it on the same grid is marked as written over in each
+    /// cell where the new one sets every pixel the older one sets there (see
+    /// [`crate::image::SixelImage::cell_masks`]), and an image with no cell
+    /// left is dropped: the pane's console host shows only the new image
+    /// there.  A program that draws frames in one place, as chafa plays a
+    /// GIF, left every frame stacked under the last until the cap of 64; from
+    /// then on each frame evicted the oldest, and the client drew the 63 left
+    /// again.
+    pub fn add_image(&mut self, mut img: crate::image::SixelImage) -> u64 {
+        let id = crate::image::next_image_id();
+        img.id = id;
+        img.on_alt = self.mode(MODE_ALTERNATE_SCREEN);
+        img.anchor_line = self.grid().absolute_line_of_cursor();
+        img.anchor_col = self.grid().pos().col;
+        if !img.cell_masks.is_empty() {
+            img.hid = self.hide_images_under(&img);
+        }
+        self.sixel_images.push(img);
+        self.prune_images();
+        id
+    }
+
+    /// The cursor row and the margins a sixel starting there is laid out in,
+    /// as `(row, top, bottom)` screen rows.  A cursor below the scroll region
+    /// is not confined by it.
+    pub(crate) fn sixel_text_area(&self) -> (u16, u16, u16) {
+        let grid = self.grid();
+        let row = grid.pos().row;
+        let (top, bottom) = grid.scroll_margins();
+        if row > bottom {
+            (row, 0, grid.size().rows - 1)
+        } else {
+            (row, top, bottom)
+        }
+    }
+
+    /// Ends a sixel the way the pane's console host does: `scroll` line feeds
+    /// at the bottom margin to make room, then the text cursor goes to `row`,
+    /// back in the column the image started in.
+    pub(crate) fn finish_sixel(&mut self, scroll: u16, row: u16, col: u16) {
+        let (_, _, bottom) = self.sixel_text_area();
+        let grid = self.grid_mut();
+        if scroll > 0 {
+            grid.row_set(bottom);
+            grid.row_inc_scroll(scroll);
+        }
+        grid.row_set(row);
+        grid.col_set(col);
+    }
+
+    /// Returns the sixel images currently retained on this screen (both grids).
+    /// Consumers filter by the active grid via `on_alt` as needed.
+    #[must_use]
+    pub fn images(&self) -> &[crate::image::SixelImage] {
+        &self.sixel_images
+    }
+
+    /// Absolute logical line shown at viewport row 0 (scrollback offset 0) of
+    /// the currently-active grid.  Equals `first_line + retained_scrollback_rows`.
+    /// The server converts a sixel image's absolute `anchor_line` into a
+    /// viewport-relative draw row with this value (subtracting the current
+    /// scrollback offset); see [`crate::image`] and the sixel design.
+    #[must_use]
+    pub fn drawing_top_line(&self) -> u64 {
+        let g = self.grid();
+        g.first_line().saturating_add(
+            u64::try_from(g.scrollback_filled()).unwrap_or(u64::MAX),
+        )
+    }
+
+    /// Prunes images owned by the currently-active grid whose anchor has
+    /// scrolled off retained scrollback (`anchor_line + cell_height <=
+    /// first_line`), then caps the active grid to 64 images (evicting the lowest
+    /// `anchor_line` first).  Runs after every `add_image`.
+    ///
+    /// Deviation from the sixel design (section 2): the design's prune retains
+    /// ONLY images whose `on_alt` matches the active grid, which would drop a
+    /// main-grid image the instant an alt-screen image is added.  That breaks
+    /// the "main-grid image survives an alt session" contract, so we leave
+    /// inactive-grid images untouched here.  Their scroll-off is judged against
+    /// their own grid's `first_line`, and they are removed wholesale by
+    /// `exit_alternate_grid` (alt images) or `drop_current_grid_images`.
+    fn prune_images(&mut self) {
+        let on_alt = self.mode(MODE_ALTERNATE_SCREEN);
+        let first_line = self.grid().first_line();
+        self.sixel_images.retain(|img| {
+            img.on_alt != on_alt
+                || img.anchor_line + u64::from(img.cell_height) > first_line
+        });
+        // Cap the ACTIVE grid at 64, evicting the oldest (lowest anchor_line)
+        // first; inactive-grid images do not count against this cap.
+        const MAX_IMAGES: usize = 64;
+        loop {
+            let active = self
+                .sixel_images
+                .iter()
+                .filter(|img| img.on_alt == on_alt)
+                .count();
+            if active <= MAX_IMAGES {
+                break;
+            }
+            if let Some((idx, _)) = self
+                .sixel_images
+                .iter()
+                .enumerate()
+                .filter(|(_, img)| img.on_alt == on_alt)
+                .min_by_key(|(_, img)| img.anchor_line)
+            {
+                self.sixel_images.remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Marks the cells of the images on `new`'s grid that `new` hides: those
+    /// where `new` sets every pixel the older image sets.  Both images start
+    /// at a cell's top left corner, so their cell masks line up.  An older
+    /// image with no mask is taken to set every pixel it reaches.
+    fn hide_images_under(&mut self, new: &crate::image::SixelImage) -> Vec<u64> {
+        let (cell_px_w, cell_px_h) = crate::image::DEFAULT_CELL_PX;
+        // How far into its cell `cell` an image `px` pixels wide or tall reaches.
+        let reach = |px: u32, cell: u16, cell_px: u32| px.saturating_sub(u32::from(cell) * cell_px).min(cell_px);
+        // The mask of a whole cell, worked out once: an older image with no
+        // mask is compared cell by cell with every image drawn over it.
+        let full = crate::image::cell_mask_reaching(cell_px_w, cell_px_h);
+        let mut any_all = false;
+        for img in self.sixel_images.iter_mut().filter(|img| img.on_alt == new.on_alt) {
+            let top = img.anchor_line.max(new.anchor_line);
+            let bottom = (img.anchor_line + u64::from(img.cell_height))
+                .min(new.anchor_line + u64::from(new.cell_height));
+            let left = img.anchor_col.max(new.anchor_col);
+            let right = img.anchor_col.saturating_add(img.cell_width)
+                .min(new.anchor_col.saturating_add(new.cell_width));
+            for line in top..bottom {
+                let row_of = |anchor: u64| u16::try_from(line - anchor).unwrap_or(u16::MAX);
+                let (nr, or) = (row_of(new.anchor_line), row_of(img.anchor_line));
+                for col in left..right {
+                    let (nc, oc) = (col - new.anchor_col, col - img.anchor_col);
+                    let cell = |r: u16, c: u16, w: u16| usize::from(r) * usize::from(w) + usize::from(c);
+                    let Some(new_mask) = new.cell_masks.get(cell(nr, nc, new.cell_width)) else {
+                        continue;
+                    };
+                    // An older image with no mask sets a pixel in each of its
+                    // cells, which a cell the new image leaves empty cannot hide.
+                    if img.is_erased(or, oc) || (img.cell_masks.is_empty() && *new_mask == [0; 4]) {
+                        continue;
+                    }
+                    let old_mask = img.cell_masks.get(cell(or, oc, img.cell_width)).copied().unwrap_or_else(|| {
+                        let (w, h) = (reach(img.px_width, oc, cell_px_w), reach(img.px_height, or, cell_px_h));
+                        if (w, h) == (cell_px_w, cell_px_h) {
+                            full
+                        } else {
+                            crate::image::cell_mask_reaching(w, h)
+                        }
+                    });
+                    if old_mask.iter().zip(new_mask).all(|(o, n)| o & !n == 0) {
+                        img.erase_cells(or, oc, oc + 1);
+                    }
+                }
+            }
+            any_all |= img.is_all_erased();
+        }
+        let mut hid = Vec::new();
+        if any_all {
+            self.sixel_images.retain(|img| {
+                let gone = img.is_all_erased();
+                if gone && img.on_alt == new.on_alt {
+                    hid.push(img.id);
+                }
+                !gone
+            });
+        }
+        hid
+    }
+
+    /// Drops every image owned by the currently-active grid.  Used by CSI 2J /
+    /// 3J, which clear the visible screen (and, for 3J, scrollback) and so
+    /// invalidate any anchored image on that grid.
+    fn drop_current_grid_images(&mut self) {
+        let on_alt = self.mode(MODE_ALTERNATE_SCREEN);
+        self.sixel_images.retain(|img| img.on_alt != on_alt);
+    }
+
+    /// Text or an erase was written over columns `col0..col1` of the `lines`
+    /// absolute lines from `line`: mark those cells of the current grid's
+    /// images as written over (see [`crate::image::SixelImage::erase_cells`]),
+    /// and drop an image with no cell left.
+    fn erase_image_cells(&mut self, line: u64, lines: u64, col0: u16, col1: u16) {
+        if self.sixel_images.is_empty() || lines == 0 || col0 >= col1 {
+            return;
+        }
+        let on_alt = self.mode(MODE_ALTERNATE_SCREEN);
+        let end = line.saturating_add(lines);
+        let mut any_all = false;
+        for img in self.sixel_images.iter_mut().filter(|img| img.on_alt == on_alt) {
+            let top = img.anchor_line;
+            let bottom = top + u64::from(img.cell_height);
+            let left = img.anchor_col;
+            let right = left.saturating_add(img.cell_width);
+            if end <= top || line >= bottom || col1 <= left || col0 >= right {
+                continue;
+            }
+            let (c0, c1) = (col0.max(left) - left, col1.min(right) - left);
+            for abs in line.max(top)..end.min(bottom) {
+                img.erase_cells(u16::try_from(abs - top).unwrap_or(u16::MAX), c0, c1);
+            }
+            any_all |= img.is_all_erased();
+        }
+        if any_all {
+            self.sixel_images.retain(|img| !img.is_all_erased());
+        }
     }
 
     /// Store an OSC 52 clipboard copy request emitted by the child.
@@ -1250,6 +1677,10 @@ impl Screen {
     }
 
     fn enter_alternate_grid(&mut self) {
+        if !self.mode(MODE_ALTERNATE_SCREEN) {
+            let pos = self.grid.pos();
+            self.alternate_saved_cursor = Some((pos.col, pos.row));
+        }
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
@@ -1269,7 +1700,31 @@ impl Screen {
         if !self.allow_alternate_screen {
             self.copy_alt_visible_to_main_scrollback();
         }
+        // Alt-screen images are ephemeral: drop them on exit, leaving any
+        // main-grid images (on_alt == false) intact.
+        self.sixel_images.retain(|img| !img.on_alt);
         self.clear_mode(MODE_ALTERNATE_SCREEN);
+        self.alternate_saved_cursor = None;
+    }
+
+    /// The main screen cursor `(col, row)` saved when the alternate screen
+    /// was entered, `None` when the alternate screen is not in use.
+    #[must_use]
+    pub fn alternate_saved_cursor(&self) -> Option<(u16, u16)> {
+        if self.alternate_screen() {
+            self.alternate_saved_cursor
+        } else {
+            None
+        }
+    }
+
+    /// While the alternate screen is in use, show the main screen it covers
+    /// (tmux's saved grid) instead. Meant for a snapshot, never the live
+    /// screen: the alternate screen stays allocated and comes back on the
+    /// next write.
+    pub(crate) fn show_saved_normal_grid(&mut self) {
+        self.clear_mode(MODE_ALTERNATE_SCREEN);
+        self.alternate_saved_cursor = None;
     }
 
     /// Append every non-blank visible row of the alt grid to the
@@ -1382,32 +1837,77 @@ impl Screen {
     }
 }
 
-/// U+FE0F VARIATION SELECTOR-16, which requests emoji presentation.
-const VS16: char = '\u{FE0F}';
-
 impl Screen {
-    /// Does appending the zero-width char `c` turn this cell into a
-    /// double-width sequence? (#533)
+    /// Fold `c` into the cell before the cursor when tmux would, and say
+    /// whether `c` has been dealt with (#749). The decision is
+    /// `crate::width::join`, tmux's `screen_write_combine`, which
+    /// `screen_write_cell` calls before anything else; so it runs ahead of the
+    /// wrap decision here too, and a character combining onto the last column
+    /// never wraps.
     ///
-    /// Emoji presentation is a property of the *sequence*, not of any single
-    /// character: `U+2733` is one column on its own, but `U+2733 U+FE0F` is
-    /// two, in real terminals and in tmux alike. Because `text()` measures
-    /// width one char at a time, the base settles the cell at one column and
-    /// the selector is folded in afterwards as a zero-width mark, so the cell
-    /// stays narrow and every column after it drifts left by one.
-    ///
-    /// The trigger mirrors tmux's `screen_write_combine`, which forces the
-    /// stored width to 2 when a VS16 lands on a cell whose width is still 1
-    /// (`variation-selector-always-wide`, on by default). The width measured
-    /// over the whole cell is checked too, so any other sequence that
-    /// `unicode-width` considers double width is promoted as well.
-    fn wants_wide_promotion(cell: &crate::Cell, c: char) -> bool {
-        // A cell that is already wide must not be promoted again: tmux only
-        // promotes when the stored width is 1, so `📛 + VS16` stays 2 columns
-        // rather than growing to 4.
-        cell.has_contents()
-            && !cell.is_wide()
-            && (c == VS16 || crate::width::str_width(cell.contents()) > 1)
+    /// Measured one character at a time, each wide member of an emoji cluster
+    /// took its own two columns, so a family of four spent eight where the
+    /// child process had counted two, and everything after it drifted right.
+    fn combine(&mut self, c: char, width: u16) -> bool {
+        // The cell to combine with is the one the cursor follows: one column
+        // back, or two when that column is the continuation of a wide cell.
+        // It must really start there, so a cursor parked in the middle of a
+        // wide glyph combines with nothing.
+        let pos = self.grid().pos();
+        let mut base = None;
+        if pos.col > 0 {
+            let mut base_col = pos.col - 1;
+            let mut last = self.grid().drawing_cell(crate::grid::Pos {
+                row: pos.row,
+                col: base_col,
+            });
+            if pos.col != 1 && last.is_some_and(crate::Cell::is_wide_continuation) {
+                base_col = pos.col - 2;
+                last = self.grid().drawing_cell(crate::grid::Pos {
+                    row: pos.row,
+                    col: base_col,
+                });
+            }
+            if let Some(last) = last {
+                let last_width = if last.is_wide() { 2 } else { 1 };
+                if pos.col - base_col == last_width && !last.is_wide_continuation() {
+                    base = Some((base_col, last, usize::from(last_width)));
+                }
+            }
+        }
+
+        let decision = crate::width::join(
+            base.map(|(_, cell, w)| (cell.contents(), w)),
+            c,
+            usize::from(width),
+        );
+        let base_col = base.map(|(col, _, _)| col);
+        match (decision, base_col) {
+            (crate::width::Join::Discard, _) => true,
+            (crate::width::Join::NewCell, _) | (_, None) => false,
+            (crate::width::Join::Combine { widen }, Some(base_col)) => {
+                let appended = self
+                    .grid_mut()
+                    .drawing_cell_mut(crate::grid::Pos {
+                        row: pos.row,
+                        col: base_col,
+                    })
+                    .is_some_and(|cell| cell.append(c));
+                if !appended {
+                    // Only the cluster table refusing a new entry gets here;
+                    // tmux then writes the character on its own, which for a
+                    // zero width one shows nothing.
+                    return width == 0;
+                }
+                // Force the width to 2 for modifiers and the variation
+                // selector, but only from 1: a cell already two wide is left
+                // alone, so `📛 VS16` stays two columns rather than four.
+                if widen {
+                    self.promote_cell_to_wide(pos.row, base_col, self.attrs);
+                }
+                true
+            }
+        }
     }
 
     /// Widen the narrow cell at (`row`, `col`) into a two column cell, taking
@@ -1477,6 +1977,10 @@ impl Screen {
             // width() can only return 0, 1, or 2
             .unwrap();
 
+        if self.combine(c, width) {
+            return;
+        }
+
         // A glyph wider than the whole row can never be represented: there is
         // nowhere to put its continuation, and `size.cols - width` underflows
         // just below (#534, reachable once a pane is shrunk to one column).
@@ -1512,160 +2016,88 @@ impl Screen {
         }
         self.grid_mut().col_wrap(width, wrap);
         let pos = self.grid().pos();
+        // The hot path for every printed character: skip the image check
+        // entirely when the pane holds no image.
+        if !self.sixel_images.is_empty() {
+            let line = self.grid().absolute_line_of_cursor();
+            self.erase_image_cells(line, 1, pos.col, pos.col + width);
+        }
 
-        if width == 0 {
-            if pos.col > 0 {
-                let mut base_col = pos.col - 1;
-                let mut prev_cell = self
+        // After a resize, cells may be in inconsistent states (e.g.
+        // a wide char at the last column without its continuation).
+        // Use safe accessors to avoid panics on out-of-bounds.
+        if let Some(cell_ref) = self.grid().drawing_cell(pos) {
+            if cell_ref.is_wide_continuation() {
+                if let Some(prev_cell) = self
                     .grid_mut()
                     .drawing_cell_mut(crate::grid::Pos {
                         row: pos.row,
-                        col: base_col,
+                        col: pos.col - 1,
                     })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.col - 1 is valid because we just
-                    // checked for pos.col > 0.
-                    .unwrap();
-                if prev_cell.is_wide_continuation() {
-                    base_col = pos.col - 2;
-                    prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
-                            row: pos.row,
-                            col: base_col,
-                        })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. we know pos.col - 2 is valid
-                        // because the cell at pos.col - 1 is a wide
-                        // continuation character, which means there must be
-                        // the first half of the wide character before it.
-                        .unwrap();
-                }
-                prev_cell.append(c);
-                if Self::wants_wide_promotion(prev_cell, c) {
-                    self.promote_cell_to_wide(pos.row, base_col, attrs);
-                }
-            } else if pos.row > 0 {
-                let prev_row = self
-                    .grid()
-                    .drawing_row(pos.row - 1)
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.row - 1 is valid because we just
-                    // checked for pos.row > 0.
-                    .unwrap();
-                if prev_row.wrapped() {
-                    let mut prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
-                            row: pos.row - 1,
-                            col: size.cols - 1,
-                        })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. pos.row - 1 is valid because we
-                        // just checked for pos.row > 0. col of size.cols - 1
-                        // is always valid.
-                        .unwrap();
-                    if prev_cell.is_wide_continuation() {
-                        prev_cell = self
-                            .grid_mut()
-                            .drawing_cell_mut(crate::grid::Pos {
-                                row: pos.row - 1,
-                                col: size.cols - 2,
-                            })
-                            // pos.row is valid, since it comes directly from
-                            // self.grid().pos() which we assume to always
-                            // have a valid row value. pos.row - 1 is valid
-                            // because we just checked for pos.row > 0. col of
-                            // size.cols - 2 is valid because the cell at
-                            // size.cols - 1 is a wide continuation character,
-                            // so it must have the first half of the wide
-                            // character before it.
-                            .unwrap();
-                    }
-                    prev_cell.append(c);
+                {
+                    prev_cell.clear(attrs);
                 }
             }
-        } else {
-            // After a resize, cells may be in inconsistent states (e.g.
-            // a wide char at the last column without its continuation).
-            // Use safe accessors to avoid panics on out-of-bounds.
-            if let Some(cell_ref) = self.grid().drawing_cell(pos) {
-                if cell_ref.is_wide_continuation() {
-                    if let Some(prev_cell) = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
-                            row: pos.row,
-                            col: pos.col - 1,
-                        })
-                    {
-                        prev_cell.clear(attrs);
-                    }
-                }
-            }
+        }
 
-            let is_wide_at_pos = self
+        let is_wide_at_pos = self
+            .grid()
+            .drawing_cell(pos)
+            .map_or(false, |c| c.is_wide());
+        if is_wide_at_pos {
+            if let Some(next_cell) = self
+                .grid_mut()
+                .drawing_cell_mut(crate::grid::Pos {
+                    row: pos.row,
+                    col: pos.col + 1,
+                })
+            {
+                next_cell.set(' ', attrs);
+            }
+        }
+
+        if let Some(cell) = self
+            .grid_mut()
+            .drawing_cell_mut(pos)
+        {
+            cell.set(c, attrs);
+        } else {
+            return;
+        }
+        self.grid_mut().col_inc(1);
+        if width > 1 {
+            let pos = self.grid().pos();
+            let is_wide_here = self
                 .grid()
                 .drawing_cell(pos)
                 .map_or(false, |c| c.is_wide());
-            if is_wide_at_pos {
-                if let Some(next_cell) = self
+            if is_wide_here {
+                let next_next_pos = crate::grid::Pos {
+                    row: pos.row,
+                    col: pos.col + 1,
+                };
+                if let Some(next_next_cell) = self
                     .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
-                        row: pos.row,
-                        col: pos.col + 1,
-                    })
+                    .drawing_cell_mut(next_next_pos)
                 {
-                    next_cell.set(' ', attrs);
-                }
-            }
-
-            if let Some(cell) = self
-                .grid_mut()
-                .drawing_cell_mut(pos)
-            {
-                cell.set(c, attrs);
-            } else {
-                return;
-            }
-            self.grid_mut().col_inc(1);
-            if width > 1 {
-                let pos = self.grid().pos();
-                let is_wide_here = self
-                    .grid()
-                    .drawing_cell(pos)
-                    .map_or(false, |c| c.is_wide());
-                if is_wide_here {
-                    let next_next_pos = crate::grid::Pos {
-                        row: pos.row,
-                        col: pos.col + 1,
-                    };
-                    if let Some(next_next_cell) = self
-                        .grid_mut()
-                        .drawing_cell_mut(next_next_pos)
-                    {
-                        next_next_cell.clear(attrs);
-                        if next_next_pos.col == size.cols - 1 {
-                            if let Some(row) = self.grid_mut()
-                                .drawing_row_mut(pos.row)
-                            {
-                                row.wrap(false);
-                            }
+                    next_next_cell.clear(attrs);
+                    if next_next_pos.col == size.cols - 1 {
+                        if let Some(row) = self.grid_mut()
+                            .drawing_row_mut(pos.row)
+                        {
+                            row.wrap(false);
                         }
                     }
                 }
-                if let Some(next_cell) = self
-                    .grid_mut()
-                    .drawing_cell_mut(pos)
-                {
-                    next_cell.clear(crate::attrs::Attrs::default());
-                    next_cell.set_wide_continuation(true);
-                }
-                self.grid_mut().col_inc(1);
             }
+            if let Some(next_cell) = self
+                .grid_mut()
+                .drawing_cell_mut(pos)
+            {
+                next_cell.clear(crate::attrs::Attrs::default());
+                next_cell.set_wide_continuation(true);
+            }
+            self.grid_mut().col_inc(1);
         }
     }
 
@@ -1717,6 +2149,22 @@ impl Screen {
         self.clear_mode(MODE_APPLICATION_KEYPAD);
     }
 
+    // ESC D: down a line, scrolling at the bottom margin, as a line feed
+    // does (tmux's INPUT_ESC_IND, input.c:1413-1415 in tmux 3.8).  chafa
+    // makes room for an image with a run of these and then moves back up, so
+    // with IND ignored its image and the cursor after it sat higher than the
+    // pane's console host had them, over the line it was started from.
+    pub(crate) fn ind(&mut self) {
+        self.lf();
+    }
+
+    // ESC E: a carriage return and a line feed (INPUT_ESC_NEL,
+    // input.c:1416-1418).
+    pub(crate) fn nel(&mut self) {
+        self.cr();
+        self.lf();
+    }
+
     // ESC M
     pub(crate) fn ri(&mut self) {
         self.grid_mut().row_dec_scroll(1);
@@ -1724,7 +2172,18 @@ impl Screen {
 
     // ESC c
     pub(crate) fn ris(&mut self) {
+        let mut statuses = std::mem::take(&mut self.program_status);
+        statuses.clear();
+        let queries = std::mem::take(&mut self.pending_queries);
+        let capture = self.capture_queries;
+        let program_status_enabled = self.program_status_enabled;
+        let win32_input_requested = self.win32_input_requested;
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+        self.program_status = statuses;
+        self.pending_queries = queries;
+        self.capture_queries = capture;
+        self.program_status_enabled = program_status_enabled;
+        self.win32_input_requested = win32_input_requested;
     }
 
     // csi codes
@@ -1786,15 +2245,29 @@ impl Screen {
         mut unhandled: impl FnMut(&mut Self),
     ) {
         let attrs = self.attrs;
+        let pos = self.grid().pos();
+        let size = self.grid().size();
+        let line = self.grid().absolute_line_of_cursor();
+        let top = line - u64::from(pos.row);
         match mode {
-            0 => self.grid_mut().erase_all_forward(attrs),
-            1 => self.grid_mut().erase_all_backward(attrs),
+            0 => {
+                self.grid_mut().erase_all_forward(attrs);
+                self.erase_image_cells(line, 1, pos.col, size.cols);
+                self.erase_image_cells(line + 1, u64::from(size.rows - 1 - pos.row), 0, size.cols);
+            }
+            1 => {
+                self.grid_mut().erase_all_backward(attrs);
+                self.erase_image_cells(top, u64::from(pos.row), 0, size.cols);
+                self.erase_image_cells(line, 1, 0, pos.col + 1);
+            }
             2 => {
                 self.grid_mut().erase_all(attrs);
+                self.drop_current_grid_images();
                 self.check_squelch_signal();
             }
             3 => {
                 self.grid_mut().clear_scrollback();
+                self.drop_current_grid_images();
                 self.check_squelch_signal();
             }
             _ => unhandled(self),
@@ -1817,10 +2290,22 @@ impl Screen {
         mut unhandled: impl FnMut(&mut Self),
     ) {
         let attrs = self.attrs;
+        let pos = self.grid().pos();
+        let cols = self.grid().size().cols;
+        let line = self.grid().absolute_line_of_cursor();
         match mode {
-            0 => self.grid_mut().erase_row_forward(attrs),
-            1 => self.grid_mut().erase_row_backward(attrs),
-            2 => self.grid_mut().erase_row(attrs),
+            0 => {
+                self.grid_mut().erase_row_forward(attrs);
+                self.erase_image_cells(line, 1, pos.col, cols);
+            }
+            1 => {
+                self.grid_mut().erase_row_backward(attrs);
+                self.erase_image_cells(line, 1, 0, pos.col + 1);
+            }
+            2 => {
+                self.grid_mut().erase_row(attrs);
+                self.erase_image_cells(line, 1, 0, cols);
+            }
             _ => unhandled(self),
         }
     }
@@ -1862,7 +2347,10 @@ impl Screen {
     // CSI X
     pub(crate) fn ech(&mut self, count: u16) {
         let attrs = self.attrs;
+        let pos = self.grid().pos();
+        let line = self.grid().absolute_line_of_cursor();
         self.grid_mut().erase_cells(count, attrs);
+        self.erase_image_cells(line, 1, pos.col, pos.col.saturating_add(count));
     }
 
     // CSI d
@@ -1902,6 +2390,7 @@ impl Screen {
                     self.enter_alternate_grid();
                 }
                 [2004] => self.set_mode(MODE_BRACKETED_PASTE),
+                [9001] => self.win32_input_requested = true,
                 _ => unhandled(self),
             }
         }
@@ -2027,6 +2516,9 @@ impl Screen {
                 [27] => self.attrs.set_inverse(false),
                 [28] => self.attrs.set_hidden(false),
                 [29] => self.attrs.set_strikethrough(false),
+                // Overline (tmux input.c:2497-2501 at tag 3.8).
+                [53] => self.attrs.set_overline(true),
+                [55] => self.attrs.set_overline(false),
                 [n] if (30..=37).contains(n) => {
                     self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }
@@ -2173,4 +2665,24 @@ mod test_issue155_sgr_attrs;
 #[cfg(test)]
 #[path = "../../../tests-rs/test_issue361_osc8_hyperlink.rs"]
 mod test_issue361_osc8_hyperlink;
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_issue431_sixel_storage.rs"]
+mod test_issue431_sixel_storage;
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_sixel_erased_cells.rs"]
+mod test_sixel_erased_cells;
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_sixel_hidden_images.rs"]
+mod test_sixel_hidden_images;
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_esc_ind_nel.rs"]
+mod test_esc_ind_nel;
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_issue935_sixel_mask_bounds.rs"]
+mod test_issue935_sixel_mask_bounds;
 

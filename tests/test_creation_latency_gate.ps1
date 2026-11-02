@@ -34,14 +34,21 @@
 #
 # WHAT ELSE IS TIMED HERE
 #
-#   variants     the split flags the deep cells do not cover: -f, -b, -bh, -bv
-#                and a split that carries its own command. Five samples each
+#   variants     the split flags the deep cells do not cover: -f, -b, -bh, -bv,
+#                -l in cells and in percent (each checked to have produced the
+#                size it asked for), a split issued in a ZOOMED window (checked
+#                to really be zoomed first) and a split that carries its own
+#                command. Five samples each
 #                rather than ten, because these are shape checks on flag
 #                handling and not the distribution study the three deep cells
 #                are. Verified on 2026-09-22 against the installed 0bcc421 that
 #                every one of them really creates a pane and really moves the
 #                active pane id, so none of these samples can be a refusal
 #                recorded as a fast creation.
+#   cold launch  five new-window at a human pace (2 s after the first prompt,
+#                then 300 ms apart) on a FRESH server whose pool is still
+#                filling. Gated on creation 4: master d19e9905 (depth 2) gave
+#                [790, 724, 852] ms here, depth 3 gives 15 to 16 ms.
 #   sessions     new-session to a visible prompt, twice: once with the warm
 #                server pool allowed to serve the claim and once with
 #                PSMUX_NO_WARM=1 so the client has to cold spawn a server. The
@@ -129,14 +136,24 @@ param(
     # new-session spawns a server process as well as a shell. The warm row is
     # the claim path, the no-warm row is the cold spawn; the gap between them is
     # the pool's value.
-    [int]$WarmSessionP50LimitMs = 2000,
+    #
+    # The warm row claims a settled standby: 77 to 149 ms measured on
+    # 2026-10-21 against 720 to 900 ms cold, so 400 ms fails a build whose
+    # claim falls back to a cold spawn and leaves room for a loaded machine.
+    [int]$WarmSessionP50LimitMs = 400,
     [int]$ColdSessionP50LimitMs = 3000,
     # Teardown. kill-pane and kill-window only have to unhook a pane from a
     # live server; kill-session has to wait for the whole process tree to go,
     # which is the 3 s that issue #22 argued about.
+    #
+    # kill-session read 244 to 257 ms in every run on record until 2026-10-21,
+    # almost all of it a fixed 150 ms sleep in the CLI and a 50 ms client
+    # flush wait with no client attached. Without them it measures 65 to
+    # 105 ms (CLI start included), so 200 ms fails either of those coming
+    # back and leaves room for a loaded machine.
     [int]$KillPaneP50LimitMs = 400,
     [int]$KillWindowP50LimitMs = 400,
-    [int]$KillSessionP50LimitMs = 3000,
+    [int]$KillSessionP50LimitMs = 200,
     # At or under this percentage of TOTAL cpu the machine counts as quiet and
     # the tail assertions are hard failures. Above it they are warnings. 25 on
     # this 32 core box is eight cores busy, which one sibling cargo build
@@ -160,9 +177,31 @@ param(
     # max only catches a blow-up. The floor for one creation in a run of ten is
     # a whole shell startup, because no pool can produce a booted shell faster
     # than a shell boots, and a pwsh cold start measures 600 to 900ms on this
-    # machine. A budget at 800ms flaked on exactly that; 1500ms is above the
+    # machine. A budget at 800ms flaked on exactly that; 1500ms was above the
     # floor with headroom and still far below anything pathological.
-    [int]$MaxLimitMs = 1500,
+    #
+    # 2026-10-04: the floor moved. The cold creation in a run is the one that
+    # drains the pool and then boots through the surge it opened, and the Store
+    # pwsh it waits on costs 1.6x its solo time while the surge's other spawns
+    # go through package activation beside it (the no psmux probe in
+    # docs/warm-sessions.md, "The third quick creation at depth two"). Measured
+    # on master 8c9ef128 to b8c9777f with the bare pwsh start at 324 to 371 ms:
+    # 943 to 1070 ms in six interleaved runs and 1434, 1534 and 1547 ms in three
+    # of about twelve runs under the sweep runner. 1500 sat inside that
+    # envelope, so it failed on the floor it was meant to sit above. 2000 is
+    # above the measured envelope and still half of anything pathological; the
+    # real per creation accounting is tests/test_pane_startup_perf.ps1, which
+    # writes cold_creation_ratio against the bare shell for the trend.
+    #
+    # 2026-10-08: the envelope moved again and 2000 now sits inside it. The
+    # draining creation of the back to back new-window run (the 3rd at depth
+    # two, the 4th at depth three since 1e5c2021; every other creation 13 to
+    # 30 ms) measured 1409 to 2279 ms in 15 runs at depth two on 10-07 and 1634
+    # to 2113 ms in 12 runs at depth three on 10-08, failing two sweeps out of
+    # three on max alone with p50 at 15 ms. Serialising the spawns cut it to
+    # 750 ms but made the typical creation 150 ms (9054da96, reverted
+    # 51aea044), so the floor stays and the backstop moves above it.
+    [int]$MaxLimitMs = 2500,
     [int]$PollMs = 10,
     # The resource cell: how many windows and splits are stacked up before the
     # second memory sample is taken, and how long the quiet windows are.
@@ -177,6 +216,16 @@ param(
     [switch]$SkipVariants,
     [switch]$SkipSessions,
     [switch]$SkipKill,
+    # The cold launch cell: a fresh server, ColdLaunchGapMs for the user to see
+    # the prompt, then five new-window ColdLaunchBetweenMs apart. Its hard gate
+    # is the p50 over the reps of creation FOUR, the one the depth two default
+    # stalled (p50 791 ms, max 918 ms on 2026-10-08) and depth three does not
+    # (3 ms). See docs/warm-sessions.md, "Why the default is three".
+    [int]$ColdLaunchReps = 3,
+    [int]$ColdLaunchGapMs = 2000,
+    [int]$ColdLaunchBetweenMs = 300,
+    [int]$ColdLaunchC4P50LimitMs = 150,
+    [switch]$SkipColdLaunch,
     [string]$MetricsDir = ""
 )
 
@@ -210,6 +259,7 @@ function Write-Perf { param($msg) Write-Host "[PERF] $msg" -ForegroundColor Mage
 # and a gate that quietly timed the installed psmux instead would report a green
 # sweep for a build nobody measured. -Binary or PSMUX_TEST_BINARY override,
 # which is how two builds are compared against each other.
+if (-not $Binary -and $env:PSMUX_EXE) { $Binary = $env:PSMUX_EXE }
 if (-not $Binary -and $env:PSMUX_TEST_BIN) { $Binary = $env:PSMUX_TEST_BIN }
 if (-not $Binary -and $env:PSMUX_TEST_BINARY) { $Binary = $env:PSMUX_TEST_BINARY }
 if (-not $Binary) {
@@ -237,7 +287,7 @@ if ($imgName -notin @("psmux", "pmux", "tmux")) {
 Write-Info "Using: $Binary"
 
 $DataDir = if ($env:PSMUX_DATA_DIR) { $env:PSMUX_DATA_DIR.TrimEnd('\', '/') } else { "$env:USERPROFILE\.psmux" }
-if (-not $MetricsDir) { $MetricsDir = "$env:USERPROFILE\.psmux-test-data\metrics" }
+$MetricsDir = Get-PerfMetricsDir $MetricsDir
 # Routing env vars would retarget every command at whatever session happens to
 # host the shell this suite was started from.
 $env:PSMUX_SESSION_NAME = $null
@@ -418,6 +468,68 @@ function Test-Cell {
         ("$Label max {0:N0}ms exceeds {1}ms  [{2}]" -f $max, $MaxLimitMs, $list)
 }
 
+# ── a few windows at a human pace right after a cold launch ───────────────
+#
+# The deep cells above start after a settle, with the pool full. This one does
+# not: a fresh server, the prompt, ColdLaunchGapMs for the user to read it, then
+# five new-window ColdLaunchBetweenMs apart, each timed to its own prompt. The
+# pool is still filling behind the boot hold when they arrive, which is where a
+# shallow default pool stalled the fourth creation for most of a second.
+$script:ColdLaunchBlock = $null
+function Test-ColdLaunchRun {
+    Write-Test ("cold launch, {0} ms gap, then 5 new-window {1} ms apart, x{2}" -f $ColdLaunchGapMs, $ColdLaunchBetweenMs, $ColdLaunchReps)
+    $runs = @(); $colds = @()
+    for ($r = 0; $r -lt $ColdLaunchReps; $r++) {
+        Remove-Namespace
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        Start-Process -FilePath $Binary -ArgumentList "-L", $Ns, "new-session", "-d", "-s", $Sess -WindowStyle Hidden | Out-Null
+        $inf = Wait-Registered
+        if ($null -eq $inf -or -not (Wait-FirstPrompt $inf.Port $inf.Key)) {
+            Write-Info "  cold launch rep $($r + 1): the session never reached a prompt"
+            continue
+        }
+        $colds += [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+        Start-Sleep -Milliseconds $ColdLaunchGapMs
+        $v = @()
+        for ($i = 0; $i -lt 5; $i++) {
+            if ($i -gt 0) { Start-Sleep -Milliseconds $ColdLaunchBetweenMs }
+            $old = Get-ActivePaneId $inf.Port $inf.Key
+            $v += [math]::Round((Measure-Creation $inf.Port $inf.Key "new-window" $old), 1)
+        }
+        $runs += , $v
+        Write-Info ("  rep {0}: cold {1:N0} ms, creations [{2}]" -f ($r + 1), $colds[-1], (($v | ForEach-Object { [int]$_ }) -join ', '))
+    }
+    Remove-Namespace
+    Add-PerfLoadSample "after cold launch run" | Out-Null
+    $c4 = @($runs | ForEach-Object { $_[3] } | Where-Object { $_ -ge 0 })
+    $allSamples["cold launch creation 4"] = $c4
+    $allSamples["cold launch to prompt"] = $colds
+    $script:ColdLaunchBlock = [ordered]@{
+        reps = $ColdLaunchReps; gap_ms = $ColdLaunchGapMs; between_ms = $ColdLaunchBetweenMs
+        c4_p50_limit_ms = $ColdLaunchC4P50LimitMs
+        cold_to_prompt_ms = $colds
+        creations_ms = @($runs | ForEach-Object { , @($_) })
+    }
+    if ($c4.Count -lt $ColdLaunchReps) {
+        Write-Fail "cold launch run - only $($c4.Count) of $ColdLaunchReps reps produced a 4th window"
+        return
+    }
+    $s = @($c4 | Sort-Object)
+    $median = $s[[int][Math]::Floor(($s.Count - 1) / 2)]
+    $list = (($c4 | ForEach-Object { [int]$_ }) -join ', ')
+    Write-Perf ("{0,-18} med={1,6:N0} max={2,6:N0} ms  [{3}]" -f "cold c4 (human)", $median, $s[-1], $list)
+    if ($median -le $ColdLaunchC4P50LimitMs) {
+        Write-Pass ("cold launch creation 4 p50 {0:N0}ms is within {1}ms" -f $median, $ColdLaunchC4P50LimitMs)
+    } else {
+        Write-Fail ("cold launch creation 4 p50 {0:N0}ms exceeds {1}ms - the pool is too shallow for a few windows opened after launch  [{2}]" -f $median, $ColdLaunchC4P50LimitMs, $list)
+    }
+    $all = @($runs | ForEach-Object { $_ } | Where-Object { $_ -ge 0 })
+    $mx = ($all | Measure-Object -Maximum).Maximum
+    Assert-Tail ($mx -le $MaxLimitMs) `
+        ("cold launch run max {0:N0}ms is within {1}ms" -f $mx, $MaxLimitMs) `
+        ("cold launch run max {0:N0}ms exceeds {1}ms" -f $mx, $MaxLimitMs)
+}
+
 # ── the split flags the three deep cells do not cover ─────────────────────
 #
 # One session for the whole section rather than one per flag: each Test-Cell
@@ -449,17 +561,66 @@ function Test-Variants {
         "split -b"       = @{ cmd = "split-window -b";  limit = $VariantP50LimitMs }
         "split -bh"      = @{ cmd = "split-window -bh"; limit = $VariantP50LimitMs }
         "split -bv"      = @{ cmd = "split-window -bv"; limit = $VariantP50LimitMs }
+        # Sizes, both forms tmux accepts: a cell count and a percentage. The
+        # size is applied by the layout after the pane exists, so these go
+        # through the same claim as a plain split and are budgeted like one.
+        "split -l 10"    = @{ cmd = "split-window -v -l 10";  limit = $VariantP50LimitMs }
+        "split -l 30%"   = @{ cmd = "split-window -h -l 30%"; limit = $VariantP50LimitMs }
+        # A split issued while the window is ZOOMED. tmux unzooms first
+        # (cmd-split-window.c, window_unzoom) and then splits, so this is the
+        # unzoom plus resize of every pane plus the claim. It needs a window
+        # with two panes to zoom at all (tmux refuses to zoom a lone pane), so
+        # the cell keeps one extra pane for its whole run and zooms the active
+        # pane before every sample; Test-Variants checks the zoom engaged, so
+        # an unzoomed split can never be recorded as the zoomed one.
+        "split zoomed"   = @{ cmd = "split-window -v"; limit = $VariantP50LimitMs; zoom = $true }
         "split with cmd" = @{ cmd = "split-window -h pwsh -NoLogo -NoProfile"; limit = $CommandSplitP50LimitMs }
     }
     foreach ($label in @($cells.Keys)) {
         $t = @()
+        $zoom = [bool]$cells[$label].zoom
+        $basePane = ""
+        if ($zoom) {
+            $o0 = Get-ActivePaneId $inf.Port $inf.Key
+            if ((Measure-Creation $inf.Port $inf.Key "split-window -h" $o0) -lt 0) {
+                Write-Fail "$label - could not make the second pane the zoom needs"
+                continue
+            }
+            $basePane = Get-ActivePaneId $inf.Port $inf.Key
+        }
         for ($i = 0; $i -lt $VariantCount; $i++) {
+            if ($zoom) {
+                Invoke-Psmux $inf.Port $inf.Key "resize-pane -Z" | Out-Null
+                $zf = (Get-Text (Invoke-Psmux $inf.Port $inf.Key "display-message -p '#{window_zoomed_flag}'")).Trim().Trim("'")
+                if ($zf -ne "1") {
+                    Write-Info "  $label sample $($i + 1): the window did not zoom (window_zoomed_flag '$zf'), sample dropped"
+                    continue
+                }
+            }
             $old = Get-ActivePaneId $inf.Port $inf.Key
             $ms = Measure-Creation $inf.Port $inf.Key $cells[$label].cmd $old
             if ($ms -ge 0) { $t += $ms } else { Write-Info "  $label sample $($i + 1) produced no pane" }
+            # A size flag that is accepted and ignored would time an ordinary
+            # split under the wrong name, so the first sample of a sized cell
+            # checks the new pane really got the size it asked for (within two
+            # cells, for the border and percentage rounding).
+            if ($ms -ge 0 -and $i -eq 0 -and $cells[$label].cmd -match '-l (\d+)(%?)') {
+                $want = [int]$Matches[1]; $pct = ($Matches[2] -eq '%')
+                $dim = if ($cells[$label].cmd -match '-h') { 'width' } else { 'height' }
+                $got = (Get-Text (Invoke-Psmux $inf.Port $inf.Key "display-message -p '#{pane_$dim} #{window_$dim}'")).Trim().Trim("'") -split '\s+'
+                if ($got.Count -ge 2) {
+                    $exp = if ($pct) { [math]::Round([int]$got[1] * $want / 100.0) } else { $want }
+                    if ([math]::Abs([int]$got[0] - $exp) -le 2) {
+                        Write-Pass ("$label made a pane {0} {1} against {2} asked for" -f $got[0], $dim, $exp)
+                    } else {
+                        Write-Fail ("$label made a pane {0} {1}, but {2} was asked for (window {3}), so its timing is not a sized split" -f $got[0], $dim, $exp, $got[1])
+                    }
+                }
+            }
             Invoke-Psmux $inf.Port $inf.Key "kill-pane" | Out-Null
             Start-Sleep -Milliseconds 150
         }
+        if ($basePane) { Invoke-Psmux $inf.Port $inf.Key "kill-pane -t $basePane" | Out-Null; Start-Sleep -Milliseconds 150 }
         $allSamples[$label] = @($t | ForEach-Object { [math]::Round($_, 1) })
         if ($t.Count -lt $VariantCount) {
             Write-Fail "$label - only $($t.Count) of $VariantCount creations produced a pane"
@@ -503,9 +664,29 @@ function Test-Sessions {
         $prev = $env:PSMUX_NO_WARM
         if ($mode -eq "nowarm") { $env:PSMUX_NO_WARM = "1" } else { Remove-Item Env:\PSMUX_NO_WARM -ErrorAction SilentlyContinue }
         $t = @()
+        $standbyMissing = 0
+        $standbyPort = "$DataDir\$($Ns)____warm__.port"
         try {
+            # The warm row has to measure a CLAIM. A standby server is spawned
+            # by a live session about 1.7 s after it starts (after its boot hold
+            # and its first spares), and until 2026-10-21 this row killed every
+            # sample about 0.7 s after creating it, before its standby existed,
+            # with no other session alive to own one. Every "warm" sample was a
+            # cold spawn: warm 808 ms against no warm 844 ms, while the same
+            # binary claims a standby in 77 to 94 ms. So a priming session stays
+            # up for the whole row and each sample waits for a settled standby,
+            # which is the state a user's second new-session meets.
+            if ($mode -eq "warm") {
+                Start-Process -FilePath $Binary -ArgumentList "-L", $Ns, "new-session", "-d", "-s", "sprime" -WindowStyle Hidden | Out-Null
+                $null = Wait-Registered -Session "sprime"
+            }
             for ($i = 0; $i -lt $SessionCount; $i++) {
                 $name = "s$mode$i"
+                if ($mode -eq "warm") {
+                    $ws = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not (Test-Path $standbyPort) -and $ws.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 50 }
+                    if (Test-Path $standbyPort) { Start-Sleep -Milliseconds 1500 } else { $standbyMissing++ }
+                }
                 $sw = [Diagnostics.Stopwatch]::StartNew()
                 Start-Process -FilePath $Binary -ArgumentList "-L", $Ns, "new-session", "-d", "-s", $name -WindowStyle Hidden | Out-Null
                 $si = Wait-Registered -Session $name
@@ -531,6 +712,12 @@ function Test-Sessions {
             Remove-Namespace
         }
         $allSamples[$label] = @($t | ForEach-Object { [math]::Round($_, 1) })
+        if ($mode -eq "warm") {
+            $script:StandbyMissing = $standbyMissing
+            if ($standbyMissing -gt 0) {
+                Write-Fail "$label - no warm standby registered within 10 s before $standbyMissing of $SessionCount samples, so those were cold spawns"
+            }
+        }
         if ($t.Count -eq 0) { Write-Fail "$label - no session reached a prompt"; continue }
         $srt = @($t | Sort-Object)
         $median = $srt[[int][Math]::Floor(($srt.Count - 1) / 2)]
@@ -763,6 +950,7 @@ Write-Info ("machine load at the start: {0}% of total cpu" -f (Get-PerfLoadSumma
 Test-Cell -Label "new-window"      -Cmd "new-window"
 Test-Cell -Label "split-window -v" -Cmd "split-window -v" -KillAfter
 Test-Cell -Label "split-window -h" -Cmd "split-window -h" -KillAfter
+if (-not $SkipColdLaunch) { Test-ColdLaunchRun }
 if (-not $SkipVariants) { Test-Variants }
 if (-not $SkipSessions) { Test-Sessions }
 if (-not $SkipKill)     { Test-Kill }
@@ -770,6 +958,7 @@ if (-not $SkipResources) { Test-Resources }
 
 $loadSummary = Get-PerfLoadSummary
 $wasQuiet = Test-PerfMachineQuiet $QuietLoadPct
+$topTxt = Get-PerfLoadTopText; if ($topTxt) { Write-Host "[INFO] $topTxt" -ForegroundColor Cyan }
 Write-Info ("machine load over the run: n={0} min={1}% p50={2}% max={3}%  -> {4}" -f `
     $loadSummary.n, $loadSummary.min_pct, $loadSummary.p50_pct, $loadSummary.max_pct, `
     $(if ($wasQuiet) { "quiet, tail assertions were hard failures" } else { "loaded, tail assertions were warnings" }))
@@ -789,6 +978,7 @@ $outFile = Write-PerfMetrics -Suite "test_creation_latency_gate" -Binary $Binary
     count = $Count
     variant_count = $VariantCount
     session_count = $SessionCount
+    warm_session_standby_missing = $script:StandbyMissing
     kill_count = $KillCount
     settle_ms = $SettleMs
     slow_ms = $SlowMs
@@ -816,6 +1006,7 @@ $outFile = Write-PerfMetrics -Suite "test_creation_latency_gate" -Binary $Binary
     samples_ms = $allSamples
     stats_ms = $stats
     resources = $script:ResourceBlock
+    cold_launch_run = $script:ColdLaunchBlock
     passed = $script:TestsPassed
     failed = $script:TestsFailed
 })

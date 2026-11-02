@@ -17,7 +17,6 @@ use super::*;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -31,7 +30,7 @@ fn spawn_handler(listener: TcpListener, tx: mpsc::Sender<CtrlReq>) -> JoinHandle
             stream,
             tx,
             TEST_KEY,
-            Arc::new(RwLock::new(std::collections::HashMap::new())),
+            Default::default(),
         );
     })
 }
@@ -39,9 +38,7 @@ fn spawn_handler(listener: TcpListener, tx: mpsc::Sender<CtrlReq>) -> JoinHandle
 /// Connect like the one-shot CLI client: AUTH, expect OK, return the socket.
 fn connect_authenticated(addr: std::net::SocketAddr) -> TcpStream {
     let mut client = TcpStream::connect(addr).expect("client connect");
-    client
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     write!(client, "AUTH {TEST_KEY}\n").unwrap();
     let mut reader = std::io::BufReader::new(client.try_clone().unwrap());
     let mut ok = String::new();
@@ -156,8 +153,6 @@ fn non_control_flags_are_not_rejected() {
     handler.join().expect("handler thread");
 
     assert_eq!(resp, "", "-S must not be rejected as control-only");
-    let request = rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("request forwarded");
+    let request = rx.recv_timeout(Duration::from_secs(2)).expect("request forwarded");
     assert!(matches!(request, CtrlReq::RefreshClient));
 }

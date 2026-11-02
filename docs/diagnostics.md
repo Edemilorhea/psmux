@@ -242,6 +242,27 @@ host on that build mangles them. Under it psmux also takes the cheaper pipe rout
 bracketed paste rather than the `WriteConsoleInputW` injection it uses on the inbox host below
 build 22523; `PSMUX_PASTE_INJECT=1` still forces injection if you need it.
 
+The inbox host also drops a cursor move made while the cursor is hidden, on Windows 11 26200 as
+well as on 19045 (#726). A program that draws its own caret hides the hardware cursor with
+`ESC[?25l` and still moves it onto the caret with CUP, because the outer terminal anchors IME
+composition (Korean, Japanese, Chinese) to that cursor whether it is shown or not. Claude Code and
+other Ink based CLIs work this way. The inbox host never paints a hidden cursor, so that final CUP
+never reaches the pseudoconsole output and psmux sees the cursor wherever the last drawn cell left
+it. psmux moves the outer terminal's hidden cursor to the pane's cursor on every frame, like tmux,
+but on the inbox host that is the wrong cell. Measured with a probe that writes
+`ESC[?25l ... ESC[5;6H` into a 100 by 29 pane:
+
+```
+                              inbox conhost      OpenConsole (from WezTerm)
+#{cursor_x},#{cursor_y}       0,28               5,4
+same probe without ESC[?25l   5,4                5,4
+```
+
+Under `PSMUX_CONPTY_DIR` the composition lands on the caret. One limit remains with either host:
+a pane resize makes the console host repaint its buffer, and a hidden cursor is not put back
+afterwards, so the position is only right again once the program redraws, which Ink based CLIs do
+on every resize.
+
 Measured on Windows 11 26200 with that package at 1.24.2607.10001, against the inbox host, three
 runs each:
 
@@ -257,7 +278,7 @@ XTVERSION                     answered by psmux  answered by psmux
 
 A program in a pane can ask the terminal what it is and what modes it has on. psmux answers
 **DA1** (`ESC[c`), **DA2** (`ESC[>c`), **DSR** (`ESC[5n` and `ESC[6n`) and **DECRQM**
-(`ESC[?<mode>$p`) itself, with the same bytes tmux sends: `ESC[?1;2c`, `ESC[>84;0;0c`, `ESC[0n`,
+(`ESC[?<mode>$p`) itself, with the same bytes tmux built with sixel sends: `ESC[?1;2;4c`, `ESC[>84;0;0c`, `ESC[0n`,
 `ESC[<row>;<col>R` and `ESC[?<mode>;<value>$y` with 1 set, 2 reset, 0 not recognised
 (`input.c`, `INPUT_CSI_DA`, `INPUT_CSI_DA_TWO`, `INPUT_CSI_DSR`, `INPUT_CSI_QUERY_PRIVATE`).
 `ESC[>q` (XTVERSION) is answered too, and `ESC[1t` is ignored, again like tmux.
@@ -278,7 +299,174 @@ whichever console host is under it.
 The keystroke win is real and large. Set this when you want it, knowing you are also taking on a
 console host that Windows Update does not patch for you.
 
+#### Sixel images need this host
+
+A sixel image is a DCS sequence (`ESC P ... q ... ESC \`) that a program writes to the terminal.
+The inbox `conhost.exe` drops it before psmux reads the pane, whether or not passthrough is on,
+so a pane under the default host never shows one. OpenConsole passes it on byte for byte.
+Measured on Windows 11 26300 (inbox conhost 10.0.26100.8875) with the nuget package at
+1.24.261001001, 1.25.260930003 and 1.26.260930004-preview, and with the `OpenConsole.exe` from
+Windows Terminal 1.24 next to a nuget `conpty.dll`: all four deliver the sequence, the inbox host
+none of it.
+
+OpenConsole also lays the image out, as Windows Terminal does, and the text it sends afterwards
+assumes that layout. psmux follows it rather than tmux: the cursor stays in the column the image
+started in, on the row holding the top of the last sixel band, where tmux moves to the line below
+the image. A pane's image is drawn again by the client whenever the images on screen change, so
+psmux stores each one with a raster size of its own; without one, Windows Terminal fills the
+background from the image to the bottom right of the screen.
+
+The client draws an image only when the terminal around it lists sixel (4) in its DA1 reply, as
+tmux does, which Windows Terminal 1.24 does. Where the client gets no reply it draws no image:
+inside another psmux, where it does not ask, on the pipe route (`ssh -T`, a Cygwin pty), and when
+`PSMUX_HOST_COLORS` is set, which skips the query. `set -g sixel on` draws there anyway, and
+`set -g sixel off` never draws. Programs that ask DA1 before sending sixel get psmux's answer under
+OpenConsole, `ESC[?1;2;4c`, which lists sixel (4) as tmux built with sixel does, so a program such
+as yazi draws images with sixel rather than with text.
+
+A pane lays images out in cells of 10 by 20 pixels, the cell OpenConsole uses, and answers a
+program's `ESC[16t` with `ESC[6;20;10t` and `ESC[14t` with the pane's size in those pixels, so a
+program that sizes an image from the answer gets the cells it expects. It answers `ESC[18t` with the
+pane's rows and columns, `ESC[8;<rows>;<cols>t`, when the console host passes the question on
+(OpenConsole does; the inbox conhost answers it itself), so a program such as chafa fits its image
+to the pane rather than to 80 by 24. The client asks the terminal around it `ESC[16t` and `ESC[14t` when it attaches and draws each image at the cell size it reports,
+keeping the image's cells and changing only the pixels in them, as tmux does. Windows Terminal 1.24
+reports 10 by 20 whatever the font, since it scales sixel images itself, so there an image is written
+as the pane received it. A terminal that does not answer gets the image at 10 by 20. The client asks
+only when it attaches, so a font change in a terminal that reports real pixels takes effect on the
+next attach.
+
+An image is cut to the pane it is in: the rows scrolled up past the top of the pane and whatever lies
+past its right or bottom edge are left out, and the rest is drawn. It never draws over the
+neighbouring pane or the status line. The cells of an image that text or an erase is written over
+afterwards are left out too, as Windows Terminal erases them. This is what keeps a program's next
+line readable: the cursor stays on the image's last row, which the image often fills only partly,
+so the next line is written over that row.
+
 `PSMUX_NO_PASSTHROUGH=1` is independent of this and does not change either number.
+
+## Measuring the Terminal Around You
+
+The sections above are about what psmux tells you. This one is the other direction: what the
+terminal psmux is running in will tell psmux, which decides what psmux can promise.
+
+### `scripts\probe-terminal-cursor.ps1`
+
+```powershell
+.\scripts\probe-terminal-cursor.ps1 -Eye
+```
+
+Run it in the terminal you want to measure, not inside psmux or tmux. A multiplexer answers
+these queries itself, so the result would describe the multiplexer and not the terminal, and the
+script refuses to run when `TMUX` or `PSMUX_SESSION` is set. Either PowerShell will do.
+
+It asks five questions, one at a time, and reads the replies off the console input buffer:
+
+| Sent | What it asks |
+|---|---|
+| `ESC[>q` | XTVERSION, which terminal is this |
+| `ESC[?12$p` | DECRQM, is the cursor blinking |
+| `ESC[?25$p` | DECRQM, is the cursor visible. A control: every terminal implements mode 25, so a silent 12 beside a spoken 25 means 12 specifically is unsupported |
+| `ESC P$q SP q ESC\` | DECRQSS, what is the cursor style |
+| `ESC[c` | DA1, answered by almost everything, so a silence here means the queries are not getting through at all |
+
+With `-Eye` it then walks mode 12 both ways, a steady bar and the reset, and DECSCUSR 0 through
+8, asking you after each one what you see. That is the part no query can answer: whether what a
+terminal reports is what it draws. Nothing is left changed, whatever state the probe finds is
+written back before it returns. The last thing it prints is a Markdown block to paste into a
+reply on the terminal survey discussion, stamped with the time, the version of the script and
+the shell, so a result can be placed later.
+
+Why any of this matters to psmux. The shape goes out as DECSCUSR, and its reset, `ESC[0 q`,
+means the terminal's default rather than what the user had. The blink is worse: terminals have no
+setting for it, so it is only ever moved by a sequence, and DEC private mode 12 has two states
+and no default to go back to. So the only way to put either back exactly is to read it first,
+and not every terminal answers, which is what there is to measure.
+
+What each answer makes possible, with reading the cursor at attach and restoring only what psmux
+changed being issue #735:
+
+| The terminal | What is possible |
+|---|---|
+| answers DECRQM for mode 12 | the blink is put back exactly on exit |
+| does not | psmux can only undo its own write, by its opposite |
+| answers DECRQSS with a style | the shape is put back exactly on exit |
+| refuses, or says nothing | psmux falls back to `ESC[0 q`, which is where tmux stops |
+| draws mode 12, not just tracks it | `cursor-blink` works on its own |
+| tracks it without drawing it | the blink has to come from the shape, as in `cursor-style blinking-bar` |
+| draws neither | nothing psmux sends moves the blink, the terminal decides it |
+
+Three things measured this way are worth knowing before you read a report:
+
+A terminal can answer a query faithfully and ignore the mode the query describes. WezTerm reports
+mode 12 exactly as it was set and never uses it to decide whether to blink, while conhost, which
+refuses DECRQSS, does act on mode 12. The two halves come apart, so an answer tells you nothing
+about the behaviour.
+
+A report can also be frozen. The VS Code terminal answers DECRQSS with `2`, a steady block, and
+goes on answering `2` after a bar has been asked for and drawn. A restore built on that would
+write `ESC[2 q` on the way out and leave a block behind for someone who had configured an
+underline, which is worse than falling back to the terminal's own default.
+
+And a report can be true about every write and wrong about the state it was found in. Alacritty
+answered that mode 12 was set over a cursor that was not blinking, then tracked both writes
+faithfully afterwards. Reading the report back after a write does not catch that one, which is
+the argument for restoring only what was changed rather than asserting whatever was read.
+
+Eight terminals are measured in the terminal survey discussion, with the raw output of each run:
+Windows Terminal, conhost, Alacritty, WezTerm, mintty, the VS Code terminal, ConEmu and the
+JetBrains terminal. Every shape DECSCUSR names is drawn in all eight. What differs is whether the
+cursor can be read back, and which of the two ways of asking for a blink the terminal acts on.
+
+### `scripts\probe-emoji-width.ps1`
+
+```powershell
+.\scripts\probe-emoji-width.ps1
+```
+
+How many columns the terminal gives an emoji sequence. Run it in the terminal you want measured,
+not inside psmux or tmux, and not through a pipe: it needs a console whose cursor it can read.
+Either PowerShell will do.
+
+It writes ten sequences one at a time with `WriteConsoleW`, which is the call psmux writes with,
+reads the console's own cursor before and after, and erases each line it used. The difference is
+the number of columns the host gave that sequence. Nothing is taken from a width table.
+
+| Sequence | What it separates |
+|---|---|
+| `U+0041`, `U+3042` | ASCII and a wide character, the control |
+| `U+2764` and `U+2764 U+FE0F` | whether a variation selector makes a text presentation character wide |
+| `U+1F44D` | an emoji that is wide on its own |
+| `U+1F44D U+1F3FD` | a skin tone modifier |
+| `U+1F1EF U+1F1F5` | a regional indicator pair |
+| `U+1F3F3 U+FE0F ZWJ U+1F308`, and a four person family | sequences joined with a zero width joiner |
+
+The run ends with a block that draws each sequence followed by a bar at the column the console
+counted. A glyph that reaches past its own bar was drawn wider than it was counted, and a gap
+before the bar is the opposite, so a screenshot of that block carries what the table cannot.
+
+### `scripts\probe-pane-emoji-shift.ps1`
+
+```powershell
+pwsh -NoProfile -File .\scripts\probe-pane-emoji-shift.ps1
+```
+
+Where a pane's text actually lands. This one runs INSIDE a psmux pane. It prints a ruler, then a
+line per sequence holding the sequence and a `>>` marker, and asks psmux through
+`display-message -p '#{cursor_x}'` where it believes the cursor is. If the marker sits left of
+the column psmux names, the terminal drew the sequence narrower than psmux counted it and the gap
+is the error; if the text after it is overwritten, the terminal drew it wider. Three CJK
+characters on the first line are the control, six columns everywhere measured so far.
+
+The two probes answer different questions and do not always agree inside one terminal. The first
+measures what the console counts for a raw write; this one measures what the screen does once
+psmux has drawn its grid. A terminal whose console counts eleven columns for a joined sequence
+can still draw it as one glyph, and what a user sees is the second.
+
+It forces the output encoding to UTF-8 before writing, and reads each line back with
+`capture-pane` to check the characters arrived. Without the first, .NET turns anything the console
+code page cannot hold into a question mark, one per UTF-16 code unit, and the numbers that come
+back look plausible; the first run of this script measured a row of question marks.
 
 ## Always On Diagnostic Files
 
@@ -303,6 +491,11 @@ leaving it buried, so in most cases you will see the real cause on screen. The f
 record. Only a log written during the current startup attempt is surfaced. An older one is treated
 as stale and ignored.
 
+Every server sharing the data directory appends to this one file, each report under a header
+`=== session <name> pid <pid> at epoch <seconds> ===`, so two servers that fail together keep both
+reports, and each client echoes the report of the server it started. When the file reaches 512 KB it
+is renamed to `server-startup.log.1` (replacing any older copy) and a fresh file is started.
+
 ### `~/.psmux/config-warnings.log`
 
 Non-fatal config parse problems, such as an unknown option name, a malformed value, or an unknown
@@ -317,7 +510,8 @@ This is the file to check first when a config line appears to have been silently
 
 Written by the server's panic handler: the panic message and a full backtrace. The handler also
 removes that session's `.port` and `.key` files, so a crashed server does not leave stale discovery
-files behind for the next client to trip over.
+files behind for the next client to trip over. Like the startup log it is appended to by every
+server in the data directory, one headed report per panic, and rotated to `crash.log.1` at 512 KB.
 
 If this file exists and its timestamp matches your problem, attach it. It is the single most useful
 artifact in a bug report.
@@ -440,6 +634,7 @@ them into a public issue.
 ## See Also
 
 - [configuration.md](configuration.md) for the supported options and user facing environment variables
+- [configuration.md](configuration.md) for `cursor-style` and `cursor-blink`, which the terminal probe is about
 - [warm-sessions.md](warm-sessions.md) for the `__warm__` server and how to disable it
 - [performance.md](performance.md) for what the latency numbers should look like
 - [faq.md](faq.md) for the common questions these logs usually answer

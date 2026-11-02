@@ -56,7 +56,7 @@ fn open_pane_pty(
 ) -> (
     Box<dyn portable_pty::MasterPty>,
     Box<dyn portable_pty::Child + Send + Sync>,
-    Box<dyn std::io::Write + Send>,
+    Box<dyn crate::pane::PaneInputSink>,
 ) {
     let (master, writer) = crate::util::stub_pane_pty(portable_pty::PtySize {
         rows,
@@ -86,12 +86,12 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None,
-        win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None,
         mouse_proto_owner: None,
         wheel_auth: None,
@@ -99,8 +99,7 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         bell_pending: Arc::new(AtomicBool::new(false)),
         cpr_pending: Arc::new(AtomicBool::new(false)),
         color_query_pending: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        copy_state: None,
-        live_term: None,
+        copy_state: None, live_term: None,
         pane_style: None,
         pane_options: Default::default(),
         squelch_until: None,
@@ -113,11 +112,7 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
 
 fn make_window(id: usize, rows: u16) -> crate::types::Window {
     crate::types::Window {
-        root: Node::Split {
-            kind: crate::types::LayoutKind::Horizontal,
-            sizes: vec![],
-            children: vec![],
-        },
+        root: Node::Split { kind: crate::types::LayoutKind::Horizontal, sizes: vec![], children: vec![] },
         active_path: vec![],
         name: "w".to_string(),
         id,
@@ -166,9 +161,7 @@ fn copy_app(mode_keys: &str, rows: u16) -> AppState {
 }
 
 fn row(app: &AppState) -> u16 {
-    app.copy_pos
-        .expect("copy_pos must be tracked in copy mode")
-        .0
+    app.copy_pos.expect("copy_pos must be tracked in copy mode").0
 }
 
 fn offset(app: &AppState) -> usize {
@@ -193,22 +186,14 @@ fn page_lines_matches_tmux_for_every_pane_height() {
     // window-copy.c:767-773 (3.7c): full = h - 2, half = h / 2, and a pane of
     // two rows or fewer moves one line.
     let cases: &[(u16, bool, usize)] = &[
-        (30, false, 28),
-        (30, true, 15),
-        (24, false, 22),
-        (24, true, 12),
-        (10, false, 8),
-        (10, true, 5),
-        (5, false, 3),
-        (5, true, 2),
-        (3, false, 1),
-        (3, true, 1),
-        (2, false, 1),
-        (2, true, 1),
-        (1, false, 1),
-        (1, true, 1),
-        (0, false, 1),
-        (0, true, 1),
+        (30, false, 28), (30, true, 15),
+        (24, false, 22), (24, true, 12),
+        (10, false, 8),  (10, true, 5),
+        (5, false, 3),   (5, true, 2),
+        (3, false, 1),   (3, true, 1),
+        (2, false, 1),   (2, true, 1),
+        (1, false, 1),   (1, true, 1),
+        (0, false, 1),   (0, true, 1),
     ];
     for &(height, half, want) in cases {
         assert_eq!(
@@ -228,29 +213,17 @@ fn live_page_keys_move_a_full_page() {
         for key in ["C-b", "pageup", "M-v"] {
             let mut app = copy_app("vi", rows);
             let r0 = row(&app);
-            crate::input::send_key_to_active(&mut app, key, false).unwrap();
-            assert_eq!(
-                offset(&app),
-                page,
-                "rows={rows}: {key} must scroll a page of rows-2 lines"
-            );
-            assert_eq!(
-                row(&app),
-                r0,
-                "rows={rows}: {key} must leave the cursor on its screen row"
-            );
+            crate::input::send_key_to_active(&mut app, key).unwrap();
+            assert_eq!(offset(&app), page, "rows={rows}: {key} must scroll a page of rows-2 lines");
+            assert_eq!(row(&app), r0, "rows={rows}: {key} must leave the cursor on its screen row");
         }
         for key in ["C-f", "pagedown"] {
             let mut app = copy_app("vi", rows);
-            crate::input::send_key_to_active(&mut app, "C-b", false).unwrap();
-            crate::input::send_key_to_active(&mut app, "C-b", false).unwrap();
+            crate::input::send_key_to_active(&mut app, "C-b").unwrap();
+            crate::input::send_key_to_active(&mut app, "C-b").unwrap();
             let before = offset(&app);
-            crate::input::send_key_to_active(&mut app, key, false).unwrap();
-            assert_eq!(
-                offset(&app),
-                before - page,
-                "rows={rows}: {key} must scroll back a page"
-            );
+            crate::input::send_key_to_active(&mut app, key).unwrap();
+            assert_eq!(offset(&app), before - page, "rows={rows}: {key} must scroll back a page");
         }
     }
 }
@@ -261,23 +234,11 @@ fn live_half_page_keys_move_half_a_page() {
         let half = usize::from(rows / 2);
         let mut app = copy_app("vi", rows);
         let r0 = row(&app);
-        crate::input::send_key_to_active(&mut app, "C-u", false).unwrap();
-        assert_eq!(
-            offset(&app),
-            half,
-            "rows={rows}: C-u must scroll half the pane height"
-        );
-        assert_eq!(
-            row(&app),
-            r0,
-            "rows={rows}: C-u must leave the cursor on its screen row"
-        );
-        crate::input::send_key_to_active(&mut app, "C-d", false).unwrap();
-        assert_eq!(
-            offset(&app),
-            0,
-            "rows={rows}: C-d must scroll back the same half page"
-        );
+        crate::input::send_key_to_active(&mut app, "C-u").unwrap();
+        assert_eq!(offset(&app), half, "rows={rows}: C-u must scroll half the pane height");
+        assert_eq!(row(&app), r0, "rows={rows}: C-u must leave the cursor on its screen row");
+        crate::input::send_key_to_active(&mut app, "C-d").unwrap();
+        assert_eq!(offset(&app), 0, "rows={rows}: C-d must scroll back the same half page");
     }
 }
 
@@ -287,10 +248,10 @@ fn live_page_keys_move_one_line_in_a_tiny_pane() {
     // a single line instead of standing still or jumping the buffer.
     for rows in [2u16, 1] {
         let mut app = copy_app("vi", rows);
-        crate::input::send_key_to_active(&mut app, "C-b", false).unwrap();
+        crate::input::send_key_to_active(&mut app, "C-b").unwrap();
         assert_eq!(offset(&app), 1, "rows={rows}: a page must be one line");
         let mut app = copy_app("vi", rows);
-        crate::input::send_key_to_active(&mut app, "C-u", false).unwrap();
+        crate::input::send_key_to_active(&mut app, "C-u").unwrap();
         assert_eq!(offset(&app), 1, "rows={rows}: a half page must be one line");
     }
 }
@@ -303,25 +264,16 @@ fn live_page_up_stops_at_the_history_top_and_pulls_the_cursor_with_it() {
     // Park the view one line short of the top so the next page up is clamped.
     crate::copy_mode::scroll_copy_up(&mut app, top - 1);
     app.copy_pos = Some((rows - 1, 0));
-    crate::input::send_key_to_active(&mut app, "C-b", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "C-b").unwrap();
+    assert_eq!(offset(&app), top, "the view must stop at the oldest retained line");
     assert_eq!(
-        offset(&app),
-        top,
-        "the view must stop at the oldest retained line"
-    );
-    assert_eq!(
-        row(&app),
-        rows - 1 - (rows - 2),
+        row(&app), rows - 1 - (rows - 2),
         "a clamped page up moves the cursor by the page amount (window-copy.c:775-782)"
     );
     // Once the cursor is on the top row too, the pane is fully at the top.
-    crate::input::send_key_to_active(&mut app, "C-b", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "C-b").unwrap();
     assert_eq!(offset(&app), top, "the view stays at the top");
-    assert_eq!(
-        row(&app),
-        0,
-        "the cursor lands on the first line of the history"
-    );
+    assert_eq!(row(&app), 0, "the cursor lands on the first line of the history");
 }
 
 #[test]
@@ -330,11 +282,10 @@ fn live_page_down_stops_at_the_live_end_and_pulls_the_cursor_with_it() {
     let mut app = copy_app("vi", rows);
     crate::copy_mode::scroll_copy_up(&mut app, 3);
     app.copy_pos = Some((0, 0));
-    crate::input::send_key_to_active(&mut app, "C-f", false).unwrap();
+    crate::input::send_key_to_active(&mut app, "C-f").unwrap();
     assert_eq!(offset(&app), 0, "the view must stop at the live output");
     assert_eq!(
-        row(&app),
-        rows - 2,
+        row(&app), rows - 2,
         "a clamped page down moves the cursor by the page amount (window-copy.c:833-840)"
     );
 }
@@ -350,10 +301,7 @@ fn handle_key_page_keys_match_the_live_path() {
         (ctrl(KeyCode::Char('u')), "C-u"),
         (ctrl(KeyCode::Char('d')), "C-d"),
         (KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), "pageup"),
-        (
-            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-            "pagedown",
-        ),
+        (KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), "pagedown"),
     ];
     for &(event, name) in cases {
         // Start both dispatchers scrolled up so the down keys have room to move.
@@ -362,10 +310,9 @@ fn handle_key_page_keys_match_the_live_path() {
         crate::copy_mode::scroll_copy_up(&mut a, 60);
         crate::copy_mode::scroll_copy_up(&mut b, 60);
         crate::input::handle_key(&mut a, event).unwrap();
-        crate::input::send_key_to_active(&mut b, name, false).unwrap();
+        crate::input::send_key_to_active(&mut b, name).unwrap();
         assert_eq!(
-            (offset(&a), row(&a)),
-            (offset(&b), row(&b)),
+            (offset(&a), row(&a)), (offset(&b), row(&b)),
             "{name}: handle_key and send_key_to_active must agree on the page amount"
         );
     }
@@ -382,19 +329,9 @@ fn copy_mode_dash_u_enters_scrolled_one_page_up() {
     app.mode = Mode::Passthrough;
     app.copy_pos = None;
     app.copy_scroll_offset = 0;
-    assert!(
-        crate::copy_mode::enter_copy_mode_page_up(&mut app),
-        "scroll-enter-copy-mode is on by default"
-    );
-    assert!(
-        matches!(app.mode, Mode::CopyMode),
-        "copy-mode -u must enter copy mode"
-    );
-    assert_eq!(
-        offset(&app),
-        usize::from(rows - 2),
-        "copy-mode -u must scroll one page, not one screen"
-    );
+    assert!(crate::copy_mode::enter_copy_mode_page_up(&mut app), "scroll-enter-copy-mode is on by default");
+    assert!(matches!(app.mode, Mode::CopyMode), "copy-mode -u must enter copy mode");
+    assert_eq!(offset(&app), usize::from(rows - 2), "copy-mode -u must scroll one page, not one screen");
 }
 
 // ══════════════ no pane to measure ══════════════
@@ -408,11 +345,7 @@ fn page_scroll_is_inert_without_an_active_pane() {
     app.mode = Mode::CopyMode;
     app.copy_scroll_offset = 0;
     app.copy_pos = Some((3, 0));
-    assert_eq!(
-        crate::copy_mode::active_pane_rows(&app),
-        None,
-        "an empty window list has no pane to measure"
-    );
+    assert_eq!(crate::copy_mode::active_pane_rows(&app), None, "an empty window list has no pane to measure");
     crate::copy_mode::page_scroll(&mut app, true, false);
     assert_eq!(offset(&app), 0, "with no pane the view must not move");
     assert_eq!(row(&app), 3, "with no pane the cursor must not move either");
@@ -421,11 +354,7 @@ fn page_scroll_is_inert_without_an_active_pane() {
     // points at no leaf, which is the other way the lookup comes back empty.
     app.windows.push(make_window(0, 24));
     app.active_idx = 0;
-    assert_eq!(
-        crate::copy_mode::active_pane_rows(&app),
-        None,
-        "a split with an empty path has no leaf"
-    );
+    assert_eq!(crate::copy_mode::active_pane_rows(&app), None, "a split with an empty path has no leaf");
     crate::copy_mode::page_scroll(&mut app, false, true);
     assert_eq!(offset(&app), 0, "still nothing to scroll");
     assert_eq!(row(&app), 3, "still nothing to move");
@@ -438,13 +367,7 @@ fn copy_mode_dash_u_is_inert_when_scroll_enter_copy_mode_is_off() {
     app.mode = Mode::Passthrough;
     app.copy_scroll_offset = 0;
     app.scroll_enter_copy_mode = false;
-    assert!(
-        !crate::copy_mode::enter_copy_mode_page_up(&mut app),
-        "the caller has to handle this case"
-    );
-    assert!(
-        matches!(app.mode, Mode::Passthrough),
-        "copy mode must not be entered"
-    );
+    assert!(!crate::copy_mode::enter_copy_mode_page_up(&mut app), "the caller has to handle this case");
+    assert!(matches!(app.mode, Mode::Passthrough), "copy mode must not be entered");
     assert_eq!(offset(&app), 0, "nothing must scroll");
 }

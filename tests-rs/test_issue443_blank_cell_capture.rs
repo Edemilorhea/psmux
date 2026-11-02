@@ -50,7 +50,7 @@ const CUF_EXPECTED: &str = "CUFA    CUFB    CUFC";
 fn open_pane_pty(
     rows: u16,
     cols: u16,
-) -> (Box<dyn portable_pty::MasterPty>, Box<dyn portable_pty::Child + Send + Sync>, Box<dyn std::io::Write + Send>) {
+) -> (Box<dyn portable_pty::MasterPty>, Box<dyn portable_pty::Child + Send + Sync>, Box<dyn crate::pane::PaneInputSink>) {
     let (master, writer) = crate::util::stub_pane_pty(portable_pty::PtySize {
         rows,
         cols,
@@ -79,11 +79,12 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None, win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None,
         cursor_shape: Arc::new(AtomicU8::new(0)),
         bell_pending: Arc::new(AtomicBool::new(false)),
@@ -147,16 +148,12 @@ fn first_line(text: &str) -> String {
 }
 
 fn newest_buffer(app: &AppState) -> String {
-    app.paste_buffers.first().cloned().unwrap_or_default()
+    app.paste_top().unwrap_or_default().to_string()
 }
 
-/// The Win32 clipboard is a single process-global resource, and reading it
-/// (`GlobalLock` on the clipboard-owned handle) while another thread replaces
-/// it (`EmptyClipboard` frees that same handle) is a use-after-free. `cargo
-/// test` runs these in parallel, so every test that reaches
-/// `copy_to_system_clipboard` (`yank_selection`, `copy_end_of_line`) takes this
-/// lock first.
-static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+/// What the clipboard holds is one value for the whole test process, so a
+/// test that copies and then reads it back holds the crate wide contents lock
+/// (the Win32 calls themselves are serialized inside clipboard.rs).
 
 /// Serializes clipboard access for the duration of a test and puts the user's
 /// previous clipboard contents back afterwards, so running the suite locally
@@ -169,7 +166,7 @@ struct ClipboardGuard {
 impl ClipboardGuard {
     fn new() -> Self {
         // A panicking test must not poison the lock for the rest of the suite.
-        let lock = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::clipboard::TEST_CLIPBOARD_CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
         let prev = crate::clipboard::read_from_system_clipboard();
         ClipboardGuard { _lock: lock, prev }
     }
@@ -299,7 +296,9 @@ fn yank_line_selection_keeps_cuf_gaps() {
 fn yank_char_selection_keeps_cuf_gaps() {
     let _clip = ClipboardGuard::new();
     let mut app = app_showing(CUF_PAYLOAD);
-    // Single-line char selection covering exactly "CUFA    CUFB".
+    // vi keys copy the cell under the end too (emacs keys leave it out, as
+    // tmux does), so this char selection covers exactly "CUFA    CUFB".
+    app.mode_keys = "vi".to_string();
     select_all_of_row0(&mut app, SelectionMode::Char, 11);
     yank_selection(&mut app).expect("yank");
     assert_eq!(

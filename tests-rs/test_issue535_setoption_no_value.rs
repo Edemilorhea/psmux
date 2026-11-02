@@ -87,11 +87,7 @@ fn toggle_option_flips_boolean_and_refuses_others() {
     );
 
     assert!(toggle_option(&mut app, "mouse"));
-    assert_eq!(
-        get_option_value(&app, "mouse"),
-        "on",
-        "toggling twice restores"
-    );
+    assert_eq!(get_option_value(&app, "mouse"), "on", "toggling twice restores");
 
     // A non-boolean must be refused so the caller reports "empty value"
     // instead of silently writing a bogus value.

@@ -64,10 +64,7 @@ fn a_lock_naming_a_dead_pid_with_a_creation_time_is_abandoned_at_once() {
 fn a_fresh_lock_held_by_a_live_process_is_respected() {
     let pid = std::process::id();
     let creation = crate::platform::process_kill::process_creation_time(pid).unwrap_or(0);
-    let p = tmp_lock(
-        "live",
-        &crate::session::format_pid_file_contents(pid, creation),
-    );
+    let p = tmp_lock("live", &crate::session::format_pid_file_contents(pid, creation));
     assert!(
         !warm_spawn_lock_is_abandoned(&p),
         "a spawn that is actually running must keep its lock"
@@ -107,10 +104,7 @@ fn an_unreadable_holder_falls_back_to_the_age_rule() {
     );
     let _ = std::fs::remove_file(&p);
 
-    let missing = std::env::temp_dir().join(format!(
-        "psmux_i677_absent_{}.spawnlock",
-        std::process::id()
-    ));
+    let missing = std::env::temp_dir().join(format!("psmux_i677_absent_{}.spawnlock", std::process::id()));
     let _ = std::fs::remove_file(&missing);
     assert!(
         !warm_spawn_lock_is_abandoned(&missing),
@@ -125,10 +119,7 @@ fn acquiring_records_a_holder_the_next_caller_can_identify() {
     let path = std::env::temp_dir().join(format!(
         "psmux_i677_acquire_{}_{}.spawnlock",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     let _ = std::fs::remove_file(&path);
     let guard = acquire_warm_spawn_lock(&path.display().to_string())
@@ -160,10 +151,7 @@ fn a_caller_takes_over_a_lock_whose_holder_died() {
     let path = std::env::temp_dir().join(format!(
         "psmux_i677_takeover_{}_{}.spawnlock",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     std::fs::write(&path, "4294967280").expect("plant a lock from a dead holder");
     let guard = acquire_warm_spawn_lock(&path.display().to_string())

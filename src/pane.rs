@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use crate::types::{AppState, Pane, Node, LayoutKind, Window};
-use crate::tree::{replace_leaf_with_split, active_pane_mut, kill_leaf};
+use crate::tree::{active_pane_mut, kill_leaf};
 use crate::format::hostname_cached;
 
 /// Sentinel value for cursor_shape: means "no DECSCUSR received from child yet".
@@ -42,7 +42,20 @@ pub fn conpty_preemptive_dsr_response(_writer: &mut dyn std::io::Write) {
 /// bytes are delivered in order, and backpressure is absorbed by memory
 /// exactly like tmux's event buffer.
 struct QueuedPaneWriter {
-    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    tx: std::sync::mpsc::Sender<PaneInput>,
+    pipe_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    failed: Arc<AtomicBool>,
+    /// Set when the pane drops its writer.  Whatever is still queued then
+    /// (the rest of a large paste into a pane being killed or respawned) is
+    /// discarded instead of being written to a pane that no longer exists,
+    /// the way tmux frees a closing pane's bufferevent with its pending output.
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for QueuedPaneWriter {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
 }
 
 impl std::io::Write for QueuedPaneWriter {
@@ -50,7 +63,7 @@ impl std::io::Write for QueuedPaneWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.tx.send(buf.to_vec()).map_err(|_| {
+        self.tx.send(PaneInput::Bytes(buf.to_vec())).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pane writer thread exited")
         })?;
         Ok(buf.len())
@@ -61,6 +74,250 @@ impl std::io::Write for QueuedPaneWriter {
     }
 }
 
+impl PaneInputSink for QueuedPaneWriter {
+    fn queue_inject_paste(&mut self, job: InjectPaste) -> Result<(), InjectPaste> {
+        self.tx.send(PaneInput::InjectPaste(job)).map_err(|e| match e.0 {
+            PaneInput::InjectPaste(job) => job,
+            _ => unreachable!("sent an InjectPaste"),
+        })
+    }
+
+    fn try_queue_pipe(&mut self, bytes: Vec<u8>) -> Result<(), std::sync::mpsc::TrySendError<Vec<u8>>> {
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+        if self.failed.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return Err(Disconnected(bytes));
+        }
+        let len = bytes.len();
+        if len == 0 { return Ok(()); }
+        // fetch_update, not try_update: same semantics, and try_update is a
+        // recent stabilization that older toolchains building psmux lack.
+        if self.pipe_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            (len <= PIPE_INPUT_BUDGET.saturating_sub(used)).then_some(used + len)
+        }).is_err() {
+            return Err(Full(bytes));
+        }
+        let permit = PipeInputPermit { bytes: len, used: self.pipe_bytes.clone() };
+        self.tx.send(PaneInput::PipeBytes(bytes, permit)).map_err(|e| match e.0 {
+            PaneInput::PipeBytes(bytes, _) => Disconnected(bytes),
+            _ => unreachable!("sent PipeBytes"),
+        })
+    }
+}
+
+pub(crate) const PIPE_INPUT_BUDGET: usize = 64 * 1024;
+
+/// Held through the actual PTY write, not just until the queue is drained.
+pub(crate) struct PipeInputPermit {
+    bytes: usize,
+    used: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for PipeInputPermit {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// One item on a pane's input queue.  The pane writer thread is the only
+/// thing that delivers input to the pane child, so whatever reaches the child
+/// reaches it in the order the server queued it, whichever channel carries it.
+pub(crate) enum PaneInput {
+    /// Bytes for the ConPTY input pipe.
+    Bytes(Vec<u8>),
+    PipeBytes(Vec<u8>, PipeInputPermit),
+    /// A bracketed paste to deliver as console `KEY_EVENT` records
+    /// (`WriteConsoleInputW`), the route `input::choose_paste_route` picks
+    /// where conhost strips the paste markers from the pipe (issue #684).
+    InjectPaste(InjectPaste),
+}
+
+/// A bracketed paste waiting on a pane's queue to be injected into the pane
+/// child's console input.  The payload the child receives is
+/// `ESC[200~`, `text` with every CRLF / LF made CR, `ESC[201~`.
+pub struct InjectPaste {
+    /// The pane child the console belongs to, taken when the paste was
+    /// queued.  A respawned pane has a new writer and a new queue, so this
+    /// can never reach the new child.
+    pub pid: u32,
+    /// The paste text, held once (no second copy is made to deliver it).
+    pub text: String,
+    /// What a pipe fallback does with line endings, as for the pipe route
+    /// (`input::write_paste_bytes`).
+    pub normalize: bool,
+}
+
+/// What a pane's writer is: a byte sink for the input pipe that may also carry
+/// a paste to be injected in order with those bytes.
+///
+/// Every pane writer psmux makes is a [`spawn_pane_write_queue`] queue, which
+/// accepts the paste.  The default refuses it, so a writer that cannot keep
+/// the paste in order with its bytes (a test stand in) hands the job back and
+/// the caller writes the paste to the pipe instead.
+pub trait PaneInputSink: std::io::Write + Send {
+    /// Autonomous pipe input alone has a budget. A full queue returns ownership
+    /// so the caller can pause its source without losing bytes.
+    fn try_queue_pipe(&mut self, bytes: Vec<u8>) -> Result<(), std::sync::mpsc::TrySendError<Vec<u8>>> {
+        Err(std::sync::mpsc::TrySendError::Disconnected(bytes))
+    }
+
+    /// Queue `job` behind everything already written.  Returns it when this
+    /// writer cannot carry it (or its thread is gone).
+    fn queue_inject_paste(&mut self, job: InjectPaste) -> Result<(), InjectPaste> {
+        Err(job)
+    }
+}
+
+/// A pane fixture's writer that drops everything (`util::stub_pane_pty`).
+impl PaneInputSink for std::io::Sink {}
+
+/// How an injected paste ended, as the pane writer thread sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteInjectResult {
+    /// Bytes of the logical payload (`ESC[200~` + text + `ESC[201~`, before
+    /// line ending normalisation) the child's console has taken.  Always on a
+    /// character boundary, and never between the CR and LF of a CRLF.
+    pub consumed: usize,
+    /// True when the whole payload was taken.
+    pub complete: bool,
+}
+
+/// Delivers an [`InjectPaste`] for the pane writer thread: `(pid, text, abort)`.
+/// `abort` turns true when the pane drops its writer; the injector stops at its
+/// next chunk.  The real one is `platform::mouse_inject::inject_paste`.
+pub(crate) type PasteInjector =
+    Arc<dyn Fn(u32, &str, &AtomicBool) -> PasteInjectResult + Send + Sync>;
+
+/// Records per `WriteConsoleInputW` call when injecting a paste, and the pause
+/// after each full chunk (both unchanged from the synchronous injection this
+/// replaces, so a 19045 child sees the same pacing; the pause now holds only
+/// this pane's queue, never the server or the console lock).
+pub(crate) const INJECT_CHUNK: usize = 2048;
+pub(crate) const INJECT_PAUSE: Duration = Duration::from_millis(5);
+
+const PASTE_OPEN: &str = "\x1b[200~";
+const PASTE_CLOSE: &str = "\x1b[201~";
+
+/// The UTF-16 units an injected paste is made of, each with the payload byte
+/// offset reached once it has been delivered.  CRLF and bare LF become one CR
+/// (what the console input buffer means by a line break); the CR of a CRLF
+/// carries the offset past its LF, so a fallback never restarts on that LF.
+pub(crate) fn paste_inject_units(text: &str) -> PasteInjectUnits<'_> {
+    PasteInjectUnits { text, part: 0, pos: 0, pending: None }
+}
+
+/// Iterator behind [`paste_inject_units`].
+pub(crate) struct PasteInjectUnits<'a> {
+    text: &'a str,
+    /// 0 the open marker, 1 the text, 2 the close marker, 3 done.
+    part: u8,
+    /// Byte position inside the current part.
+    pos: usize,
+    /// Second half of a surrogate pair.
+    pending: Option<(u16, usize)>,
+}
+
+impl Iterator for PasteInjectUnits<'_> {
+    type Item = (u16, usize);
+    fn next(&mut self) -> Option<(u16, usize)> {
+        if let Some(p) = self.pending.take() {
+            return Some(p);
+        }
+        loop {
+            let (s, base) = match self.part {
+                0 => (PASTE_OPEN, 0),
+                1 => (self.text, PASTE_OPEN.len()),
+                2 => (PASTE_CLOSE, PASTE_OPEN.len() + self.text.len()),
+                _ => return None,
+            };
+            let Some(c) = s[self.pos..].chars().next() else {
+                self.part += 1;
+                self.pos = 0;
+                continue;
+            };
+            let start = base + self.pos;
+            self.pos += c.len_utf8();
+            let mut end = base + self.pos;
+            let mut c = c;
+            if self.part == 1 {
+                if c == '\r' && s.as_bytes().get(self.pos) == Some(&b'\n') {
+                    // CRLF: one CR, and the LF goes with it.
+                    self.pos += 1;
+                    end += 1;
+                } else if c == '\n' {
+                    c = '\r';
+                }
+            }
+            let mut buf = [0u16; 2];
+            let units = c.encode_utf16(&mut buf);
+            if units.len() == 2 {
+                // Only the second half of a surrogate pair completes the character.
+                self.pending = Some((units[1], end));
+                return Some((units[0], start));
+            }
+            return Some((units[0], end));
+        }
+    }
+}
+
+/// Inject a paste in chunks of [`INJECT_CHUNK`] UTF-16 units through `write`,
+/// which returns how many units the console took (`None` on failure).
+///
+/// Streams: the payload is never expanded into a full size record array, so
+/// injecting holds one chunk on top of the text already on the queue.  A
+/// short write resumes with the units not taken, a write that takes nothing
+/// is retried once after 10 ms, and `abort` is checked before every chunk.
+pub(crate) fn drive_paste_inject(
+    text: &str,
+    abort: &AtomicBool,
+    pause: Duration,
+    mut write: impl FnMut(&[u16]) -> Option<usize>,
+) -> PasteInjectResult {
+    let total = PASTE_OPEN.len() + text.len() + PASTE_CLOSE.len();
+    let mut units = paste_inject_units(text);
+    let mut chunk: Vec<u16> = Vec::with_capacity(INJECT_CHUNK);
+    let mut ends: Vec<usize> = Vec::with_capacity(INJECT_CHUNK);
+    let mut consumed = 0usize;
+    let mut exhausted = false;
+    loop {
+        while !exhausted && chunk.len() < INJECT_CHUNK {
+            match units.next() {
+                Some((u, end)) => { chunk.push(u); ends.push(end); }
+                None => exhausted = true,
+            }
+        }
+        if chunk.is_empty() {
+            return PasteInjectResult { consumed: total, complete: true };
+        }
+        if abort.load(Ordering::Acquire) {
+            return PasteInjectResult { consumed, complete: false };
+        }
+        let full = chunk.len() >= INJECT_CHUNK;
+        let mut n = write(&chunk).unwrap_or(0).min(chunk.len());
+        if n == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+            n = write(&chunk).unwrap_or(0).min(chunk.len());
+            if n == 0 {
+                return PasteInjectResult { consumed, complete: false };
+            }
+        }
+        consumed = ends[n - 1];
+        chunk.drain(..n);
+        ends.drain(..n);
+        if full && !(exhausted && chunk.is_empty()) && !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+}
+
+/// The real injector: the pane child's console, through `WriteConsoleInputW`.
+fn console_paste_injector() -> PasteInjector {
+    Arc::new(|pid, text, abort| crate::platform::mouse_inject::inject_paste(pid, text, abort))
+}
+
+/// Largest single write the pane writer thread builds by coalescing queued
+/// buffers.  One buffer larger than this is still written whole.
+pub(crate) const WRITE_COALESCE_MAX: usize = 64 * 1024;
+
 /// Wrap a raw PTY writer in a queue drained by a dedicated thread.
 ///
 /// The inner writer's lifetime must match the pane's: dropping the ConPTY
@@ -70,30 +327,118 @@ impl std::io::Write for QueuedPaneWriter {
 /// it only stops further writes. The thread — and with it the inner
 /// writer — goes away only when the queue side is dropped with the pane.
 pub fn spawn_pane_write_queue(
+    inner: Box<dyn std::io::Write + Send>,
+) -> Box<dyn PaneInputSink> {
+    spawn_pane_write_queue_with(inner, console_paste_injector())
+}
+
+/// [`spawn_pane_write_queue`] with the paste injector supplied, so the queue
+/// can be driven by a stand in for the console in tests.
+///
+/// An [`InjectPaste`] is delivered by THIS thread when it reaches the item,
+/// so the keys queued before a paste reach the child before it, the keys
+/// queued after it arrive after `ESC[201~`, and the server thread never waits
+/// for an injection (issue #684's route used to run the whole
+/// `WriteConsoleInputW` sequence on the server thread: 3.8 s of total server
+/// freeze for a 1.3 MB paste).  A failed injection falls back to the pipe
+/// HERE, in place, for exactly the part the console did not take, so the
+/// fallback keeps the same position in the queue and nothing is duplicated.
+pub(crate) fn spawn_pane_write_queue_with(
     mut inner: Box<dyn std::io::Write + Send>,
-) -> Box<dyn std::io::Write + Send> {
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    injector: PasteInjector,
+) -> Box<dyn PaneInputSink> {
+    let (tx, rx) = std::sync::mpsc::channel::<PaneInput>();
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_rx = closed.clone();
+    let pipe_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed_rx = failed.clone();
     let _ = std::thread::Builder::new()
         .name("pane-writer".to_string())
         .spawn(move || {
             let mut broken = false;
-            while let Ok(mut buf) = rx.recv() {
-                // Coalesce whatever else is already queued into one write.
-                while let Ok(more) = rx.try_recv() {
-                    buf.extend_from_slice(&more);
+            // An item taken while coalescing that is not bytes: it is next.
+            let mut next: Option<PaneInput> = None;
+            loop {
+                let item = match next.take() {
+                    Some(item) => item,
+                    None => match rx.recv() {
+                        Ok(item) => item,
+                        Err(_) => break,
+                    },
+                };
+                match item {
+                    PaneInput::Bytes(mut buf) => {
+                        // Coalesce whatever else is already queued into one
+                        // write, up to a cap: a large paste is queued in
+                        // 64 KiB slices (input::PASTE_SLICE) and gluing all
+                        // of them back together here would make a second
+                        // full size copy of it.  Coalescing stops at a paste
+                        // to inject, which must follow these bytes.
+                        while buf.len() < WRITE_COALESCE_MAX {
+                            match rx.try_recv() {
+                                Ok(PaneInput::Bytes(more)) => buf.extend_from_slice(&more),
+                                Ok(other) => { next = Some(other); break; }
+                                Err(_) => break,
+                            }
+                        }
+                        if broken || closed_rx.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if inner.write_all(&buf).is_err() {
+                            broken = true;
+                            failed_rx.store(true, Ordering::Release);
+                            continue;
+                        }
+                        let _ = inner.flush();
+                        crate::pty_trace::mark("w", 0, &buf);
+                    }
+                    PaneInput::PipeBytes(buf, _permit) => {
+                        if broken || closed_rx.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if inner.write_all(&buf).is_err() {
+                            broken = true;
+                            failed_rx.store(true, Ordering::Release);
+                            continue;
+                        }
+                        let _ = inner.flush();
+                        crate::pty_trace::mark("w", 0, &buf);
+                    }
+                    PaneInput::InjectPaste(job) => {
+                        if closed_rx.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let r = injector(job.pid, &job.text, &closed_rx);
+                        crate::debug_log::input_log(
+                            "paste",
+                            &format!(
+                                "route=inject pid={} text_len={} ok={}",
+                                job.pid, job.text.len(), r.complete
+                            ),
+                        );
+                        if r.complete || closed_rx.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        crate::debug_log::input_log(
+                            "paste",
+                            &format!(
+                                "route=inject failed, falling back to the pipe (the console took {} of {} payload bytes)",
+                                r.consumed, job.text.len() + 12
+                            ),
+                        );
+                        if broken {
+                            continue;
+                        }
+                        if !crate::input::write_paste_remainder(&mut *inner, &job.text, r.consumed, job.normalize) {
+                            broken = true;
+                            failed_rx.store(true, Ordering::Release);
+                        }
+                    }
                 }
-                if broken {
-                    continue;
-                }
-                if inner.write_all(&buf).is_err() {
-                    broken = true;
-                    continue;
-                }
-                let _ = inner.flush();
-                crate::pty_trace::mark("w", 0, &buf);
             }
         });
-    Box::new(QueuedPaneWriter { tx })
+    Box::new(QueuedPaneWriter { tx, closed, pipe_bytes, failed })
 }
 
 /// Cached resolved shell path to avoid repeated `which::which()` PATH scans.
@@ -159,38 +504,94 @@ pub fn prefer_app_execution_alias(resolved: String) -> String {
 /// the package store and which activates fine in any process context. This
 /// turns a hard "psmux: failed to create session" for Store-only-pwsh users
 /// attaching over SSH into a graceful degrade instead (issue #167 class).
+///
+/// The SSH markers alone are not enough (#924): a server started in session
+/// 0 without them (a service, a scheduled task, an SSH command whose
+/// environment was scrubbed) hits the same ACCESS_DENIED on every pane.
+/// Windows OpenSSH runs every session in session 0, so "this process runs in
+/// session 0" is the condition that actually matters; it is one syscall,
+/// taken once per process inside this cache, so the normal path spawns no
+/// probe process.
 pub fn cached_shell() -> Option<&'static str> {
     CACHED_SHELL_PATH.get_or_init(|| {
-        // tmux seeds `default-shell` from $SHELL before anything else
-        // (tmux.c getshell(), gated by checkshell()). An explicit SHELL is the
-        // user's choice, so it wins over the pwsh > powershell > cmd walk and
-        // over the SSH store guard below (#683).
-        if let Some(from_env) = shell_from_env() {
-            return Some(from_env);
-        }
-        let resolved = which::which("pwsh").ok()
-            .or_else(|| which::which("powershell").ok())
-            .or_else(|| which::which("cmd").ok())
-            .map(|p| prefer_app_execution_alias(p.to_string_lossy().into_owned()));
-        if let Some(ref path) = resolved {
-            let is_store = path.to_ascii_lowercase().contains("\\windowsapps\\");
-            let is_ssh_spawned = std::env::var("SSH_CONNECTION").is_ok()
-                || std::env::var("SSH_CLIENT").is_ok();
-            if is_store && is_ssh_spawned {
-                if let Ok(classic) = which::which("powershell") {
-                    let classic = classic.to_string_lossy().into_owned();
-                    if !classic.to_ascii_lowercase().contains("\\windowsapps\\") {
-                        return Some(classic);
-                    }
-                }
-                // No classic PowerShell found; cmd.exe is never MSIX-packaged.
-                if let Ok(cmd) = which::which("cmd") {
-                    return Some(cmd.to_string_lossy().into_owned());
-                }
-            }
-        }
-        resolved
+        let store_unusable = || {
+            std::env::var_os("SSH_CONNECTION").is_some()
+                || std::env::var_os("SSH_CLIENT").is_some()
+                || in_session_zero()
+        };
+        let which_path = |name: &str| {
+            which::which(name).ok().map(|p| p.to_string_lossy().into_owned())
+        };
+        let walk = which_path("pwsh")
+            .or_else(|| which_path("powershell"))
+            .or_else(|| which_path("cmd"))
+            .map(prefer_app_execution_alias);
+        select_default_shell(
+            shell_from_env(),
+            walk,
+            store_unusable,
+            || which_path("powershell"),
+            || which_path("cmd"),
+        )
     }).as_deref()
+}
+
+/// Is this path an MSIX/Store packaged executable (app execution alias or
+/// package interior)? Both live under a `\WindowsApps\` directory.
+pub fn is_store_shell_path(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("\\windowsapps\\")
+}
+
+/// Pick the default shell from its candidates, as `cached_shell` does, with
+/// every environment probe passed in so the rule is unit testable (#924).
+///
+/// tmux seeds `default-shell` from $SHELL first (tmux.c getshell()), and
+/// keeps it only when checkshell() says it can be executed; otherwise it
+/// falls back (spawn.c uses `_PATH_BSHELL` when checkshell fails). The
+/// Windows reading: a Store packaged shell cannot be executed when
+/// `store_unusable()` is true, so neither an explicit SHELL nor the
+/// pwsh > powershell > cmd walk may pick one then; the fallback is classic
+/// Windows PowerShell, then cmd.exe, neither of which is ever MSIX packaged.
+/// `store_unusable` and the fallbacks are only evaluated when a Store path
+/// was actually chosen, so the normal path costs nothing extra.
+pub fn select_default_shell(
+    from_env: Option<String>,
+    walk: Option<String>,
+    store_unusable: impl FnOnce() -> bool,
+    classic_powershell: impl FnOnce() -> Option<String>,
+    cmd: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let chosen = from_env.or(walk)?;
+    if !is_store_shell_path(&chosen) || !store_unusable() {
+        return Some(chosen);
+    }
+    if let Some(classic) = classic_powershell().filter(|p| !is_store_shell_path(p)) {
+        return Some(classic);
+    }
+    if let Some(cmd) = cmd() {
+        return Some(cmd);
+    }
+    // Nothing better exists; let the spawn report the real error.
+    Some(chosen)
+}
+
+/// Does this process run in session 0 (services, Windows OpenSSH)? MSIX app
+/// activation needs an interactive session, which session 0 never is.
+#[cfg(windows)]
+fn in_session_zero() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+    }
+    let mut session_id: u32 = u32::MAX;
+    // SAFETY: plain out parameter for our own pid.
+    let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) };
+    ok != 0 && session_id == 0
+}
+
+#[cfg(not(windows))]
+fn in_session_zero() -> bool {
+    false
 }
 
 /// The shell named by the SHELL environment variable, if it is one psmux can
@@ -322,8 +723,48 @@ pub fn start_command_raw_argv(raw_args: &[String]) -> String {
     if raw_args.is_empty() {
         return String::new();
     }
-    let quoted: Vec<String> = raw_args.iter().map(|a| quote_start_command_word(a)).collect();
-    format!("-- {}", quoted.join(" "))
+    // The exact encoding, not the display quoting: a later respawn decodes
+    // this with `decode_argv`, and the display form (`dq"x%` as `"dq"x%"`)
+    // does not decode back to the same words (#794).
+    encode_argv_form(raw_args)
+}
+
+/// Quote argv words so [`decode_argv`] gives back exactly the same words: the
+/// tail of the `-- prog args` argv form that carries an explicit argument
+/// vector between the CLI, the server and `build_command` (#582, #794).
+///
+/// An empty word is `''`, a word with a `'` goes in double quotes with `\` and
+/// `"` escaped, a word with whitespace or `"` in single quotes (literal), and
+/// anything else bare. A bare `;` or `\;` stays bare: it is data here, and the
+/// chained command splitter has already run.
+pub fn requote_argv<S: AsRef<str>>(words: &[S]) -> String {
+    words.iter().map(|w| {
+        let t = w.as_ref();
+        if t.is_empty() {
+            "''".to_string()
+        } else if t == ";" || t == "\\;" {
+            t.to_string()
+        } else if t.contains('\'') {
+            format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\""))
+        } else if t.chars().any(|c| c.is_whitespace() || c == '"') {
+            format!("'{}'", t)
+        } else {
+            t.to_string()
+        }
+    }).collect::<Vec<String>>().join(" ")
+}
+
+/// `-- <requoted words>`: the argv form of a pane command.
+pub fn encode_argv_form<S: AsRef<str>>(words: &[S]) -> String {
+    format!("-- {}", requote_argv(words))
+}
+
+/// The words of an argv form's tail, exactly as [`requote_argv`] wrote them.
+/// It is the command parser's own tokenizer, which `requote_argv` was written
+/// against; the spawn tokenizer that used to decode it knows no escapes, so a
+/// word holding a quote and a backslash came back changed (#794).
+pub fn decode_argv(tail: &str) -> Vec<String> {
+    crate::commands::parse_command_line(tail)
 }
 
 /// Render a stored `Pane::start_command` for `#{pane_start_command}`.
@@ -345,7 +786,13 @@ pub fn start_command_display(raw: &str) -> String {
             return String::new();
         }
         if rest.starts_with(char::is_whitespace) {
-            return rest.trim().to_string();
+            // Each word as tmux's cmd_stringify_argv writes it, whichever
+            // encoding carried the argv here.
+            return decode_argv(rest)
+                .iter()
+                .map(|w| quote_start_command_word(w))
+                .collect::<Vec<_>>()
+                .join(" ");
         }
     }
     quote_start_command_word(trimmed)
@@ -405,10 +852,10 @@ pub(crate) enum RehomeSyntax {
     PowerShell,
     /// bash, sh, zsh, fish, dash, ksh, csh and friends.
     Posix,
+    /// Nushell (`nu` / `nushell`).
+    Nu,
     /// cmd.exe.
     Cmd,
-    /// Nushell.
-    Nu,
 }
 
 /// The lowercased file stem of one program path: `C:\Program Files\Git\bin\bash.exe`
@@ -429,10 +876,10 @@ fn rehome_syntax_for_stem(stem: &str) -> Option<RehomeSyntax> {
         // rewrites it to the console `bash.exe` beside it when that file is
         // there, and when it is not the launcher still names bash.
         Some(RehomeSyntax::Posix)
+    } else if stem == "nu" || stem == "nushell" {
+        Some(RehomeSyntax::Nu)
     } else if stem == "cmd" {
         Some(RehomeSyntax::Cmd)
-    } else if stem == "nu" {
-        Some(RehomeSyntax::Nu)
     } else if stem == "pwsh" || stem == "powershell" {
         Some(RehomeSyntax::PowerShell)
     } else {
@@ -502,8 +949,7 @@ pub(crate) fn rehome_syntax_for_shell(shell: &str) -> RehomeSyntax {
 
 /// Build the command injected to silently re-home a pane's shell to `dir`.
 ///
-/// The trailing clear (`cls` for PowerShell and cmd, `clear` for POSIX shells
-/// and Nushell)
+/// The trailing clear (`cls` for PowerShell and cmd, `clear` for POSIX shells)
 /// wipes the visible echo and its CSI 2J is what ends the render squelch; the
 /// trailing `\r` submits it as one command line. The leading space asks shells
 /// that ignore space-prefixed commands to skip the history entry (best-effort,
@@ -544,19 +990,31 @@ pub(crate) fn rehome_command(dir: &str, syntax: RehomeSyntax) -> String {
             let escaped = dir.replace('\'', r"'\''");
             format!(" cd '{}'; clear\r", escaped)
         }
+        RehomeSyntax::Nu => {
+            // Nushell single quotes are fully literal and have NO escape for
+            // a quote: doubling ('') keeps both characters, and a backslash
+            // before a quote does nothing but close the string. A path with
+            // an apostrophe therefore cannot travel in single quotes at all,
+            // while Windows paths may legally contain one. Double quotes can
+            // hold it, and there a backslash IS an escape (`"C:\Users"` is
+            // a parse error, `\U` is not a known escape), so the backslash
+            // and the double quote are escaped; `\$` is accepted too.
+            //
+            // The path keeps its own separators. Unlike bash, a backslash is
+            // an ordinary character inside nu single quotes, and rewriting
+            // it to `/` is not harmless here: nu keeps the spelling it was
+            // given, so `\\server\share\dir` became `//server/share\dir` in
+            // `$env.PWD`.
+            if dir.contains('\'') {
+                let escaped = dir.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
+                format!(" cd \"{}\"; clear\r", escaped)
+            } else {
+                format!(" cd '{}'; clear\r", dir)
+            }
+        }
         RehomeSyntax::Cmd => {
             let escaped = dir.replace('"', "");
             format!(" cd /d \"{}\" & cls\r", escaped)
-        }
-        RehomeSyntax::Nu => {
-            // A Nushell raw string `r#'...'#` has no escapes, so backslashes
-            // and single quotes pass through; add `#`s until the closing
-            // delimiter cannot occur inside the path.
-            let mut hashes = String::from("#");
-            while dir.contains(&format!("'{}", hashes)) {
-                hashes.push('#');
-            }
-            format!(" cd r{h}'{d}'{h}; clear\r", h = hashes, d = dir)
         }
     }
 }
@@ -597,6 +1055,7 @@ pub(crate) fn silent_rehome(pane: &mut Pane, dir: &str, syntax: RehomeSyntax) {
             std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned())
         })
         .map(|c| crate::util::normalize_dir_for_display(&c));
+    crate::warm_trace!("rehome: pane={} dir={:?} current={:?}", pane.id, dir, stale);
     pane.cwd_hint = Some(crate::types::CwdHint {
         pid: pane.child_pid,
         requested: crate::util::normalize_dir_for_display(dir),
@@ -615,6 +1074,24 @@ pub(crate) fn silent_rehome(pane: &mut Pane, dir: &str, syntax: RehomeSyntax) {
     let _ = pane.writer.flush();
 }
 
+/// Does a spare started in `spawn_cwd` need re-homing to reach `dir`?
+///
+/// Only when it was started somewhere else. A spare is spawned with the
+/// server's working directory as its `cwd`, and `new-window` / `split-window`
+/// without `-c` ask for exactly that directory, so for the common creation the
+/// transplanted shell is already where a cold spawn would have put it. Its
+/// profile has run in that directory too, so whatever the profile did there is
+/// what a cold spawn would also have done; re-homing would undo it, which the
+/// cold path never does.
+///
+/// An unknown `spawn_cwd` keeps the old behaviour and re-homes.
+pub(crate) fn spare_needs_rehome(spawn_cwd: Option<&std::ffi::OsStr>, dir: &str) -> bool {
+    match spawn_cwd.and_then(|c| c.to_str()) {
+        Some(c) => !crate::util::same_dir(c, dir),
+        None => true,
+    }
+}
+
 pub fn create_window(pty_system: &dyn portable_pty::PtySystem, app: &mut AppState, command: Option<&str>, start_dir: Option<&str>, empty: bool) -> io::Result<()> {
     create_window_with_env(pty_system, app, command, start_dir, empty, &[])
 }
@@ -624,6 +1101,10 @@ pub fn create_window(pty_system: &dyn portable_pty::PtySystem, app: &mut AppStat
 /// process only, after the session environment, so `-e` wins over
 /// `set-environment`.
 pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mut AppState, command: Option<&str>, start_dir: Option<&str>, empty: bool, extra_env: &[(String, String)]) -> io::Result<()> {
+    // A caller's PATH that the pane inherits anyway changes nothing (#829):
+    // drop it so the warm pool below stays usable.
+    let extra_env_kept = client_path_override(extra_env, inherited_path(app).as_deref());
+    let extra_env = extra_env_kept.as_slice();
     // #607: the new window's pane becomes the active one, so hand the pane
     // that is losing focus its own copy mode back before that happens and let
     // the new pane adopt its own (a fresh pane has none) afterwards.  Without
@@ -680,6 +1161,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
         was_ready = r;
     }
     if warm_eligible {
+        app.pool_trickle = false;
         app.warm_pane.note_claim(was_ready);
         if !was_ready {
             crate::warm_trace!(
@@ -711,17 +1193,22 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     }
     if let Some(mut wp) = claimed {
         crate::warm_trace!(
-            "claim(new-window): pane={} spare_age={:.1}ms pool_left={} ready_left={}",
+            "claim(new-window): pane={} spare_age={:.1}ms pool_left={} ready_left={} took={} last=\"{}\" inflight={} pool=[{}]",
             wp.pane_id,
             wp.spawned_at.elapsed().as_micros() as f64 / 1000.0,
             app.warm_pane.len(),
-            app.warm_pane.ready_len()
+            app.warm_pane.ready_len(),
+            wp.trace_token(std::time::Instant::now()),
+            wp.trace_last_line(),
+            app.warm_pane.inflight,
+            app.warm_pane.trace_tokens()
         );
         // Resize to current terminal dimensions if they changed since pre-spawn
         let area = app.client_area;
         let rows = if area.height > 1 { area.height } else { 30 }.max(MIN_PANE_DIM);
         let cols = if area.width > 1 { area.width } else { 120 }.max(MIN_PANE_DIM);
         let need_resize = rows != wp.rows || cols != wp.cols;
+        crate::warm_trace!("claim: transplant pane={} spare={}x{} target={}x{} need_resize={}", wp.pane_id, wp.cols, wp.rows, cols, rows, need_resize);
         // #450: the spare shell can die while idling in the pool (shell
         // crash, external kill, dead conhost).  Transplanting the corpse
         // yields a broken empty window that the reaper prunes one tick
@@ -745,9 +1232,10 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
                 }
                 crate::warm_pane_sync::reconcile_consumed_parser(&mut parser, app);
             }
+            let spare_cwd = wp.spawn_cwd.take();
             let epoch = std::time::Instant::now() - Duration::from_secs(2);
             let configured_shell = if app.default_shell.is_empty() { None } else { Some(app.default_shell.as_str()) };
-            let mut pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: rows, last_cols: cols, id: wp.pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(std::time::Instant::now()), start_command: String::new(), cwd_hint: None };
+            let mut pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: rows, last_cols: cols, id: wp.pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(std::time::Instant::now()), start_command: String::new(), cwd_hint: None };
             // A warm-pool spare is only claimed for a DEFAULT-SHELL pane
             // (`command.is_none()` gates this whole branch), so its
             // `#{pane_start_command}` is the empty string — the wrapper the
@@ -756,8 +1244,10 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
             // Honour `-c <dir>`: silently re-home the transplanted warm shell.
             // The snippet has to be written in the dialect of the shell the
             // warm pane is actually running, which is whatever `default-shell`
-            // was when the pool spawned it (#600).
-            if let Some(dir) = start_dir {
+            // was when the pool spawned it (#600). A spare that was started in
+            // that directory is already there and is left alone: see
+            // spare_needs_rehome.
+            if let Some(dir) = start_dir.filter(|d| spare_needs_rehome(spare_cwd.as_deref(), d)) {
                 let syntax = rehome_syntax_for_shell(configured_shell.unwrap_or(""));
                 silent_rehome(&mut pane, dir, syntax);
             }
@@ -808,6 +1298,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     set_tmux_env(&mut shell_cmd, app.next_pane_id, app.control_port, app.socket_name.as_deref(), &app.session_name, app.claude_code_fix_tty, app.claude_code_force_interactive);
     set_host_colors_env(&mut shell_cmd, app.host_colors.as_ref());
     apply_user_environment(&mut shell_cmd, &app.environment);
+    apply_env_removals(&mut shell_cmd, &app.env_scopes.child_removals(&app.environment));
     // new-window -e KEY=VALUE (#489): pane-scoped env, applied last so it
     // overrides the session environment, matching tmux.
     for (k, v) in extra_env { shell_cmd.env(k, v); }
@@ -854,7 +1345,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     conpty_preemptive_dsr_response(&mut *pty_writer);
     let epoch = std::time::Instant::now() - Duration::from_secs(2);
     let pane_id = app.next_pane_id;
-    let pane = Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw(command), cwd_hint: None };
+    let pane = Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw(command), cwd_hint: None };
     app.next_pane_id += 1;
     let win_name = command.map(|c| default_shell_name(Some(c), None)).unwrap_or_else(|| default_shell_name(None, configured_shell));
     app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
@@ -952,9 +1443,21 @@ pub fn land_spare(app: &mut AppState, slot: Option<crate::types::WarmPane>) {
 ///
 /// Waiting instead costs at most this budget and usually ends in an in flight
 /// spare, which keeps the ids monotonic and the treadmill from ever starting.
-/// 250ms covers the slowest spawn measured at the current concurrency; past it
-/// the caller still cold spawns exactly as before.
-pub const WARM_INFLIGHT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Past the budget the caller still cold spawns exactly as before.
+///
+/// The budget was 250ms, "the slowest spawn measured at the current
+/// concurrency" in September 2026. By 2026-10-04 a `CreateProcessW` of the
+/// Store pwsh inside a surge measured 290 to 350ms at its median (Windows
+/// batches the package activations of processes that start together, see
+/// docs/warm-sessions.md), so the wait expired on an ordinary burst: the surge
+/// suite traced 1 to 2 of ten claims cold spawning, each of them a fourth
+/// shell starting beside the surge, the late batch refused below the floor and
+/// killed, and the creation that paid for it took 1.4 to 1.5s instead of 0.7
+/// to 0.9. The wait ends the moment the in flight spare lands, and a cold
+/// spawn would have to run its own `CreateProcessW` from zero beside the same
+/// surge, so it cannot land sooner than the spare it gave up on: the only
+/// spawn worth abandoning is one that is stuck. A second bounds that.
+pub const WARM_INFLIGHT_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// A claim found nothing, but refills are already in flight. Wait briefly for
 /// the next one to land and use that, instead of spawning a further shell.
@@ -1088,14 +1591,36 @@ pub fn warm_spawn_permit() -> Option<WarmSpawnPermit> {
 /// Nothing happens when the pool is off (`warm off`, `warm-pool-size 0`,
 /// `PSMUX_NO_WARM`): those produce a target of zero, hence no deficit. The
 /// thread count is bounded by [`crate::types::WARM_POOL_SURGE_MAX`].
+/// The refill right after the boot hold trickles: one spare booting at a time
+/// until one is ready, so the shell a user's next creation will wait on boots
+/// with at most one companion (one pwsh 7 beside another costs it ~70 ms, two
+/// cost ~110 ms). A claim ends the trickle (the claim sites clear the flag),
+/// and so does the first ready spare.
+pub fn trickle_deficit(trickle: &mut bool, pool: &crate::types::WarmPool, deficit: usize) -> usize {
+    if !*trickle {
+        return deficit;
+    }
+    if pool.ready_len() > 0 {
+        *trickle = false;
+        return deficit;
+    }
+    let booting = pool.inflight + (pool.len() - pool.ready_len());
+    deficit.min(1usize.saturating_sub(booting))
+}
+
 pub fn schedule_warm_refill(app: &mut AppState) {
     if !app.warm_enabled {
+        return;
+    }
+    // A shell somebody is waiting on is still booting (`types::BootHold`):
+    // a claim during the hold cold spawns alone and the refill waits for it.
+    if app.boot_hold.is_some() {
         return;
     }
     let Some(tx) = app.warm_refill_tx.clone() else { return };
     let standby = app.is_warm_server();
     let target = app.warm_pane.effective_target(standby);
-    let deficit = app.warm_pane.deficit_for(target);
+    let deficit = trickle_deficit(&mut app.pool_trickle, &app.warm_pane, app.warm_pane.deficit_for(target));
     for _ in 0..deficit {
         let Some(params) = warm_spawn_params(app) else { break };
         let spawn_pane_id = params.pane_id;
@@ -1168,8 +1693,25 @@ pub struct WarmSpawnParams {
     pub claude_code_force_interactive: bool,
     pub host_colors: Option<crate::types::HostColors>,
     pub environment: std::collections::HashMap<String, String>,
+    /// Names a child must not inherit (`set-environment -r` / `-h`, #775).
+    pub env_removals: Vec<String>,
     pub history_limit: usize,
     pub allow_alternate_screen: bool,
+    /// What the child runs. Always the default shell for a pool spare; a
+    /// starting server's first pane can be a command (see `boot_spawn_params`).
+    pub boot: BootCommand,
+}
+
+/// What a starting server's first window runs, so it can be spawned before the
+/// session registry and the config instead of after them (`run_server`).
+#[derive(Clone, PartialEq)]
+pub enum BootCommand {
+    DefaultShell,
+    /// `new-session "<command>"`, through the same `build_command` the first
+    /// window would have used.
+    Command(String),
+    /// `new-session -- prog args`, through `build_raw_command`.
+    Raw(Vec<String>),
 }
 
 /// Snapshot the spawn inputs and reserve a pane id. Returns `None` when the
@@ -1178,6 +1720,13 @@ pub fn warm_spawn_params(app: &mut AppState) -> Option<WarmSpawnParams> {
     if !app.warm_enabled {
         return None;
     }
+    Some(boot_spawn_params(app, BootCommand::DefaultShell))
+}
+
+/// The same snapshot for a starting server's first pane, whatever it runs and
+/// whether or not the spare pool is on: this pane is the session's own first
+/// window spawned early, not a spare.
+pub fn boot_spawn_params(app: &mut AppState, boot: BootCommand) -> WarmSpawnParams {
     let area = app.client_area;
     let rows = if area.height > 1 { area.height } else { 30 }.max(MIN_PANE_DIM);
     let cols = if area.width > 1 { area.width } else { 120 }.max(MIN_PANE_DIM);
@@ -1189,7 +1738,7 @@ pub fn warm_spawn_params(app: &mut AppState) -> Option<WarmSpawnParams> {
     // Track the spawn from the moment it is issued, so a teardown that happens
     // while it is still inside CreateProcessW can still reap the shell (#686).
     crate::warm_pane_sync::inflight::issue(pane_id);
-    Some(WarmSpawnParams {
+    WarmSpawnParams {
         rows,
         cols,
         expanded_shell,
@@ -1203,9 +1752,108 @@ pub fn warm_spawn_params(app: &mut AppState) -> Option<WarmSpawnParams> {
         claude_code_force_interactive: app.claude_code_force_interactive,
         host_colors: app.host_colors.clone(),
         environment: app.environment.clone(),
+        env_removals: app.env_scopes.child_removals(&app.environment),
         history_limit: app.history_limit,
         allow_alternate_screen: app.allow_alternate_screen,
-    })
+        boot,
+    }
+}
+
+/// Whether a first pane spawned from `early` before the config ran is still
+/// exactly what a spawn now would produce. Every input that reaches the
+/// child's command line or environment block is compared; anything else (the
+/// scrollback cap, the alternate screen flag) is a parser setting and is
+/// reconciled on adoption. A config `set-environment -g` lives in the process
+/// environment the early child already copied, so any is a mismatch.
+pub fn boot_params_match(early: &WarmSpawnParams, app: &AppState) -> bool {
+    let why = boot_params_mismatch(early, app);
+    if let Some(w) = why {
+        crate::startup_trace::mark_detail("srv.boot.respawn", w);
+    }
+    why.is_none()
+}
+
+fn boot_params_mismatch(early: &WarmSpawnParams, app: &AppState) -> Option<&'static str> {
+    if early.boot == BootCommand::DefaultShell
+        && early.expanded_shell != crate::format::expand_format(&app.default_shell, app)
+    {
+        return Some("default-shell");
+    }
+    if early.env_shim != app.env_shim { return Some("env_shim"); }
+    if early.allow_predictions != app.allow_predictions { return Some("allow-predictions"); }
+    if early.control_port != app.control_port
+        || early.socket_name != app.socket_name
+        || early.session_name != app.session_name
+    {
+        return Some("identity");
+    }
+    if early.claude_code_fix_tty != app.claude_code_fix_tty
+        || early.claude_code_force_interactive != app.claude_code_force_interactive
+    {
+        return Some("claude-code options");
+    }
+    if early.host_colors != app.host_colors { return Some("host colors"); }
+    if !app.env_scopes.global_set.is_empty() || !app.env_scopes.global_removed.is_empty() {
+        return Some("set-environment -g");
+    }
+    // A removal only changes a child that would otherwise have the name. The
+    // update-environment seed (#775) records a removal for every listed name
+    // the start environment lacks, and the early child lacks those already.
+    let effective = |v: &[String]| -> std::collections::BTreeSet<String> {
+        v.iter()
+            .filter(|k| std::env::var_os(k.as_str()).is_some() || early.environment.contains_key(k.as_str()) || app.environment.contains_key(k.as_str()))
+            .cloned()
+            .collect()
+    };
+    if effective(&early.env_removals) != effective(&app.env_scopes.child_removals(&app.environment)) {
+        return Some("environment removals");
+    }
+    // Names the update-environment seed copied from the start environment
+    // (#775) carry values the early child inherited from that same
+    // environment, so they are not a difference.
+    let seeded = &app.env_scopes.seeded;
+    let now: std::collections::HashMap<&String, &String> =
+        app.environment.iter().filter(|(k, _)| !seeded.contains(*k)).collect();
+    let then: std::collections::HashMap<&String, &String> =
+        early.environment.iter().filter(|(k, _)| !seeded.contains(*k)).collect();
+    if now != then {
+        if crate::startup_trace::on() {
+            let mut diff: Vec<String> = now.iter().filter(|(k, v)| then.get(*k) != Some(*v)).map(|(k, _)| (*k).clone()).collect();
+            diff.extend(then.keys().filter(|k| !now.contains_key(*k)).map(|k| format!("-{}", k)));
+            crate::startup_trace::mark_detail("srv.boot.envdiff", &diff.join(","));
+        }
+        return Some("environment");
+    }
+    None
+}
+
+/// Install a first pane spawned early by `run_server` as the session's first
+/// window, exactly as `create_window` / `create_window_raw` would have built it.
+pub fn adopt_boot_pane(app: &mut AppState, wp: crate::types::WarmPane, boot: &BootCommand) {
+    let prev_pane = crate::copy_mode::active_pane_id(app);
+    crate::copy_mode::park_mode_on_active_pane(app);
+    if let Ok(mut parser) = wp.term.lock() {
+        crate::warm_pane_sync::reconcile_consumed_parser(&mut parser, app);
+    }
+    let (start_command, win_name) = match boot {
+        BootCommand::Command(c) => (start_command_raw(Some(c)), default_shell_name(Some(c), None)),
+        BootCommand::Raw(args) => (
+            start_command_raw_argv(args),
+            std::path::Path::new(&args[0]).file_stem().and_then(|s| s.to_str()).unwrap_or(&args[0]).to_string(),
+        ),
+        BootCommand::DefaultShell => {
+            let configured = if app.default_shell.is_empty() { None } else { Some(app.default_shell.as_str()) };
+            (String::new(), default_shell_name(None, configured))
+        }
+    };
+    let epoch = std::time::Instant::now() - Duration::from_secs(2);
+    let pane_id = wp.pane_id;
+    let pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: wp.rows, last_cols: wp.cols, id: pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(wp.spawned_at), start_command, cwd_hint: None };
+    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
+    app.next_win_id += 1;
+    app.active_idx = app.windows.len() - 1;
+    app.on_window_appended();
+    crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
 }
 
 /// Create one spare shell from a snapshot. Touches no shared state, so it is
@@ -1218,21 +1866,34 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
         .openpty(size)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("openpty error: {e}")))?;
     let t_openpty = t0.elapsed();
-    let mut shell_cmd = if !p.expanded_shell.is_empty() {
-        build_default_shell(&p.expanded_shell, p.env_shim, p.allow_predictions)
-    } else {
-        build_command(None, p.env_shim, p.allow_predictions)
+    let mut shell_cmd = match &p.boot {
+        BootCommand::Raw(args) => build_raw_command(args),
+        BootCommand::Command(c) => build_command(Some(c.as_str()), p.env_shim, p.allow_predictions),
+        BootCommand::DefaultShell => if !p.expanded_shell.is_empty() {
+            build_default_shell(&p.expanded_shell, p.env_shim, p.allow_predictions)
+        } else {
+            build_command(None, p.env_shim, p.allow_predictions)
+        },
     };
     let pane_id = p.pane_id;
     set_tmux_env(&mut shell_cmd, pane_id, p.control_port, p.socket_name.as_deref(), &p.session_name, p.claude_code_fix_tty, p.claude_code_force_interactive);
     set_host_colors_env(&mut shell_cmd, p.host_colors.as_ref());
     apply_user_environment(&mut shell_cmd, &p.environment);
+    apply_env_removals(&mut shell_cmd, &p.env_removals);
+    let spawn_cwd = shell_cmd.get_cwd().cloned();
+    // A teardown that began while this thread was opening the pty: do not
+    // create a shell now. Creating it would only make the reaper wait out a
+    // whole CreateProcessW for a spare nobody will ever claim (#686).
+    if crate::warm_pane_sync::inflight::is_tearing_down() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "server is shutting down; spare not spawned"));
+    }
     let t_spawn0 = std::time::Instant::now();
     let child = pair.slave
         .spawn_command(shell_cmd)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("spawn shell error: {e}")))?;
     let t_spawn = t_spawn0.elapsed();
     let console_wait = portable_pty::last_spawn_console_wait_us();
+    let os_create = portable_pty::last_spawn_create_us();
     // The pid exists now, so the server can reap this shell even if it never
     // becomes a pool member (#686). A `false` answer means the server has begun
     // to die: nothing will ever adopt this child, so kill it here.
@@ -1276,17 +1937,20 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
     let now = std::time::Instant::now();
     // The phase breakdown is what showed the surge was serialised: `pty` stayed
     // flat while `proc` and its `wait` component climbed by one whole
-    // CreateProcessW per concurrent spawn (#686).
+    // CreateProcessW per concurrent spawn (#686).  `in CreateProcessW` is the
+    // operating system's share of `proc`; see portable_pty::last_spawn_create_us
+    // for why a surge has to be judged on what is left.
     crate::warm_trace!(
-        "pool: spawned spare pane={} pid={:?} in {:.1}ms (pty {:.1}ms, proc {:.1}ms, console wait {:.1}ms)",
+        "pool: spawned spare pane={} pid={:?} in {:.1}ms (pty {:.1}ms, proc {:.1}ms, console wait {:.1}ms, in CreateProcessW {:.1}ms)",
         pane_id,
         child_pid,
         t0.elapsed().as_micros() as f64 / 1000.0,
         t_openpty.as_micros() as f64 / 1000.0,
         t_spawn.as_micros() as f64 / 1000.0,
-        console_wait as f64 / 1000.0
+        console_wait as f64 / 1000.0,
+        os_create as f64 / 1000.0
     );
-    Ok(crate::types::WarmPane { master: pair.master, writer: pty_writer, child, term, data_version, cursor_shape, bell_pending, cpr_pending, color_query_pending, child_pid, pane_id, rows, cols, output_ring, spawned_at: now, ready: false, last_dv: 0, last_change: now, trace_settled: false, host_colors: p.host_colors.clone() })
+    Ok(crate::types::WarmPane { master: pair.master, writer: pty_writer, child, term, data_version, cursor_shape, bell_pending, cpr_pending, color_query_pending, child_pid, pane_id, rows, cols, output_ring, spawned_at: now, ready: false, last_dv: 0, last_change: now, trace_settled: false, ready_via_backstop: false, spawn_cwd, host_colors: p.host_colors.clone() })
 }
 
 pub fn split_active(app: &mut AppState, kind: LayoutKind) -> io::Result<()> {
@@ -1310,6 +1974,7 @@ pub fn create_window_raw(pty_system: &dyn portable_pty::PtySystem, app: &mut App
     set_tmux_env(&mut shell_cmd, app.next_pane_id, app.control_port, app.socket_name.as_deref(), &app.session_name, app.claude_code_fix_tty, app.claude_code_force_interactive);
     set_host_colors_env(&mut shell_cmd, app.host_colors.as_ref());
     apply_user_environment(&mut shell_cmd, &app.environment);
+    apply_env_removals(&mut shell_cmd, &app.env_scopes.child_removals(&app.environment));
     let child = pair
         .slave
         .spawn_command(shell_cmd)
@@ -1346,7 +2011,7 @@ pub fn create_window_raw(pty_system: &dyn portable_pty::PtySystem, app: &mut App
     conpty_preemptive_dsr_response(&mut *pty_writer);
     let epoch = std::time::Instant::now() - Duration::from_secs(2);
     let raw_pane_id = app.next_pane_id;
-    let pane = Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: raw_pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw_argv(raw_args), cwd_hint: None };
+    let pane = Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: raw_pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw_argv(raw_args), cwd_hint: None };
     app.next_pane_id += 1;
     let win_name = std::path::Path::new(&raw_args[0]).file_stem().and_then(|s| s.to_str()).unwrap_or(&raw_args[0]).to_string();
     app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![raw_pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
@@ -1406,9 +2071,95 @@ pub fn split_active_with_command(app: &mut AppState, kind: LayoutKind, command: 
     split_active_with_env(app, kind, command, pty_system_ref, start_dir, &[])
 }
 
+/// The PATH a new pane inherits when no `-e` sets it: the session's
+/// `set-environment PATH` if there is one, else the server's own (the merged
+/// global view, see environ.rs), and None when PATH is removed or hidden.
+pub fn inherited_path(app: &AppState) -> Option<String> {
+    let is_path = |k: &String| k.eq_ignore_ascii_case("PATH");
+    if app.env_scopes.child_removals(&app.environment).iter().any(is_path) {
+        return None;
+    }
+    if let Some((_, v)) = app.environment.iter().find(|(k, _)| is_path(k)) {
+        return Some(v.clone());
+    }
+    std::env::var_os("PATH").map(|v| v.to_string_lossy().into_owned())
+}
+
+/// `extra_env` without a PATH entry whose value is the one the pane inherits
+/// anyway (`inherited`).
+///
+/// A one-shot CLI sends its own PATH with every spawning command (#829, tmux
+/// spawn.c gives an unattached client's PATH to the new pane). When it is the
+/// same PATH the pane would get, setting it again changes nothing, but any
+/// `-e` makes a pane skip the warm pool, whose spare shells were started with
+/// the server's environment. Dropping the no-op entry keeps the pool fast in
+/// the common case; a PATH that differs stays and forces a cold spawn, since a
+/// running spare cannot have its environment changed.
+pub fn client_path_override(extra_env: &[(String, String)], inherited: Option<&str>) -> Vec<(String, String)> {
+    extra_env
+        .iter()
+        .filter(|(k, v)| !(k.eq_ignore_ascii_case("PATH") && Some(v.as_str()) == inherited))
+        .cloned()
+        .collect()
+}
+
+/// Where a split puts its new pane: `-l` and `-b` of split-window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitPlacement {
+    /// `-l`: (cells, false) or (percent of the pane being split, true).
+    pub size: Option<(u16, bool)>,
+    /// `-b`: the new pane goes top/left of the pane it splits.
+    pub before: bool,
+    /// `-f`: the new pane spans the whole window (SPAWN_FULLSIZE).
+    pub full: bool,
+    /// `-k` (`Some(None)`) or `-m message` (`Some(Some(message))`): the new
+    /// pane stays when its program exits until a key is typed in it, with
+    /// `message` as its remain-on-exit-format (cmd-split-window.c:256-262).
+    pub keep: Option<Option<String>>,
+}
+
+/// split-window `-k` / `-m`, on the pane the split just made and focused:
+/// its own remain-on-exit is `key`, and `-m` sets its remain-on-exit-format
+/// (cmd-split-window.c:256-262).
+pub fn apply_split_keep(app: &mut AppState, keep: &Option<Option<String>>) {
+    let Some(message) = keep else { return };
+    let win = &mut app.windows[app.active_idx];
+    let Some(p) = active_pane_mut(&mut win.root, &win.active_path) else { return };
+    p.pane_options.insert("remain-on-exit".to_string(), "key".to_string());
+    if let Some(message) = message {
+        p.pane_options.insert("remain-on-exit-format".to_string(), message.clone());
+    }
+}
+
+/// Put `new_leaf` into the active window beside its active pane, with tmux's
+/// layout_split_pane geometry (`crate::tree::split_leaf_tmux`), and focus it.
+fn insert_split_leaf(app: &mut AppState, kind: LayoutKind, new_leaf: Node, placement: SplitPlacement) {
+    let fallback = app.last_window_area;
+    let win = &mut app.windows[app.active_idx];
+    let area = if win.area.width > 0 && win.area.height > 0 { win.area } else { fallback };
+    let path = win.active_path.clone();
+    let new_path = if placement.full {
+        Some(crate::tree::split_full_tmux(&mut win.root, area, kind, new_leaf, placement.size, placement.before))
+    } else {
+        crate::tree::split_leaf_tmux(&mut win.root, &path, area, kind, new_leaf, placement.size, placement.before)
+    };
+    if let Some(new_path) = new_path {
+        win.active_path = new_path;
+    }
+}
+
 /// `split_active_with_command` plus per-pane environment from
 /// `split-window -e KEY=VALUE` (tmux parity, issue #489).
 pub fn split_active_with_env(app: &mut AppState, kind: LayoutKind, command: Option<&str>, pty_system_ref: Option<&dyn portable_pty::PtySystem>, start_dir: Option<&str>, extra_env: &[(String, String)]) -> io::Result<()> {
+    split_active_placed(app, kind, command, pty_system_ref, start_dir, extra_env, SplitPlacement::default())
+}
+
+/// `split_active_with_env` with split-window's `-l` and `-b`.
+pub fn split_active_placed(app: &mut AppState, kind: LayoutKind, command: Option<&str>, pty_system_ref: Option<&dyn portable_pty::PtySystem>, start_dir: Option<&str>, extra_env: &[(String, String)], placement: SplitPlacement) -> io::Result<()> {
+    // A caller's PATH that the pane inherits anyway changes nothing (#829):
+    // drop it so the warm pool below stays usable.
+    let extra_env_kept = client_path_override(extra_env, inherited_path(app).as_deref());
+    let extra_env = extra_env_kept.as_slice();
     // #607: the split's new pane becomes the active one.  Park the copy mode
     // on the pane it was entered in first, then let the new pane adopt its
     // own (none), so the split does not open in copy mode and the pane the
@@ -1499,6 +2250,7 @@ pub fn split_active_with_env(app: &mut AppState, kind: LayoutKind, command: Opti
         was_ready = r;
     }
     if warm_eligible {
+        app.pool_trickle = false;
         app.warm_pane.note_claim(was_ready);
         if !was_ready {
             crate::warm_trace!(
@@ -1524,13 +2276,18 @@ pub fn split_active_with_env(app: &mut AppState, kind: LayoutKind, command: Opti
     }
     if let Some(mut wp) = claimed {
         crate::warm_trace!(
-            "claim(split): pane={} spare_age={:.1}ms pool_left={} ready_left={}",
+            "claim(split): pane={} spare_age={:.1}ms pool_left={} ready_left={} took={} last=\"{}\" inflight={} pool=[{}]",
             wp.pane_id,
             wp.spawned_at.elapsed().as_micros() as f64 / 1000.0,
             app.warm_pane.len(),
-            app.warm_pane.ready_len()
+            app.warm_pane.ready_len(),
+            wp.trace_token(std::time::Instant::now()),
+            wp.trace_last_line(),
+            app.warm_pane.inflight,
+            app.warm_pane.trace_tokens()
         );
         let need_resize = rows != wp.rows || cols != wp.cols;
+        crate::warm_trace!("claim: transplant pane={} spare={}x{} target={}x{} need_resize={}", wp.pane_id, wp.cols, wp.rows, cols, rows, need_resize);
         // #450: never transplant a spare whose shell died in the pool —
         // see the matching gate in create_window.  Fall through to the
         // cold-spawn path below instead.
@@ -1548,21 +2305,20 @@ pub fn split_active_with_env(app: &mut AppState, kind: LayoutKind, command: Opti
                 }
                 crate::warm_pane_sync::reconcile_consumed_parser(&mut parser, app);
             }
+            let spare_cwd = wp.spawn_cwd.take();
             let epoch = std::time::Instant::now() - Duration::from_secs(2);
             let new_pane_id = wp.pane_id;
-            let mut new_pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: rows, last_cols: cols, id: new_pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(std::time::Instant::now()), start_command: String::new(), cwd_hint: None };
+            let mut new_pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: rows, last_cols: cols, id: new_pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(std::time::Instant::now()), start_command: String::new(), cwd_hint: None };
             // Honour `-c <dir>`: silently re-home the transplanted warm shell,
-            // in the dialect that shell speaks (#600).
-            if let Some(dir) = start_dir {
+            // in the dialect that shell speaks (#600), unless it was started in
+            // that directory (spare_needs_rehome).
+            if let Some(dir) = start_dir.filter(|d| spare_needs_rehome(spare_cwd.as_deref(), d)) {
                 let syntax = rehome_syntax_for_shell(&app.default_shell);
                 silent_rehome(&mut new_pane, dir, syntax);
             }
             let new_leaf = Node::Leaf(new_pane);
+            insert_split_leaf(app, kind, new_leaf, placement);
             let win = &mut app.windows[app.active_idx];
-            replace_leaf_with_split(&mut win.root, &win.active_path, kind, new_leaf);
-            let mut new_path = win.active_path.clone();
-            new_path.push(1);
-            win.active_path = new_path;
             // Add new pane to MRU (most recent)
             crate::tree::touch_mru(&mut win.pane_mru, new_pane_id);
             crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
@@ -1596,6 +2352,7 @@ pub fn split_active_with_env(app: &mut AppState, kind: LayoutKind, command: Opti
     set_tmux_env(&mut shell_cmd, app.next_pane_id, app.control_port, app.socket_name.as_deref(), &app.session_name, app.claude_code_fix_tty, app.claude_code_force_interactive);
     set_host_colors_env(&mut shell_cmd, app.host_colors.as_ref());
     apply_user_environment(&mut shell_cmd, &app.environment);
+    apply_env_removals(&mut shell_cmd, &app.env_scopes.child_removals(&app.environment));
     // split-window -e KEY=VALUE (#489): pane-scoped env, applied last so it
     // overrides the session environment, matching tmux.
     for (k, v) in extra_env { shell_cmd.env(k, v); }
@@ -1620,18 +2377,18 @@ pub fn split_active_with_env(app: &mut AppState, kind: LayoutKind, command: Opti
     let output_ring = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
     let child_pid = crate::platform::mouse_inject::get_child_pid(&*child);
     spawn_reader_thread(reader, term_reader, dv_writer, cs_writer, bell_writer, cpr_writer, cq_writer, output_ring.clone(), app.next_pane_id, child_pid);
-    let mut pty_writer = pair.master.take_writer()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("take writer error: {e}")))?;
+    // Queued like every other pane (78cebea missed this cold split path), so a
+    // paste or keys into a split that was given a command never write the
+    // pipe from the server thread.
+    let mut pty_writer = spawn_pane_write_queue(pair.master.take_writer()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("take writer error: {e}")))?);
     conpty_preemptive_dsr_response(&mut *pty_writer);
     let epoch = std::time::Instant::now() - Duration::from_secs(2);
     let split_pane_id = app.next_pane_id;
-    let new_leaf = Node::Leaf(Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: split_pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw(command), cwd_hint: None });
+    let new_leaf = Node::Leaf(Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: split_pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw(command), cwd_hint: None });
     app.next_pane_id += 1;
+    insert_split_leaf(app, kind, new_leaf, placement);
     let win = &mut app.windows[app.active_idx];
-    replace_leaf_with_split(&mut win.root, &win.active_path, kind, new_leaf);
-    let mut new_path = win.active_path.clone();
-    new_path.push(1);
-    win.active_path = new_path;
     // Add new pane to MRU (most recent)
     crate::tree::touch_mru(&mut win.pane_mru, split_pane_id);
     crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
@@ -1643,12 +2400,25 @@ fn kill_pane_at_path(win: &mut Window, path: &Vec<usize>) {
     let killed_id = crate::tree::get_active_pane_id(&win.root, path);
     // Collect ordered pane IDs before kill for prev-by-index fallback (#71).
     let ordered_ids_before = crate::tree::collect_pane_ids(&win.root);
+    // The window's last pane cannot be cut out of the tree; the reaper closes
+    // it and the window once its process is gone. tmux kills the window then
+    // whatever remain-on-exit says (server-fn.c:221-236 at 3.8,
+    // server_kill_pane), so turn the pane's own value off and hand a pane
+    // that is already dead back to the reaper. Under `on` the window used to
+    // stay with a dead pane in it.
+    let last_pane = matches!(win.root, Node::Leaf(_));
     // Explicitly kill the target pane's process tree FIRST.
     // remove_node() doesn't call kill_node() when the root is a single Leaf,
     // so we must do it here to ensure no orphaned processes.
     if let Some(p) = active_pane_mut(&mut win.root, path) {
+        if last_pane {
+            p.pane_options.insert("remain-on-exit".to_string(), "off".to_string());
+            p.dead = false;
+        }
         crate::platform::process_kill::kill_process_tree(&mut p.child);
     }
+    // In cells, so the neighbour gets exactly the dead pane's cells.
+    crate::tree::normalize_window_sizes(win);
     kill_leaf(&mut win.root, path);
     // Remove killed pane from MRU
     if let Some(kid) = killed_id {
@@ -1730,6 +2500,88 @@ pub fn kill_pane_by_id(app: &mut AppState, pane_id: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Kill every pane of window `win_idx` but `keep`, as tmux's `kill-pane -a`
+/// (cmd-kill-pane.c:72-93, cmd_kill_pane_all): the window is unzoomed first
+/// and a one-pane window is left alone (#964). Floats count as panes of the
+/// window (#767), so they go too. A floating `keep` closes the other floats
+/// only: the tiled tree cannot be emptied. Returns how many panes went.
+pub fn kill_panes_except(app: &mut AppState, win_idx: usize, keep: usize) -> usize {
+    kill_panes_except_sparing(app, win_idx, keep, &[])
+}
+
+/// The panes of window `win_idx` other than `keep` that `kill-pane -a -f
+/// <filter>` leaves alone: those whose filter expands false for them
+/// (cmd-kill-pane.c:96-115, cmd_kill_pane_filter, format_true). No filter
+/// spares none.
+pub fn kill_pane_filter_spares(app: &AppState, win_idx: usize, keep: usize, filter: Option<&str>) -> Vec<usize> {
+    let (Some(filter), Some(win)) = (filter, app.windows.get(win_idx)) else { return Vec::new() };
+    crate::tree::collect_pane_ids(&win.root).into_iter()
+        .chain(win.floating.iter().map(|fp| fp.id))
+        .filter(|&id| id != keep)
+        .filter(|&id| !crate::format::format_truthy(&crate::format::expand_format_for_pane_by_id(filter, app, id)))
+        .collect()
+}
+
+/// [`kill_panes_except`] that also leaves the panes in `spare` alone (the
+/// ones `kill-pane -a -f` filtered out). A spared pane that was active stays
+/// active, as tmux changes the active pane only when it removes it.
+pub fn kill_panes_except_sparing(app: &mut AppState, win_idx: usize, keep: usize, spare: &[usize]) -> usize {
+    let Some(win) = app.windows.get(win_idx) else { return 0 };
+    let keep_is_float = win.floating.iter().any(|fp| fp.id == keep);
+    if !keep_is_float && crate::tree::find_path_by_id(&win.root, keep).is_none() {
+        return 0;
+    }
+    let prev_pane = crate::copy_mode::active_pane_id(app);
+    let win = &mut app.windows[win_idx];
+    let unzoomed = win.zoom_saved.is_some();
+    // server_unzoom_window: the saved sizes go back before the tree changes.
+    if let Some(saved) = win.zoom_saved.take() {
+        for (p, sz) in saved.into_iter() {
+            if let Some(Node::Split { sizes, .. }) = crate::tree::get_split_mut(&mut win.root, &p) { *sizes = sz; }
+        }
+    }
+    let focused = win.floating_focus.and_then(|f| win.floating.get(f)).map(|fp| fp.id);
+    let prev_tiled_active = crate::tree::get_active_pane_id(&win.root, &win.active_path);
+    let mut killed = 0;
+    for mut fp in std::mem::take(&mut win.floating) {
+        if fp.id == keep || spare.contains(&fp.id) {
+            win.floating.push(fp);
+        } else {
+            // The whole tree, as a tiled pane's goes (kill_pane_at_path):
+            // child.kill() left the shell's descendants running.
+            crate::platform::process_kill::kill_process_tree(&mut fp.pane.child);
+            killed += 1;
+        }
+    }
+    win.floating_focus = focused.and_then(|id| win.floating.iter().position(|fp| fp.id == id));
+    if !keep_is_float {
+        for id in crate::tree::collect_pane_ids(&win.root) {
+            if id == keep || spare.contains(&id) {
+                continue;
+            }
+            if let Some(path) = crate::tree::find_path_by_id(&win.root, id) {
+                kill_pane_at_path(win, &path);
+                killed += 1;
+            }
+        }
+        // A spared active pane stays active; otherwise `keep` takes over.
+        if let Some(path) = prev_tiled_active.and_then(|id| crate::tree::find_path_by_id(&win.root, id))
+            .or_else(|| crate::tree::find_path_by_id(&win.root, keep))
+        {
+            win.active_path = path;
+        }
+    }
+    crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
+    // The window's own PTYs take their new cells, current window or not
+    // (resize_all_panes resizes the current one only). An unzoom alone
+    // changes their sizes too.
+    if killed > 0 || unzoomed {
+        let area = app.windows[win_idx].area;
+        crate::tree::resize_window_panes(app, win_idx, area);
+    }
+    killed
+}
+
 pub fn detect_shell() -> CommandBuilder {
     build_command(None, false, false)
 }
@@ -1788,18 +2640,25 @@ pub fn set_host_colors_env(builder: &mut CommandBuilder, host_colors: Option<&cr
     }
 }
 
+/// The `$TMUX` this server gives its children, panes and jobs alike.
+///
+/// Format compatible with tmux: <socket_path>,<pid>,<session_idx>. The first
+/// field names the namespace and, for a `-S` server, is the exact path, so
+/// `-S "${TMUX%%,*}"` from the child reaches this server again.
+pub fn tmux_env_value(control_port: Option<u16>, socket_name: Option<&str>) -> String {
+    format!("{},{},0", crate::socket_path::server_tmux_env_path(socket_name), control_port.unwrap_or(0))
+}
+
 /// Set TMUX, TMUX_PANE, and PSMUX_SESSION environment variables on a CommandBuilder.
-/// TMUX format: /tmp/psmux-{server_pid}/{socket_name},{port},0
+/// TMUX format: /tmp/psmux-{server_pid}/{socket_name},{port},0, or
+/// {-S path},{port},0 for a server started with `-S` (#730)
 /// TMUX_PANE format: %{pane_id}
 /// PSMUX_SESSION: actual session name (for Claude Code / tool detection)
 /// The socket_name component encodes the -L namespace for child process resolution.
 pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: Option<u16>, socket_name: Option<&str>, session_name: &str, fix_tty: bool, _force_interactive: bool) {
-    let server_pid = std::process::id();
-    let port = control_port.unwrap_or(0);
-    let sn = socket_name.unwrap_or("default");
-    // Format compatible with tmux: <socket_path>,<pid>,<session_idx>
-    // We encode the socket name in the path component for -L namespace resolution
-    builder.env("TMUX", format!("/tmp/psmux-{}/{},{},0", server_pid, sn, port));
+    builder.env("TMUX", tmux_env_value(control_port, socket_name));
+    // The path that told this server who it is must not leak into the pane.
+    builder.env_remove(crate::socket_path::SOCKET_PATH_ENV);
     builder.env("TMUX_PANE", format!("%{}", pane_id));
     // Override the placeholder "1" from build_command/build_default_shell with the
     // real session name.  Tools like Claude Code can use PSMUX_SESSION for explicit
@@ -1811,12 +2670,6 @@ pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: 
     // Prevent MSYS2/Git-Bash from path-mangling the TMUX value (which starts
     // with /tmp/ and would be rewritten to a Windows path otherwise).
     builder.env("MSYS2_ENV_CONV_EXCL", "TMUX");
-    // Enable Claude Code agent teams feature.  The standalone binary gates
-    // the entire teammate tool-set (spawnTeam, spawnTeammate, …) behind
-    //   T8(): LA(process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) || --agent-teams
-    // Without this env var the team tools are never registered and Claude
-    // always falls back to the in-process "Agent" tool.
-    builder.env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
 
     // ── Claude Code workarounds (removable once upstream fixes land) ──
     //
@@ -1828,8 +2681,20 @@ pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: 
     //   teammateMode in any settings.json Claude Code reads, because CLI flags
     //   outrank settings and blind injection silently overrode an explicit
     //   user choice.  Disable with: set -g claude-code-fix-tty off
+    //
+    // Agent teams: the standalone binary gates the entire teammate tool-set
+    // (spawnTeam, spawnTeammate, …) behind
+    //   T8(): LA(process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) || --agent-teams
+    // Without it Claude always falls back to the in-process "Agent" tool, so
+    // psmux defaults it to 1.  It is part of the same Claude Code integration,
+    // so the same option turns it off, and a value the pane already inherits
+    // (the server environment or set-environment) is the user's own and is
+    // kept as is (#805).
     if fix_tty {
         builder.env("PSMUX_CLAUDE_TEAMMATE_MODE", "tmux");
+        if builder.get_env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS").is_none() {
+            builder.env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        }
     }
 
 }
@@ -1840,6 +2705,15 @@ pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: 
 pub fn apply_user_environment(builder: &mut CommandBuilder, environment: &std::collections::HashMap<String, String>) {
     for (key, value) in environment {
         builder.env(key, value);
+    }
+}
+
+/// Drop every name a new child must not inherit (`set-environment -r` and
+/// hidden entries, #775) from the final environment block, whatever put it
+/// there: the server process environment or the registry fill (#773).
+pub fn apply_env_removals(builder: &mut CommandBuilder, names: &[String]) {
+    for name in names {
+        builder.env_remove(name);
     }
 }
 
@@ -1861,7 +2735,13 @@ pub fn apply_user_environment(builder: &mut CommandBuilder, environment: &std::c
 ///      escapes (`\@`, `\:`) that native env.exe does not strip, causing
 ///      agent ID mismatches and spawn failures (psmux#172, #173, #180).
 ///      Users who need the raw env.exe can invoke it as `env.exe` explicitly.
+///   5. `env` and the `claude` wrapper below are installed only when the name
+///      is still free after the user's profile ran: a function, filter or
+///      alias the user defined is theirs and must win in every pane (#805).
+///      Test-Path on the Function: and Alias: drives costs microseconds,
+///      unlike Get-Command, so pane startup does not slow down.
 const ENV_SHIM_PS: &str = concat!(
+    "if(-not((Test-Path Function:env) -or (Test-Path Alias:env))){ ",
     "function Global:env { ",
     // _pu: POSIX-unescape helper — strips `\` before non-word, non-backslash
     // chars (e.g. \@ → @, \: → :) produced by npm shell-quote.
@@ -1900,7 +2780,7 @@ const ENV_SHIM_PS: &str = concat!(
     "else{& $cmd @rest} ",
     "} elseif($v.Count -gt 0){ ",
     "foreach($e in $v.GetEnumerator()){[Environment]::SetEnvironmentVariable($e.Key,$e.Value,'Process')} ",
-    "} else { Get-ChildItem Env:|ForEach-Object{$_.Name+'='+$_.Value} } }; ",
+    "} else { Get-ChildItem Env:|ForEach-Object{$_.Name+'='+$_.Value} } } }; ",
     // Claude Code teammate-mode wrapper (claude-code#26244, psmux#399):
     // Early standalone (Bun SFE) binaries ignored `teammateMode` from
     // settings.json, so psmux force-injected the `--teammate-mode` CLI flag.
@@ -1919,7 +2799,12 @@ const ENV_SHIM_PS: &str = concat!(
     // and claude.ps1 with no exe (psmux#475).  The CommandType filter
     // (Application = .exe/.cmd, ExternalScript = .ps1) excludes this wrapper
     // function itself, so there is no self-recursion.
-    "if($env:PSMUX_CLAUDE_TEAMMATE_MODE){ ",
+    //
+    // A `claude` function, filter or alias from the user's profile is left
+    // alone (#805): the wrapper cannot chain to it (the filter above skips
+    // functions on purpose), so replacing it would silently run a different
+    // program than the one the user defined.
+    "if($env:PSMUX_CLAUDE_TEAMMATE_MODE -and -not((Test-Path Function:claude) -or (Test-Path Alias:claude))){ ",
     // _psmux_tmcfg: $true when teammateMode is already configured in a settings
     // file Claude Code consults.  Checked at call time (not shim load time) so
     // cd'ing into a project with its own .claude/settings.json is honoured.
@@ -1969,6 +2854,17 @@ const PSRL_PRED_RESTORE: &str = concat!(
     "if ((Get-PSReadLineOption).PredictionSource -eq 'None' -and $Global:__psmux_origPred -ne 'None') { ",
     "try { Set-PSReadLineOption -PredictionSource $Global:__psmux_origPred -ErrorAction Stop } catch {} ",
     "}",
+);
+
+/// Opt in history redirect: when `PSMUX_PSREADLINE_HISTORY` names a file,
+/// the pane's PSReadLine reads and writes its history there instead of the
+/// user's ConsoleHost_history.txt.  The test runner sets it so a suite's
+/// keystrokes never land in the owner's history and a recalled line (Up,
+/// a stray `ESC [ A`) can only ever be a line some test typed.  PSReadLine
+/// loads history at the first prompt, after this init has run.  Unset (the
+/// normal case) it is a single `if` that does nothing.
+const PSRL_HISTORY_REDIRECT: &str = concat!(
+    "if ($env:PSMUX_PSREADLINE_HISTORY) { try { Set-PSReadLineOption -HistorySavePath $env:PSMUX_PSREADLINE_HISTORY -ErrorAction Stop } catch {} }",
 );
 
 /// Source all four PowerShell profile scripts in the standard order.
@@ -2040,7 +2936,10 @@ fn build_psrl_init(env_shim: bool, allow_predictions: bool) -> String {
     } else {
         (PSRL_FIX, PSRL_FIX)
     };
-    let mut s = format!("{}; {}; {}; {}", pre_profile, PROFILE_SOURCE, post_profile, CWD_SYNC);
+    let mut s = format!(
+        "{}; {}; {}; {}; {}; {}",
+        PSRL_HISTORY_REDIRECT, pre_profile, PROFILE_SOURCE, post_profile, PSRL_HISTORY_REDIRECT, CWD_SYNC
+    );
     if env_shim {
         s.push_str("; ");
         s.push_str(ENV_SHIM_PS);
@@ -2054,7 +2953,7 @@ fn build_psrl_init(env_shim: bool, allow_predictions: bool) -> String {
 /// `cd` (#495) — it is unrelated to profiles and must not be dropped just
 /// because profile sourcing is skipped.
 fn build_psrl_init_noprofile(env_shim: bool) -> String {
-    let mut s = format!("{}; {}", PSRL_FIX, CWD_SYNC);
+    let mut s = format!("{}; {}; {}", PSRL_HISTORY_REDIRECT, PSRL_FIX, CWD_SYNC);
     if env_shim {
         s.push_str("; ");
         s.push_str(ENV_SHIM_PS);
@@ -2151,8 +3050,11 @@ fn detect_bash_c_wrapper(cmd: &str) -> Option<(&str, &str)> {
         if cmd.starts_with(prefix) {
             let rest = &cmd[prefix.len()..];
             // Strip outer quotes (single or double)
-            let inner = if (rest.starts_with('\'') && rest.ends_with('\''))
-                || (rest.starts_with('"') && rest.ends_with('"'))
+            // len >= 2: a lone quote both starts and ends with itself, and
+            // [1..0] panicked the server (#712 audit).
+            let inner = if rest.len() >= 2
+                && ((rest.starts_with('\'') && rest.ends_with('\''))
+                    || (rest.starts_with('"') && rest.ends_with('"')))
             {
                 &rest[1..rest.len() - 1]
             } else {
@@ -2194,8 +3096,9 @@ fn parse_bash_env_script(script: &str) -> (Vec<String>, Vec<(String, String)>, S
                 let var = assign[..eq_pos].to_string();
                 let mut val = assign[eq_pos + 1..].trim().to_string();
                 // Strip outer quotes
-                if (val.starts_with('"') && val.ends_with('"'))
-                    || (val.starts_with('\'') && val.ends_with('\''))
+                if val.len() >= 2
+                    && ((val.starts_with('"') && val.ends_with('"'))
+                        || (val.starts_with('\'') && val.ends_with('\'')))
                 {
                     val = val[1..val.len() - 1].to_string();
                 }
@@ -2538,7 +3441,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
             match t.strip_prefix("--") {
                 Some(rest) if rest.is_empty() => (None, None),
                 Some(rest) if rest.starts_with(char::is_whitespace) => {
-                    let toks = split_spawn_tokens(rest);
+                    let toks = decode_argv(rest);
                     match toks.len() {
                         0 => (None, None),
                         1 => (Some(toks.into_iter().next().unwrap()), None),
@@ -2546,16 +3449,20 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
                             // Unix launch idioms (`env VAR=v prog`, `/bin/bash
                             // -c '...'`) need the string path's Windows
                             // translation (#399); direct-exec'ing `env` would
-                            // fail outright. Shell metacharacters mean the
-                            // argv was really a flattened shell string (the
-                            // respawn wire path loses quotes), so those keep
-                            // shell semantics too.
+                            // fail outright.
+                            //
+                            // Nothing else leaves the argv: tmux execvp's it
+                            // whatever its words hold (spawn.c). A `&`, `(`,
+                            // `$` or backtick in a program path or an argument
+                            // used to send the whole command to `<shell>
+                            // -Command` as one flattened string, where the
+                            // pane died or ran under pwsh (#794). That guard
+                            // stood in for a wire format that lost quotes;
+                            // every route now carries the words intact.
                             let tail = rest.trim();
-                            let needs_shell = tail.chars().any(|c| matches!(c,
-                                '&' | '|' | '<' | '>' | ';' | '`' | '$' | '(' | ')' | '%' | '\n' | '\r'))
-                                || detect_bash_c_wrapper(tail).is_some()
-                                || detect_env_prefix_command(tail).is_some();
-                            if needs_shell {
+                            if detect_bash_c_wrapper(tail).is_some()
+                                || detect_env_prefix_command(tail).is_some()
+                            {
                                 (Some(tail.to_string()), None)
                             } else {
                                 (None, Some(toks))
@@ -2583,38 +3490,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     }
     #[cfg(windows)]
     if let Some(tokens) = raw_argv {
-        // `-- cat -` spells the tmux blocker idiom too (#580).
-        if tokens.len() == 2 && tokens[0] == "cat" && tokens[1] == "-" {
-            return build_command(Some("cat"), env_shim, allow_predictions);
-        }
-        // CreateProcess resolves bare names (cmd.exe, ping) via its own
-        // search path and auto-wraps .bat/.cmd; normalize unix-style
-        // forward slashes like the direct-spawn path does.
-        let prog = tokens[0].replace('/', "\\");
-        let mut builder = CommandBuilder::new(&prog);
-        if let Some(ref dir) = cwd { builder.cwd(dir); }
-        apply_bare_env_if_set(&mut builder);
-        builder.env("TERM", "xterm-256color");
-        builder.env("COLORTERM", "truecolor");
-        builder.env("PSMUX_SESSION", "1");
-        let prog_args: Vec<String> = tokens[1..].to_vec();
-        builder.args(&prog_args);
-        // #495 follow-up, same as the direct-spawn path: an interactive
-        // PowerShell needs psrl_init or #{pane_current_path} freezes.
-        if is_powershell_program(&prog) && powershell_args_interactive(&prog_args) {
-            let has_noprofile = prog_args.iter()
-                .any(|a| a.eq_ignore_ascii_case("-NoProfile"));
-            let psrl_init = if has_noprofile {
-                build_psrl_init_noprofile(env_shim)
-            } else {
-                build_psrl_init(env_shim, allow_predictions)
-            };
-            if !has_noprofile {
-                builder.args(["-NoProfile"]);
-            }
-            builder.args(["-NoLogo", "-NoExit", "-Command", &psrl_init]);
-        }
-        return builder;
+        return build_argv_command(&tokens, env_shim, allow_predictions);
     }
     if let Some(cmd) = command {
         // On Windows, detect `/bin/bash -c '...'` wrappers used by tools like
@@ -2933,32 +3809,165 @@ pub fn build_raw_command(raw_args: &[String]) -> CommandBuilder {
     if raw_args.is_empty() {
         return build_command(None, true, false);
     }
-    // tmux blocker idiom (issue #580): `new-session -- cat` is how Claude
-    // Code's teammate backend creates its root placeholder session. The
-    // shell-wrapped paths substitute a stdin-draining blocker in
-    // build_command, but this direct-exec path handed the literal `cat` to
-    // CreateProcessW, which fails the whole new-session. Route the idiom
-    // through build_command so it gets the same blocker.
+    build_argv_command(raw_args, true, false)
+}
+
+/// The variable a batch script's command line rides in to cmd.exe (#794).
+#[cfg(windows)]
+pub const BATCH_LINE_ENV: &str = "PSMUX_BATCH_LINE";
+
+/// Spawn an explicit argument vector, the `-- prog args` form, as tmux does:
+/// straight to the program (spawn.c execvp), never through a shell, whatever
+/// the words hold (#582, #794). Every route that carries an argv ends here:
+/// new-session's raw argv, and the `--` form new-window, split-window,
+/// respawn-pane, respawn-window, new-pane and display-popup hand to
+/// `build_command`.
+///
+/// Each word reaches the program as one argument: portable-pty quotes it for
+/// CreateProcess by the CommandLineToArgvW rules (ArgvQuote: backslashes
+/// doubled before a quote and at the end of a quoted word, `"` escaped).
+///
+/// A `.bat` or `.cmd` script cannot be started that way safely: CreateProcess
+/// hands it to cmd.exe, which reads its command line with cmd's own syntax, so
+/// an `&` or `|` in an argument would run as a command (the BatBadBut class).
+/// Such a script gets a command line written for cmd (see
+/// [`batch_command_line`]) and cmd.exe is started to run it.
+pub fn build_argv_command(tokens: &[String], env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    // tmux blocker idiom (issue #580): `-- cat` / `-- cat -` is how Claude
+    // Code's teammate backend creates its placeholder panes. A literal `cat`
+    // fails CreateProcessW, so it gets the stdin-draining blocker that the
+    // string route substitutes.
     #[cfg(windows)]
     {
-        let joined = raw_args.join(" ");
-        if matches!(joined.trim(), "cat" | "cat -") {
-            return build_command(Some("cat"), true, false);
+        let blocker = match tokens {
+            [only] => only == "cat",
+            [first, second] => first == "cat" && second == "-",
+            _ => false,
+        };
+        if blocker {
+            return build_command(Some("cat"), env_shim, allow_predictions);
         }
     }
-    let program = &raw_args[0];
-    let mut builder = CommandBuilder::new(program);
-    // Set CWD explicitly — portable_pty on Windows defaults to USERPROFILE
-    // (home dir) when no cwd is set on CommandBuilder.
-    if let Ok(dir) = std::env::current_dir() { builder.cwd(dir); }
+    let cwd = std::env::current_dir().ok();
+    // CreateProcess resolves bare names (cmd.exe, ping) via its own search
+    // path; normalize unix-style forward slashes in the program like the
+    // direct-spawn path does.
+    #[cfg(windows)]
+    let prog = tokens[0].replace('/', "\\");
+    #[cfg(not(windows))]
+    let prog = tokens[0].clone();
+    let prog_args: Vec<String> = tokens[1..].to_vec();
+    #[cfg(windows)]
+    if let Some(script) = batch_script_target(&prog) {
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+        let mut builder = CommandBuilder::new(&comspec);
+        if let Some(ref dir) = cwd { builder.cwd(dir); }
+        apply_bare_env_if_set(&mut builder);
+        builder.env("TERM", "xterm-256color");
+        builder.env("COLORTERM", "truecolor");
+        builder.env("PSMUX_SESSION", "1");
+        // cmd.exe expands `%PSMUX_BATCH_LINE%` once and then parses the
+        // result, which is the line batch_command_line wrote for it; the
+        // expanded text is not expanded again, so a `%` in an argument stays
+        // literal. Written as an argument that needs no quoting, it reaches
+        // cmd's /c untouched by CreateProcess quoting.
+        builder.env(BATCH_LINE_ENV, batch_command_line(&script, &prog_args));
+        builder.args(["/d", "/e:ON", "/v:OFF", "/c", &format!("%{}%", BATCH_LINE_ENV)]);
+        return builder;
+    }
+    let mut builder = CommandBuilder::new(&prog);
+    if let Some(ref dir) = cwd { builder.cwd(dir); }
+    apply_bare_env_if_set(&mut builder);
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
     builder.env("PSMUX_SESSION", "1");
-    if raw_args.len() > 1 {
-        let args: Vec<&str> = raw_args[1..].iter().map(|s| s.as_str()).collect();
-        builder.args(args);
+    builder.args(&prog_args);
+    // #495 follow-up, same as the direct-spawn path: an interactive
+    // PowerShell needs psrl_init or #{pane_current_path} freezes.
+    #[cfg(windows)]
+    if is_powershell_program(&prog) && powershell_args_interactive(&prog_args) {
+        let has_noprofile = prog_args.iter()
+            .any(|a| a.eq_ignore_ascii_case("-NoProfile"));
+        let psrl_init = if has_noprofile {
+            build_psrl_init_noprofile(env_shim)
+        } else {
+            build_psrl_init(env_shim, allow_predictions)
+        };
+        if !has_noprofile {
+            builder.args(["-NoProfile"]);
+        }
+        builder.args(["-NoLogo", "-NoExit", "-Command", &psrl_init]);
     }
+    #[cfg(not(windows))]
+    let _ = (env_shim, allow_predictions);
     builder
+}
+
+/// The script an argv's program names when it is a `.bat` or `.cmd` file,
+/// given by path or found on PATH (a bare `npm` is `npm.cmd`).
+#[cfg(windows)]
+fn batch_script_target(prog: &str) -> Option<String> {
+    let is_batch = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        lower.ends_with(".bat") || lower.ends_with(".cmd")
+    };
+    if is_batch(prog) {
+        return Some(prog.to_string());
+    }
+    if !prog.contains('\\') && !prog.contains('/') {
+        let resolved = cached_which(prog);
+        if resolved != prog && is_batch(&resolved) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// The command line cmd.exe runs for a batch script and its arguments, each
+/// argument reaching the script as `%1`, `%2`... with cmd's syntax kept out
+/// of it. The rules are Rust's own for `Command` on a batch file
+/// (library/std/src/sys/args/windows.rs `make_bat_command_line`): the script
+/// in quotes; an argument in quotes when it is empty, ends with `\`, or holds
+/// a space or any ASCII symbol outside `#$*+-./:?@\_`; inside quotes a `"`
+/// doubled, with the backslashes before it and before the closing quote
+/// doubled. A line break would end the line, so it becomes a space.
+#[cfg(windows)]
+pub fn batch_command_line(script: &str, args: &[String]) -> String {
+    const UNQUOTED: &str = r"#$*+-./:?@\_";
+    let mut line = String::new();
+    line.push('"');
+    line.push_str(&script.replace('"', ""));
+    line.push('"');
+    for arg in args {
+        let arg: String = arg.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+        line.push(' ');
+        let quote = arg.is_empty()
+            || arg.ends_with('\\')
+            || arg.chars().any(|c| {
+                (c.is_ascii() && !(c.is_ascii_alphanumeric() || UNQUOTED.contains(c))) || c.is_control()
+            });
+        if quote {
+            line.push('"');
+        }
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            if c == '\\' {
+                backslashes += 1;
+            } else {
+                if c == '"' {
+                    line.extend(std::iter::repeat_n('\\', backslashes));
+                    line.push('"');
+                }
+                backslashes = 0;
+            }
+            line.push(c);
+        }
+        if quote {
+            line.extend(std::iter::repeat_n('\\', backslashes));
+            line.push('"');
+        }
+    }
+    line
 }
 
 /// Spawn a dedicated PTY reader thread that processes output and updates the
@@ -3004,6 +4013,136 @@ fn scan_rmcup(data: &[u8]) -> bool {
     data.windows(RMCUP.len()).any(|w| w == RMCUP)
 }
 
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+/// The shared head of `ESC[?2026h` and `ESC[?2026l`.
+const SYNC_MARKER_HEAD: &[u8] = b"\x1b[?2026";
+/// tmux gives up on an unterminated synchronized update after one second
+/// (screen-write.c, screen_write_start_sync).
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on what one unterminated update may hold back.
+const SYNC_MAX_HELD: usize = 4 * 1024 * 1024;
+
+/// Next `ESC[?2026h` (true) or `ESC[?2026l` (false) at or after `from`.
+/// One ESC search per escape sequence, so a batch without any is one pass.
+fn find_sync_marker(data: &[u8], from: usize) -> Option<(usize, bool)> {
+    let n = SYNC_BEGIN.len();
+    let mut i = from;
+    while i + n <= data.len() {
+        let p = i + data[i..].iter().position(|&c| c == 0x1b)?;
+        if p + n > data.len() { return None; }
+        if &data[p..p + n - 1] == SYNC_MARKER_HEAD {
+            match data[p + n - 1] {
+                b'h' => return Some((p, true)),
+                b'l' => return Some((p, false)),
+                _ => {}
+            }
+        }
+        i = p + 1;
+    }
+    None
+}
+
+/// Synchronized output (DECSET 2026).  Once a program sends `ESC[?2026h`,
+/// its output is held back until `ESC[?2026l` arrives or `SYNC_TIMEOUT`
+/// expires, then released to the parser in one batch.  Without this the
+/// render path can snapshot a half-drawn frame, which shows up as a flashing
+/// cursor and torn redraws while a TUI such as Claude Code repaints.
+///
+/// tmux keeps parsing and defers only its redraw to the outer terminal
+/// (screen-write.c, MODE_SYNC).  A psmux client renders a full snapshot of
+/// the parser, so holding the bytes is how the same frame atomicity is had
+/// here.  The one thing that would otherwise change, a query inside the
+/// update waiting a whole second for its reply, is handled by `feed`'s
+/// `flush`.
+///
+/// A begin marker split across two reads is not detected (that frame is
+/// simply not held); an end marker split across reads is, because each new
+/// batch is scanned together with the last few held bytes.  Only new bytes
+/// are scanned, so a flood inside an open update stays linear.
+pub(crate) struct SyncGate {
+    held: Vec<u8>,
+    /// An update is open: everything from `held[0]` on is held.  `held` can
+    /// be empty while open, after a query forced a release.
+    open: bool,
+    since: Instant,
+}
+
+impl SyncGate {
+    pub(crate) fn new() -> Self {
+        Self { held: Vec::new(), open: false, since: Instant::now() }
+    }
+
+    /// Whether a synchronized update is in progress (DECRQM 2026 answers 1).
+    pub(crate) fn is_open(&self) -> bool { self.open }
+
+    /// Time left before the open update must be released; `None` when none is open.
+    pub(crate) fn time_left(&self, now: Instant) -> Option<Duration> {
+        if !self.open { return None; }
+        Some(SYNC_TIMEOUT.saturating_sub(now.saturating_duration_since(self.since)))
+    }
+
+    /// Everything still held, for a pane that is going away.
+    pub(crate) fn take_all(&mut self) -> Vec<u8> {
+        self.open = false;
+        std::mem::take(&mut self.held)
+    }
+
+    /// Takes a new batch, returns the bytes the parser should process now.
+    ///
+    /// `flush` releases everything at once but leaves the update open: the
+    /// batch carries a query (DA, DSR, CPR, DECRQM) the program is blocked
+    /// on, and it will not send `ESC[?2026l` before it has the reply.  tmux
+    /// answers such a query straight away because it never stops parsing.
+    pub(crate) fn feed(&mut self, bytes: Vec<u8>, now: Instant, flush: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.open && now.saturating_duration_since(self.since) >= SYNC_TIMEOUT {
+            self.open = false;
+            out = std::mem::take(&mut self.held);
+        }
+        if !self.open && find_sync_marker(&bytes, 0).is_none() {
+            if out.is_empty() { return bytes; }
+            out.extend_from_slice(&bytes);
+            return out;
+        }
+        let (mut data, scan_from) = if self.held.is_empty() {
+            (bytes, 0)
+        } else {
+            let from = self.held.len().saturating_sub(SYNC_BEGIN.len() - 1);
+            let mut d = std::mem::take(&mut self.held);
+            d.extend_from_slice(&bytes);
+            (d, from)
+        };
+        let mut open_at = if self.open { Some(0) } else { None };
+        let mut i = scan_from;
+        while let Some((p, begin)) = find_sync_marker(&data, i) {
+            if begin {
+                if open_at.is_none() {
+                    open_at = Some(p);
+                    self.since = now;
+                }
+            } else {
+                open_at = None;
+            }
+            i = p + SYNC_BEGIN.len();
+        }
+        self.open = match open_at {
+            Some(_) if flush => true,
+            Some(at) if data.len() - at <= SYNC_MAX_HELD => {
+                // Keep the buffer itself. `split_off(0)` would hand it back
+                // but allocate an empty one of the same capacity in its place,
+                // so every batch of an open update paid for a block as large
+                // as everything already held: quadratic in the flood.
+                self.held = if at == 0 { std::mem::take(&mut data) } else { data.split_off(at) };
+                true
+            }
+            _ => false,
+        };
+        if out.is_empty() { return data; }
+        out.extend_from_slice(&data);
+        out
+    }
+}
+
 /// Returns true if `data` contains a Cursor Position Request (ESC[6n).
 /// ConPTY children (e.g. pwsh) emit this at startup and after session events
 /// such as lock/unlock.  The host must respond with ESC[row;colR or the
@@ -3031,94 +4170,6 @@ pub fn xtversion_reply() -> String {
     format!("\x1bP>|{} {}\x1b\\", name.trim(), crate::types::VERSION)
 }
 
-/// Returns true if `data` contains an XTVERSION query that deserves a reply.
-///
-/// The query is `CSI > Ps q`, and xterm only treats `Ps` of 0 (or an omitted
-/// `Ps`) as "report your version"; other values are cursor-style requests that
-/// must stay unanswered.  tmux applies the same rule -- `input_get(ictx, 0, 0,
-/// 0)` defaults an absent parameter to 0 and replies only for 0.
-///
-/// ConPTY answers DA1, DA2, DSR and DECRQM itself and never forwards them, but
-/// it does not know XTVERSION, so the query arrives in the pane's output stream
-/// verbatim and psmux is the only thing that can answer it.
-///
-/// Only matches whose final `q` lands at offset >= `min_end` count, so the
-/// boundary rescan below can ignore a query it already reported last batch.
-fn scan_xtversion_query_from(data: &[u8], min_end: usize) -> bool {
-    if !data.contains(&0x1b) { return false; }
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] != 0x1b || data[i + 1] != b'[' || data[i + 2] != b'>' {
-            i += 1;
-            continue;
-        }
-        let params_start = i + 3;
-        let mut j = params_start;
-        while j < data.len() && (data[j].is_ascii_digit() || data[j] == b';') {
-            j += 1;
-        }
-        if j < data.len() && data[j] == b'q' && j >= min_end {
-            let params = &data[params_start..j];
-            let first = match params.iter().position(|&c| c == b';') {
-                Some(p) => &params[..p],
-                None => params,
-            };
-            if first.is_empty() || first.iter().all(|&c| c == b'0') {
-                return true;
-            }
-        }
-        i = params_start;
-    }
-    false
-}
-
-/// `scan_xtversion_query_from` over a whole batch.
-fn scan_xtversion_query(data: &[u8]) -> bool {
-    scan_xtversion_query_from(data, 0)
-}
-
-/// Detects an XTVERSION query split across two reads, the same way
-/// `CprScanner` does for ESC[6n.  The reader thread hands the scanner whatever
-/// one `read()` returned, so a query that straddles the boundary would
-/// otherwise go unanswered and the asking program would sit through its whole
-/// timeout.
-struct XtversionScanner {
-    tail: Vec<u8>,
-}
-
-impl XtversionScanner {
-    /// One less than the longest query worth carrying: `ESC [ > 0 q` is five
-    /// bytes, and a few more cover a parameter list such as `ESC [ > 0 ; 0 q`.
-    const KEEP: usize = 15;
-
-    fn new() -> Self {
-        Self { tail: Vec::with_capacity(Self::KEEP) }
-    }
-
-    fn scan(&mut self, batch: &[u8]) -> bool {
-        let mut hit = scan_xtversion_query(batch);
-        if !hit && !self.tail.is_empty() {
-            let mut boundary = self.tail.clone();
-            let tail_len = boundary.len();
-            boundary.extend_from_slice(&batch[..batch.len().min(Self::KEEP)]);
-            // Only a query whose final `q` lands in the new batch is new; one
-            // sitting entirely in the carried tail was answered last batch, and
-            // answering it twice would hand the asking program a second reply
-            // it never asked for.
-            hit = scan_xtversion_query_from(&boundary, tail_len);
-        }
-        if batch.len() >= Self::KEEP {
-            self.tail.clear();
-            self.tail.extend_from_slice(&batch[batch.len() - Self::KEEP..]);
-        } else {
-            self.tail.extend_from_slice(batch);
-            let excess = self.tail.len().saturating_sub(Self::KEEP);
-            self.tail.drain(..excess);
-        }
-        hit
-    }
-}
-
 // ─── Issue #597: DA1, DA2, DSR and DECRQM, answered by psmux like tmux ───
 //
 // The inbox Windows console host answers these four itself and never forwards
@@ -3142,7 +4193,10 @@ impl XtversionScanner {
 // parity rather than invention.  Citations, tmux next-3.8 `input.c` in
 // C:\Users\godwin\Documents\workspace\tmux:
 //
-//   input.c:1581-1595  INPUT_CSI_DA        -> input_reply(ictx, 1, "\033[?1;2c")
+//   input.c:1581-1595  INPUT_CSI_DA        -> input_reply(ictx, 1, "\033[?1;2c"),
+//                                             "\033[?1;2;4c" when built with
+//                                             sixel (ENABLE_SIXEL, 1587-1590
+//                                             in tmux 3.8), which psmux is
 //   input.c:1597-1608  INPUT_CSI_DA_TWO    -> input_reply(ictx, 1, "\033[>84;0;0c")
 //   input.c:1722-1737  INPUT_CSI_DSR       -> "\033[0n" for 5,
 //                                             "\033[%u;%uR" for 6
@@ -3157,23 +4211,11 @@ impl XtversionScanner {
 // `CSI 6 n` is answered by the CPR responder (`CprScanner` plus
 // `helpers::drain_cpr_pending`, which reports the pane's real cursor), and
 // `CSI ? 996 n` is answered by the colour path.  Answering either a second
-// time here would hand the asking program a duplicate reply, so the scanner
-// deliberately skips both.
+// time here would hand the asking program a duplicate reply, so ordered
+// query capture deliberately skips both.
 
 /// A device query psmux answers itself when the console host forwards it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeviceQuery {
-    /// `CSI c` or `CSI 0 c` — primary device attributes.
-    Da1,
-    /// `CSI > c` or `CSI > 0 c` — secondary device attributes.
-    Da2,
-    /// `CSI 5 n` — device status report ("are you ok").
-    DsrStatus,
-    /// `CSI ? Ps $ p` — DECRQM for a private (DEC) mode.
-    DecrqmPrivate(u16),
-    /// `CSI Ps $ p` — DECRQM for an ANSI mode.
-    DecrqmAnsi(u16),
-}
+pub(crate) use vt100::TerminalQuery as DeviceQuery;
 
 /// The pane screen state a DECRQM answer depends on.
 ///
@@ -3191,6 +4233,11 @@ pub(crate) struct DecrqmState {
     pub mouse_all: bool,
     pub mouse_utf8: bool,
     pub mouse_sgr: bool,
+    /// A synchronized update (DECSET 2026) is open in the pane's `SyncGate`.
+    pub synchronized_output: bool,
+    /// The pane's size in cells, for the XTWINOPS size reports (issue #841).
+    pub rows: u16,
+    pub cols: u16,
 }
 
 impl DecrqmState {
@@ -3205,6 +4252,9 @@ impl DecrqmState {
             mouse_all: s.mouse_all_flag(),
             mouse_utf8: s.mouse_utf8_flag(),
             mouse_sgr: s.mouse_sgr_flag(),
+            synchronized_output: false,
+            rows: s.size().0,
+            cols: s.size().1,
         }
     }
 }
@@ -3224,13 +4274,14 @@ fn decrqm_private_value(mode: u16, st: &DecrqmState) -> u8 {
         1005 => onoff(st.mouse_utf8),
         1006 => onoff(st.mouse_sgr),
         2004 => onoff(st.bracketed_paste),
-        // 2026 (synchronized output) is deliberately 0, not 2.  tmux answers 2
-        // because tmux implements MODE_SYNC; psmux's vt100 has no synchronized
-        // output, so claiming the mode exists would invite programs to bracket
-        // every frame with a sequence psmux drops on the floor.  0 is also
-        // byte for byte what the inbox console host answers on 26200
-        // (measured: `ESC[?2026;0$y`), so a pane sees the same reply whichever
-        // console host is under it.  The same reasoning covers 2031.
+        // 2026 (synchronized output) answers like tmux (input.c, case 2026:
+        // MODE_SYNC ? 1 : 2).  The parser thread holds a pane's output
+        // between `ESC[?2026h` and `ESC[?2026l` (see `SyncGate`), so this is
+        // 1 while an update is open and 2 otherwise.  Only a console host
+        // that forwards the query (OpenConsole via PSMUX_CONPTY_DIR) lets
+        // psmux answer it; the inbox host on 26200 answers 0 itself and
+        // swallows the query.  2031 stays 0.
+        2026 => onoff(st.synchronized_output),
         _ => 0,
     }
 }
@@ -3239,11 +4290,16 @@ fn decrqm_private_value(mode: u16, st: &DecrqmState) -> u8 {
 /// input.c:1637-1649), so every mode reports 0, "not recognised".
 fn decrqm_ansi_value(_mode: u16) -> u8 { 0 }
 
-/// The exact bytes tmux would send for `q`.  Empty when the query draws no
-/// reply, which is tmux's `if (m > 0)` guard on both DECRQM arms.
+/// Fixed OSC 7501 capability reply or tmux-compatible device reply.
+/// Empty for a zero-mode DECRQM, matching tmux's `if (m > 0)` guard.
 pub(crate) fn device_reply(q: DeviceQuery, st: &DecrqmState) -> String {
     match q {
-        DeviceQuery::Da1 => "\x1b[?1;2c".to_string(),
+        DeviceQuery::ProgramStatus => vt100::PROGRAM_STATUS_REPLY.to_string(),
+        // tmux built with sixel lists it (input.c:1587-1590 in tmux 3.8). The
+        // answer reaches a pane only through an OpenConsole, which is also
+        // the only host that passes a pane's sixel on to psmux, and programs
+        // such as yazi pick sixel over text only when it is listed.
+        DeviceQuery::Da1 => "\x1b[?1;2;4c".to_string(),
         DeviceQuery::Da2 => "\x1b[>84;0;0c".to_string(),
         DeviceQuery::DsrStatus => "\x1b[0n".to_string(),
         DeviceQuery::DecrqmPrivate(m) if m > 0 => {
@@ -3252,150 +4308,222 @@ pub(crate) fn device_reply(q: DeviceQuery, st: &DecrqmState) -> String {
         DeviceQuery::DecrqmAnsi(m) if m > 0 => {
             format!("\x1b[{};{}$y", m, decrqm_ansi_value(m))
         }
+        DeviceQuery::WindowReport(op) => window_report(op, st.rows, st.cols),
         _ => String::new(),
     }
 }
 
-/// The first parameter of a CSI parameter list, `None` when it is absent.
-/// xterm and tmux both default an absent parameter to 0.
-fn csi_first_param(params: &[u8]) -> Option<u16> {
-    let first = match params.iter().position(|&c| c == b';') {
-        Some(p) => &params[..p],
-        None => params,
-    };
-    if first.is_empty() { return None; }
-    let mut v: u32 = 0;
-    for &c in first {
-        if !c.is_ascii_digit() { return None; }
-        v = v * 10 + u32::from(c - b'0');
-        if v > u32::from(u16::MAX) { return None; }
-    }
-    u16::try_from(v).ok()
-}
-
-/// Collect every device query in `data` that starts before `max_start` and
-/// ends past `min_end`, in the order they appear.
+/// Issue #841: the XTWINOPS size reports, in the form tmux's
+/// `input_csi_dispatch_winops` (input.c:2163-2186 in tmux 3.8) writes them.
 ///
-/// The two cuts are what let the boundary rescan below report exactly the
-/// queries that straddle a batch boundary: one that ended in the previous
-/// batch was answered then, and one that fits entirely inside the new batch
-/// was already collected by the batch pass, so the boundary pass asks for
-/// "started in the tail, finished in the batch" and nothing else.
-fn scan_device_queries_window(
-    data: &[u8],
-    min_end: usize,
-    max_start: usize,
-    out: &mut Vec<DeviceQuery>,
-) {
-    if !data.contains(&0x1b) { return; }
-    let mut i = 0;
-    while i + 2 < data.len() {
-        if data[i] != 0x1b || data[i + 1] != b'[' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 2;
-        let private = if matches!(data[j], b'?' | b'>' | b'<' | b'=') {
-            let m = data[j];
-            j += 1;
-            Some(m)
-        } else {
-            None
-        };
-        let params_start = j;
-        while j < data.len() && (data[j].is_ascii_digit() || data[j] == b';') {
-            j += 1;
-        }
-        let params = &data[params_start..j];
-        // One intermediate byte is all these queries use: `$` in DECRQM.
-        let intermediate = if j < data.len() && (0x20..=0x2f).contains(&data[j]) {
-            let b = data[j];
-            j += 1;
-            Some(b)
-        } else {
-            None
-        };
-        if j >= data.len() {
-            // Truncated at the edge of the batch: everything from here on is
-            // parameter bytes, so there is no later ESC to find.
-            return;
-        }
-        let end = j + 1;
-        if end > min_end && i < max_start {
-            let first = csi_first_param(params);
-            match (data[j], private, intermediate) {
-                // DA1 / DA2.  A non-zero parameter is not a request to report,
-                // so it stays unanswered, exactly as tmux's
-                // `input_get(ictx, 0, 0, 0)` switch does.
-                (b'c', None, None) if matches!(first, None | Some(0)) => out.push(DeviceQuery::Da1),
-                (b'c', Some(b'>'), None) if matches!(first, None | Some(0)) => {
-                    out.push(DeviceQuery::Da2)
-                }
-                // DSR.  5 is ours; 6 belongs to the CPR responder, which knows
-                // the cursor, and answering it here as well would double up.
-                (b'n', None, None) if first == Some(5) => out.push(DeviceQuery::DsrStatus),
-                // DECRQM.  `CSI ? 996 n` is the colour path's, not this one,
-                // and it is an `n` with a `?`, so it never reaches here anyway.
-                (b'p', Some(b'?'), Some(b'$')) => {
-                    if let Some(m) = first { out.push(DeviceQuery::DecrqmPrivate(m)); }
-                }
-                (b'p', None, Some(b'$')) => {
-                    if let Some(m) = first { out.push(DeviceQuery::DecrqmAnsi(m)); }
-                }
-                _ => {}
-            }
-        }
-        i = params_start;
+/// The cell is the one the pane lays sixel images out in,
+/// `vt100::image::DEFAULT_CELL_PX`, 10 by 20 pixels as the pane's
+/// OpenConsole lays them out.  tmux answers with the cell it parses images
+/// in too (`w->xpixel`, input.c:2654), so a program that sizes an image from
+/// this answer gets the cells it expects.
+///
+/// For tmux nested in a pane the one that matters is `CSI 14 t`.  tmux 3.8
+/// sends `CSI 18 t CSI 14 t` to its outer terminal whenever the tty reports
+/// no pixel size (tty.c:146-150, always the case for a pty under WSL) and
+/// keeps `TTY_WINSIZEQUERY` set until the `CSI 4 ; h ; w t` answer arrives
+/// (tty-keys.c:732).  While that flag is
+/// set every lone Escape is held for 500 ms whatever `escape-time` says
+/// (tty-keys.c:980-987).  The inbox console host answers `CSI 18 t` itself
+/// but forwards `CSI 14 t` to psmux, so with nobody answering it, tmux nested
+/// in a psmux pane delivered every Escape half a second late, forever.
+///
+/// The text area reports `CSI 18 t` and `CSI 19 t` are answered with the
+/// pane's rows and columns, as tmux does.  They reach psmux only when the
+/// host leaves them unanswered: the inbox console host answers them itself
+/// and does not forward them, but an OpenConsole forwards them with no
+/// answer.  chafa asks `CSI 18 t` before `CSI 14 t` and, with no answer,
+/// sizes its image for 80 by 24 cells, so in a smaller pane the image ran
+/// past the pane's edges.
+fn window_report(op: u16, rows: u16, cols: u16) -> String {
+    let (rows, cols) = (u32::from(rows), u32::from(cols));
+    let (xpixel, ypixel) = vt100::image::DEFAULT_CELL_PX;
+    match op {
+        14 => format!("\x1b[4;{};{}t", rows * ypixel, cols * xpixel),
+        15 => format!("\x1b[5;{};{}t", rows * ypixel, cols * xpixel),
+        16 => format!("\x1b[6;{};{}t", ypixel, xpixel),
+        18 => format!("\x1b[8;{};{}t", rows, cols),
+        19 => format!("\x1b[9;{};{}t", rows, cols),
+        _ => String::new(),
     }
 }
 
-/// `scan_device_queries_window` over a whole batch.
-#[cfg(test)]
-pub(crate) fn scan_device_queries(data: &[u8]) -> Vec<DeviceQuery> {
-    let mut out = Vec::new();
-    scan_device_queries_window(data, 0, usize::MAX, &mut out);
+/// The sixteen ANSI colours of a pane's own palette (OSC 4, issue #685).
+fn palette16(screen: &vt100::Screen) -> [Option<(u8, u8, u8)>; 16] {
+    let mut entries: [Option<(u8, u8, u8)>; 16] = [None; 16];
+    for (i, slot) in entries.iter_mut().enumerate() {
+        *slot = screen.palette_entry(u8::try_from(i).unwrap_or(0));
+    }
+    entries
+}
+
+/// Where a reply goes when it cannot be injected into the child's console:
+/// the way it went before every reply was injected in query order, so a
+/// failed injection loses nothing it did not lose before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyFallback {
+    /// Down the pane's PTY input, written by the server loop
+    /// (`types::push_device_reply`).  A CSI reply arrives intact that way.
+    Pipe,
+    /// To the server loop's colour path (issue #473) as this
+    /// `color_query_pending` bit, which writes the scheme reply down the PTY
+    /// and tries the OSC replies again.
+    Colour(u32),
+    /// Nothing else carries it, so it is logged as lost: a DCS written to a
+    /// pane's input pipe arrives as a bare ESC with its body eaten (#597).
+    Lost(&'static str),
+}
+
+/// One reply to one query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaneReply {
+    pub text: String,
+    pub fallback: ReplyFallback,
+    /// The console host asked, not the child, so the reply goes down the
+    /// PTY and never into the child's console.  The console host is the
+    /// conhost or OpenConsole between psmux and the child, not the outer
+    /// terminal that `HostColors` describes.
+    pub console_host: bool,
+}
+
+/// The replies to one batch's queries, one per query in the order they were
+/// asked, the way tmux answers each query as its parser meets it
+/// (`input_reply`, input.c:1176-1193 in tmux 3.8).  `colours` are the outer
+/// terminal's, as its client reported them; a palette query carries the
+/// pane's own entry as it stood at the query, which wins (issue #685).
+///
+/// The first DA1 a pane sees is the console host's own, and
+/// `console_host_da1_open` says it is still to come.  OpenConsole opens every
+/// pane by writing `ESC[1t ESC[c` and parks the child in its console connect
+/// until the DA1 answer arrives on the input pipe, so that answer has to go
+/// down the PTY; trying the child's console first never succeeded, as the
+/// injection is refused (the console is not reading VT input yet) or the
+/// attach fails, and only put the answer off.  The child cannot ask anything
+/// before it is connected, so its own DA1 is never the first one, and the
+/// inbox console host answers a program's DA1 itself and never passes one on.
+///
+/// The one reply nobody asked for is the Copilot CLI colour burst's (issue
+/// #473): it asks `?996n`, OSC 10, OSC 11 and OSC 4 for 0 to 15 together and
+/// waits for all of them, but the inbox console host drops the OSC 10 and 11
+/// queries.  So when index 0 is asked and the batch did not ask for the
+/// foreground or the background itself, that reply goes in just before the
+/// index 0 one, where the burst asked for it.
+pub(crate) fn pane_replies(
+    queries: &[DeviceQuery],
+    st: &DecrqmState,
+    colours: &crate::types::HostColors,
+    console_host_da1_open: &mut bool,
+) -> Vec<PaneReply> {
+    use crate::server::helpers::{background_reply, foreground_reply, palette_reply, scheme_reply};
+    use crate::types::{COLOR_QUERY_BG, COLOR_QUERY_FG, COLOR_QUERY_SCHEME};
+    let colour = |text: Option<String>, bit: u32| {
+        text.map(|text| PaneReply { text, fallback: ReplyFallback::Colour(bit), console_host: false })
+    };
+    let fg = || colour(foreground_reply(colours), COLOR_QUERY_FG);
+    let bg = || colour(background_reply(colours), COLOR_QUERY_BG);
+    let mut burst = !queries.contains(&DeviceQuery::ForegroundColour)
+        || !queries.contains(&DeviceQuery::BackgroundColour);
+    let mut out = Vec::with_capacity(queries.len());
+    for &q in queries {
+        let reply = match q {
+            DeviceQuery::Xtversion => Some(PaneReply {
+                text: xtversion_reply(),
+                fallback: ReplyFallback::Lost("XTVERSION"),
+                console_host: false,
+            }),
+            DeviceQuery::ColourScheme => colour(Some(scheme_reply(colours)), COLOR_QUERY_SCHEME),
+            DeviceQuery::ForegroundColour => fg(),
+            DeviceQuery::BackgroundColour => bg(),
+            DeviceQuery::PaletteColour { index, own } => {
+                let i = usize::from(index);
+                if i == 0 && burst {
+                    burst = false;
+                    if !queries.contains(&DeviceQuery::ForegroundColour) { out.extend(fg()); }
+                    if !queries.contains(&DeviceQuery::BackgroundColour) { out.extend(bg()); }
+                }
+                colour(palette_reply(i, colours, own), 1 << i)
+            }
+            _ => {
+                let console_host = q == DeviceQuery::Da1 && std::mem::take(console_host_da1_open);
+                Some(device_reply(q, st))
+                    .filter(|text| !text.is_empty())
+                    .map(|text| PaneReply { text, fallback: ReplyFallback::Pipe, console_host })
+            }
+        };
+        out.extend(reply);
+    }
     out
 }
 
-/// Detects device queries split across two reads, the same way `CprScanner`
-/// does for ESC[6n.  Without it a `ESC[` that ends one batch and a `c` that
-/// starts the next would leave the asking program, or the console host itself,
-/// waiting out its whole timeout.
-pub(crate) struct DeviceQueryScanner {
-    tail: Vec<u8>,
+/// Deliver one batch's replies: the child's with one injection, in order,
+/// and the console host's down the PTY.  When the injection fails, or there
+/// is no child pid to inject into, each of the child's replies goes its
+/// `ReplyFallback` way, the PTY ones in order with the console host's.
+/// Returns true when anything was left for the server loop to write, so the
+/// caller wakes it again.
+fn deliver_replies(
+    pane_id: usize,
+    child_pid: Option<u32>,
+    replies: &[PaneReply],
+    color_query_pending: &std::sync::atomic::AtomicU32,
+) -> bool {
+    let text: String = replies.iter().filter(|r| !r.console_host).map(|r| r.text.as_str()).collect();
+    let delivered = !text.is_empty() && match child_pid {
+        Some(pid) => crate::platform::mouse_inject::send_vt_reply(pid, &text),
+        None => false,
+    };
+    let mut pipe: Vec<u8> = Vec::new();
+    let mut bits: u32 = 0;
+    for r in replies {
+        if r.console_host {
+            pipe.extend_from_slice(r.text.as_bytes());
+            continue;
+        }
+        if delivered { continue; }
+        match r.fallback {
+            ReplyFallback::Pipe => pipe.extend_from_slice(r.text.as_bytes()),
+            ReplyFallback::Colour(bit) => bits |= bit,
+            ReplyFallback::Lost(kind) => {
+                crate::platform::mouse_inject::log_lost_reply(child_pid, kind, r.text.len());
+            }
+        }
+    }
+    let queued = !pipe.is_empty() || bits != 0;
+    crate::types::push_device_reply(pane_id, pipe);
+    if bits != 0 {
+        color_query_pending.fetch_or(bits, Ordering::AcqRel);
+        crate::types::COLOR_QUERY_PENDING.store(true, Ordering::Release);
+    }
+    queued
 }
 
-impl DeviceQueryScanner {
-    /// One less than the longest query worth carrying.  `ESC [ ? 1 0 0 6 $ p`
-    /// is nine bytes and a longer mode number only costs a couple more.
-    const KEEP: usize = 15;
+// Test adapter exercises the same query capture used by the parser thread.
+#[cfg(test)]
+pub(crate) fn scan_device_queries(data: &[u8]) -> Vec<DeviceQuery> {
+    DeviceQueryScanner::new().scan(data)
+}
 
+#[cfg(test)]
+pub(crate) struct DeviceQueryScanner {
+    parser: vt100::Parser,
+}
+
+#[cfg(test)]
+impl DeviceQueryScanner {
     pub(crate) fn new() -> Self {
-        Self { tail: Vec::with_capacity(Self::KEEP) }
+        let mut parser = vt100::Parser::default();
+        parser.screen_mut().capture_queries(true);
+        parser.screen_mut().set_program_status_enabled(true);
+        Self { parser }
     }
 
     pub(crate) fn scan(&mut self, batch: &[u8]) -> Vec<DeviceQuery> {
-        let mut out = Vec::new();
-        if !self.tail.is_empty() {
-            let mut boundary = self.tail.clone();
-            let tail_len = boundary.len();
-            boundary.extend_from_slice(&batch[..batch.len().min(Self::KEEP)]);
-            // Started in the carried tail, finished in this batch.  Anything
-            // that ended in the tail was answered last batch, and anything
-            // that starts in the batch is the batch pass's to find, so the two
-            // passes partition the queries instead of overlapping.
-            scan_device_queries_window(&boundary, tail_len, tail_len, &mut out);
-        }
-        scan_device_queries_window(batch, 0, usize::MAX, &mut out);
-        if batch.len() >= Self::KEEP {
-            self.tail.clear();
-            self.tail.extend_from_slice(&batch[batch.len() - Self::KEEP..]);
-        } else {
-            self.tail.extend_from_slice(batch);
-            let excess = self.tail.len().saturating_sub(Self::KEEP);
-            self.tail.drain(..excess);
-        }
-        out
+        self.parser.process(batch);
+        self.parser.screen_mut().take_queries()
     }
 }
 
@@ -3444,101 +4572,6 @@ impl CprScanner {
             self.tail.drain(..excess);
         }
         hit
-    }
-}
-
-/// Issue #473: scan a byte region for terminal color queries emitted by the
-/// pane's child and return the matching `color_query_pending` bitmask.
-/// Recognized queries (all observed passing through ConPTY's output pipe):
-///   OSC 4;<i>;?  → bit i (0-15)      palette entry query
-///   OSC 10;?     → COLOR_QUERY_FG    foreground query
-///   OSC 11;?     → COLOR_QUERY_BG    background query
-///   CSI ?996n    → COLOR_QUERY_SCHEME light/dark query
-/// Only matches whose final byte lands at offset >= `min_end` are counted —
-/// the boundary rescan uses this so a match fully inside the carried tail
-/// (already reported last batch) is not double-counted, which would trigger
-/// a duplicate response after the first one was drained.
-fn scan_color_queries(data: &[u8], min_end: usize) -> u32 {
-    if !data.contains(&0x1b) { return 0; }
-    let mut bits: u32 = 0;
-    let mut i = 0;
-    while i < data.len() {
-        if data[i] != 0x1b { i += 1; continue; }
-        let rest = &data[i..];
-        // CSI ?996n  (light/dark scheme query)
-        const SCHEME: &[u8] = b"\x1b[?996n";
-        if rest.starts_with(SCHEME) {
-            if i + SCHEME.len() > min_end { bits |= crate::types::COLOR_QUERY_SCHEME; }
-            i += SCHEME.len();
-            continue;
-        }
-        // OSC 10;? / OSC 11;?  (fg/bg query)
-        for (pat, bit) in [(&b"\x1b]10;?"[..], crate::types::COLOR_QUERY_FG),
-                           (&b"\x1b]11;?"[..], crate::types::COLOR_QUERY_BG)] {
-            if rest.starts_with(pat) && i + pat.len() > min_end {
-                bits |= bit;
-            }
-        }
-        // OSC 4;<index>;?  (palette query)
-        const OSC4: &[u8] = b"\x1b]4;";
-        if rest.starts_with(OSC4) {
-            let mut j = OSC4.len();
-            let mut idx: u32 = 0;
-            let mut digits = 0;
-            while j < rest.len() && rest[j].is_ascii_digit() && digits < 3 {
-                idx = idx * 10 + (rest[j] - b'0') as u32;
-                j += 1;
-                digits += 1;
-            }
-            if digits > 0 && j + 1 < rest.len() && rest[j] == b';' && rest[j + 1] == b'?' {
-                if idx < 16 && i + j + 2 > min_end {
-                    bits |= 1 << idx;
-                }
-                i += j + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    bits
-}
-
-/// Cross-batch detector for color queries, same rationale as `CprScanner`:
-/// a query split across two coalesced batches is invisible to a per-batch
-/// scan.  Carries the last KEEP bytes and rescans the boundary, counting only
-/// matches that end inside the new batch.
-struct ColorQueryScanner {
-    tail: Vec<u8>,
-}
-
-impl ColorQueryScanner {
-    /// One less than the longest query (`\x1b]4;15;?` = 9 bytes).
-    const KEEP: usize = 8;
-
-    fn new() -> Self {
-        Self { tail: Vec::with_capacity(Self::KEEP) }
-    }
-
-    fn scan(&mut self, batch: &[u8]) -> u32 {
-        let mut bits = scan_color_queries(batch, 0);
-        if !self.tail.is_empty() {
-            let mut boundary = self.tail.clone();
-            let tail_len = boundary.len();
-            boundary.extend_from_slice(&batch[..batch.len().min(Self::KEEP)]);
-            // Only count matches that END past the carried tail — anything
-            // fully inside the tail was already reported last batch.  A match
-            // ends past the tail when its exclusive end exceeds tail_len.
-            bits |= scan_color_queries(&boundary, tail_len);
-        }
-        if batch.len() >= Self::KEEP {
-            self.tail.clear();
-            self.tail.extend_from_slice(&batch[batch.len() - Self::KEEP..]);
-        } else {
-            self.tail.extend_from_slice(batch);
-            let excess = self.tail.len().saturating_sub(Self::KEEP);
-            self.tail.drain(..excess);
-        }
-        bits
     }
 }
 
@@ -3619,96 +4652,31 @@ pub fn spawn_reader_thread(
         }
         let mut local = vec![0u8; 65536];
         let mut zero_reads: u32 = 0;
-        let mut color_scanner = ColorQueryScanner::new();
-        let mut xtversion_scanner = XtversionScanner::new();
         loop {
             match reader.read(&mut local) {
                 Ok(n) if n > 0 => {
                     zero_reads = 0;
                     crate::pty_trace::mark("r", pane_id, &local[..n]);
                     // Push raw bytes into staging (no parser lock involved).
+                    // Every query in them, the colour and XTVERSION ones
+                    // included, is found and answered by the parser thread,
+                    // in the order the queries were asked (`pane_replies`).
+                    // They used to be answered here, straight off the read,
+                    // while DA1, DSR and DECRQM went down the PTY from the
+                    // server loop, so the two kinds raced (issue #930); one
+                    // place answering them all costs nothing measurable, as
+                    // the time goes on the injection itself.
                     let (lock, cv) = &*staging_r;
                     if let Ok(mut buf) = lock.lock() {
                         buf.extend_from_slice(&local[..n]);
                         cv.notify_one();
                     }
-                    // Issue #556: answer terminal color queries (OSC 4/10/11,
-                    // CSI ?996n, issue #473) HERE, straight off the read,
-                    // rather than signaling the server loop.  The old
-                    // parser-thread detection + server-loop answer added
-                    // 1-8ms of coalescing plus a loop tick, landing the
-                    // reply after a startup probe's read window (closed by
-                    // ConPTY's own DA1 auto-answer) — yazi then re-parsed
-                    // the late reply as an interactive `shell` action.  The
-                    // scan is one `memchr` for ESC when no query is present.
-                    let color_query_bits = color_scanner.scan(&local[..n]);
-                    if color_query_bits != 0 {
-                        let colors = crate::types::shared_host_colors();
-                        if !crate::server::helpers::answer_color_queries_sync(
-                            color_query_bits, child_pid, &colors, pane_id,
-                        ) {
-                            // Injection unavailable (no child pid, or a
-                            // non-Windows build): keep the #473 server-loop
-                            // pipe path as delivery of record.
-                            color_query_pending.fetch_or(color_query_bits, Ordering::AcqRel);
-                            crate::types::COLOR_QUERY_PENDING.store(true, Ordering::Release);
-                            // The server loop drains these bits only on a pass
-                            // that saw pane data, and the parser thread has
-                            // usually announced THIS read already: it wakes the
-                            // loop within its coalescing wait, while a refused
-                            // attach above can take longer than that.  The loop
-                            // then finds nothing pending, and a program blocked
-                            // on the reply prints nothing more to trigger
-                            // another pass, so the pipe reply never went out
-                            // (issue #597).  Ask for the pass ourselves.
-                            crate::types::PTY_DATA_READY.store(true, Ordering::Release);
-                            crate::types::wake_server_loop();
-                        }
-                    }
-                    // Issue #597: answer XTVERSION (`CSI > q`) here too, for the
-                    // same reason the colour queries are answered off the read:
-                    // the asking program (Claude Code sends it three times at
-                    // startup, WezTerm and others send it once) gives the
-                    // terminal a short window and then decides it is talking to
-                    // something featureless.  The reply goes in as console
-                    // input rather than down the PTY writer because the ConPTY
-                    // is created with PSEUDOCONSOLE_WIN32_INPUT_MODE, where a
-                    // raw VT response wedges the Win32 input parser (issue
-                    // #313, see conpty_preemptive_dsr_response).
-                    //
-                    // No pipe fallback here, decided by measurement rather
-                    // than by symmetry with the colour path (issue #597): a
-                    // DCS written to a live pane's input pipe on build 26200
-                    // arrives as a bare ESC with its body eaten, so a fallback
-                    // would deliver no reply AND hand the pane a spurious
-                    // Escape keypress.  A failed injection is logged instead.
-                    if xtversion_scanner.scan(&local[..n]) {
-                        let reply = xtversion_reply();
-                        let delivered = match child_pid {
-                            Some(pid) => crate::platform::mouse_inject::send_vt_reply(
-                                pid, &reply,
-                            ),
-                            None => false,
-                        };
-                        if !delivered {
-                            crate::platform::mouse_inject::log_lost_reply(
-                                child_pid, "XTVERSION", reply.len(),
-                            );
-                        }
-                    }
                     // Append raw output to ring buffer for control mode %output.
                     // This is independent of parser state and must stay live.
-                    if let Ok(mut ring) = output_ring_r.lock() {
-                        const MAX_RING: usize = 65536;
-                        let space = MAX_RING.saturating_sub(ring.len());
-                        if n <= space {
-                            ring.extend(&local[..n]);
-                        } else {
-                            let drop_count = (n - space).min(ring.len());
-                            ring.drain(..drop_count);
-                            ring.extend(&local[..n]);
-                        }
-                    }
+                    // While control clients consume it, a full ring holds
+                    // this reader until the server loop takes the bytes
+                    // instead of dropping the oldest (#875).
+                    crate::control_ring::push(&output_ring_r, &local[..n]);
                     // Issue #440: tee raw pane output to any registered pipe-pane
                     // writer for this pane. The atomic gate keeps this a single
                     // relaxed load (no mutex) whenever nothing is being piped,
@@ -3716,21 +4684,10 @@ pub fn spawn_reader_thread(
                     // its pipe write fails; drop that entry and decrement the gate
                     // so the reader stops trying.
                     if crate::types::PIPE_PANE_COUNT.load(Ordering::Relaxed) > 0 {
-                        if let Ok(mut writers) = crate::types::PIPE_WRITERS.lock() {
-                            use std::io::Write;
-                            let mut i = 0;
-                            while i < writers.len() {
-                                if writers[i].0 == pane_id {
-                                    let w = &mut writers[i].1;
-                                    if w.write_all(&local[..n]).is_err() || w.flush().is_err() {
-                                        writers.remove(i);
-                                        crate::types::PIPE_PANE_COUNT.fetch_sub(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                }
-                                i += 1;
-                            }
-                        }
+                        crate::pipe_pane::tee_output(
+                            &crate::types::PIPE_WRITERS, &crate::types::PIPE_PANE_COUNT,
+                            pane_id, &local[..n],
+                        );
                     }
                 }
                 Ok(_) => {
@@ -3765,20 +4722,28 @@ pub fn spawn_reader_thread(
     // ── Parser thread: coalesces staged bytes, processes under one lock ──
     thread::spawn(move || {
         let mut cpr_scanner = CprScanner::new();
-        // Issue #597: DA1/DA2/DSR/DECRQM are answered from THIS thread, not
-        // the reader thread the XTVERSION and colour answers live on, because
-        // a DECRQM answer has to report the pane's mode state as of the bytes
-        // that carried the query.  Here the state is one lock away and already
-        // up to date; in the reader thread it would be a batch stale.  The
-        // latency that pushed XTVERSION into the reader thread does not bite
-        // either: a console host's opening `ESC[1t ESC[c` is 31 bytes, far
-        // under ECHO_CHUNK_MAX, so it skips the coalescing wait entirely.
-        let mut device_scanner = DeviceQueryScanner::new();
+        let mut query_detector = vt100::QueryDetector::default();
+        // Every query a pane asks is answered from THIS thread, in the order
+        // the parser meets them (`pane_replies`), as tmux answers each one
+        // from its parser.  A DECRQM answer has to report the pane's mode
+        // state as of the bytes that carried the query, and here the state is
+        // one lock away and already up to date.  Answering here costs no
+        // latency worth having back: a probe is far under ECHO_CHUNK_MAX, so
+        // it skips the coalescing wait, and measured from the read the
+        // injection was done in 2 to 3 ms here and in the reader thread alike.
+        // Query capture is armed per batch below, not once here: clear-history
+        // swaps a fresh `vt100::Parser` into this same mutex, and a flag set
+        // once would leave the pane unanswered for the rest of its life.
         // Issue #685: the palette generation last mirrored into
         // `types::PANE_PALETTES`.  A fresh parser starts at 0 with an empty
         // palette, so a pane id reused by respawn-pane withdraws whatever the
         // previous child published the moment its successor writes anything.
         let mut published_palette_gen: u64 = u64::MAX;
+        // DECSET 2026: output held back between `ESC[?2026h` and `ESC[?2026l`.
+        let mut sync_gate = SyncGate::new();
+        // The first DA1 of a pane is the console host's own, answered down
+        // the PTY (`pane_replies`).
+        let mut console_host_da1_open = true;
         loop {
             // Wait for at least one byte (or shutdown).
             {
@@ -3792,7 +4757,16 @@ pub fn spawn_reader_thread(
                         // Reader is gone and nothing left to drain — exit
                         // after running alt-screen cleanup below.
                         drop(buf);
+                        let held = sync_gate.take_all();
                         if let Ok(mut parser) = term_reader.lock() {
+                            if !held.is_empty() {
+                                parser.process(&held);
+                                dv_writer.fetch_add(1, Ordering::Release);
+                                crate::types::PTY_DATA_READY.store(true, Ordering::Release);
+                            }
+                            parser.screen_mut().program_status_mut().expire();
+                            crate::types::PTY_DATA_READY.store(true, Ordering::Release);
+                            crate::types::wake_server_loop();
                             if parser.screen().alternate_screen() {
                                 parser.process(b"\x1b[?25h\x1b[?1049l");
                                 cursor_shape.store(0, Ordering::Release);
@@ -3802,7 +4776,14 @@ pub fn spawn_reader_thread(
                         }
                         return;
                     }
-                    let res = cv.wait_timeout(buf, Duration::from_millis(100));
+                    // A held synchronized update must be released on time even
+                    // if the pane goes quiet; the gate below does the release.
+                    let wait = match sync_gate.time_left(Instant::now()) {
+                        Some(left) if left.is_zero() => break,
+                        Some(left) => left.min(Duration::from_millis(100)),
+                        None => Duration::from_millis(100),
+                    };
+                    let res = cv.wait_timeout(buf, wait);
                     buf = match res {
                         Ok((g, _)) => g,
                         Err(_) => return,
@@ -3850,6 +4831,17 @@ pub fn spawn_reader_thread(
                     Err(_) => break,
                 }
             };
+            // The query scanners see every byte as it arrives, BEFORE the
+            // synchronized output gate: a program that asks a question inside
+            // an open update is blocked on the answer and will not close the
+            // update first, so the gate must not sit on the question for its
+            // one second timeout (PR #781).  A query releases what is held.
+            let has_cpr_query = cpr_scanner.scan(&bytes);
+            let program_status = crate::types::PROGRAM_STATUS_ENABLED.load(Ordering::Acquire);
+            query_detector.set_program_status_enabled(program_status);
+            let has_reply_request = query_detector.scan(&bytes);
+            let flush = has_cpr_query || has_reply_request;
+            let bytes = sync_gate.feed(bytes, Instant::now(), flush);
             if bytes.is_empty() { continue; }
 
             // Scan for cursor shape and RMCUP on the raw batch BEFORE
@@ -3858,8 +4850,7 @@ pub fn spawn_reader_thread(
                 cursor_shape.store(shape, Ordering::Release);
             }
             let rmcup = scan_rmcup(&bytes);
-            let has_cpr_query = cpr_scanner.scan(&bytes);
-            let device_queries = device_scanner.scan(&bytes);
+            let mut device_queries = Vec::new();
 
             // Issue #502 diagnostic: capture the exact pre-parse byte stream
             // when PSMUX_PANE_RAW=1. Off by default, one atomic load when off.
@@ -3870,29 +4861,28 @@ pub fn spawn_reader_thread(
             // post-write value, the way tmux's in-order dispatch does.
             let mut decrqm_state: Option<DecrqmState> = None;
             if let Ok(mut parser) = term_reader.lock() {
+                parser.screen_mut().capture_queries(true);
+                parser.screen_mut().set_program_status_enabled(program_status);
                 parser.process(&bytes);
+                device_queries = parser.screen_mut().take_queries();
                 if !device_queries.is_empty() {
-                    decrqm_state = Some(DecrqmState::from_screen(parser.screen()));
+                    let mut st = DecrqmState::from_screen(parser.screen());
+                    st.synchronized_output = sync_gate.is_open();
+                    decrqm_state = Some(st);
                 }
                 if parser.screen_mut().take_audible_bell() {
                     bell_pending.store(true, Ordering::Release);
                 }
                 // Issue #685: mirror the low sixteen OSC 4 entries out for the
-                // colour query responder, which runs in the reader thread and
-                // cannot take this lock.  The generation check makes this free
-                // for every pane that never sets a palette, and near free for
-                // one that sets it once at startup the way conhost does.
+                // server loop's colour path, which answers when an injection
+                // fails and cannot take this lock.  The generation check makes
+                // this free for every pane that never sets a palette, and near
+                // free for one that sets it once at startup the way conhost
+                // does.
                 let gen = parser.screen().palette_generation();
                 if gen != published_palette_gen {
                     published_palette_gen = gen;
-                    let screen = parser.screen();
-                    let mut entries: [Option<(u8, u8, u8)>; 16] = [None; 16];
-                    for (i, slot) in entries.iter_mut().enumerate() {
-                        *slot = screen.palette_entry(
-                            u8::try_from(i).unwrap_or(0),
-                        );
-                    }
-                    crate::types::publish_pane_palette(pane_id, entries);
+                    crate::types::publish_pane_palette(pane_id, palette16(parser.screen()));
                 }
             }
             // When TUI sends RMCUP, reset cursor shape so it doesn't
@@ -3907,41 +4897,59 @@ pub fn spawn_reader_thread(
                 cpr_pending.store(true, Ordering::Release);
                 crate::types::CPR_DATA_PENDING.store(true, Ordering::Release);
             }
-            // Issue #597: hand the composed DA1/DA2/DSR/DECRQM answers to the
-            // server loop, which owns this pane's PTY writer.  The wake at the
-            // bottom of this pass is what gets them written; on a pane launch
-            // that is the difference between a prompt at 0.7 s and one at
-            // 3.8 s, because OpenConsole parks the child's console connect
-            // until its own `ESC[c` is answered.
-            if !device_queries.is_empty() {
-                let st = decrqm_state.unwrap_or_default();
-                let mut reply: Vec<u8> = Vec::new();
-                for q in &device_queries {
-                    reply.extend_from_slice(device_reply(*q, &st).as_bytes());
-                }
-                crate::types::push_device_reply(pane_id, reply);
-            }
-            // Issue #473 color queries are scanned and answered in the READER
-            // thread above (issue #556): the coalescing wait this thread runs
-            // before parsing is exactly the latency that made replies miss
-            // startup probe windows.
             dv_writer.fetch_add(1, Ordering::Release);
             crate::types::PTY_DATA_READY.store(true, Ordering::Release);
             crate::pty_trace::mark("p", pane_id, &bytes);
             // Wake the server loop on the event instead of leaving it to notice
             // the flag when its poll interval happens to expire.
             crate::types::wake_server_loop();
+            // Answer this batch's queries in the order they were asked, with
+            // one injection.  The batch is published above first, so what it
+            // drew is not held behind the injection (2 to 4 ms, longer when an
+            // attach fails); tmux too draws a batch and queues its replies
+            // without one waiting on the other.  Anything that cannot be
+            // injected goes the way it went before (`ReplyFallback`), to the
+            // server loop, woken again for it here.  So does the console
+            // host's own first DA1, which on a pane launch is the difference
+            // between a prompt at 0.7 s and one at 3.8 s (issue #597).
+            if !device_queries.is_empty() {
+                if device_queries.len() >= vt100::MAX_PENDING_QUERIES {
+                    crate::platform::mouse_inject::log_query_bound(pane_id, vt100::MAX_PENDING_QUERIES);
+                }
+                let st = decrqm_state.unwrap_or_default();
+                let colours = crate::types::shared_host_colors();
+                let replies = pane_replies(
+                    &device_queries, &st, &colours, &mut console_host_da1_open,
+                );
+                if deliver_replies(pane_id, child_pid, &replies, &color_query_pending) {
+                    crate::types::PTY_DATA_READY.store(true, Ordering::Release);
+                    crate::types::wake_server_loop();
+                }
+                crate::pty_trace::mark_plain("q", pane_id);
+            }
         }
     });
 }
+
+#[cfg(test)]
+#[path = "../tests-rs/test_sync_output_gate.rs"]
+mod test_sync_output_gate;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue597_xtversion_reply.rs"]
 mod test_issue597_xtversion_reply;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_pane_reply_order.rs"]
+mod test_pane_reply_order;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue597_da_replies.rs"]
 mod tests_issue597_da_replies;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue841_winops_replies.rs"]
+mod tests_issue841_winops_replies;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue399_env_prefix.rs"]
@@ -3986,6 +4994,10 @@ mod test_windowsapps_alias_shell;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue475_claude_wrapper.rs"]
 mod test_issue475_claude_wrapper;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue805_profile_wins.rs"]
+mod test_issue805_profile_wins;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue399_teammate_settings_priority.rs"]
@@ -4121,6 +5133,22 @@ mod tests_issue495_direct_spawn_cwd_hook;
 mod tests_pane_writer_queue;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_psrl_history_redirect.rs"]
+mod tests_psrl_history_redirect;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_pane_job.rs"]
+mod tests_pane_job;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_pty_pipes_not_inheritable.rs"]
+mod tests_pty_pipes_not_inheritable;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_inject_paste_queue.rs"]
+mod tests_inject_paste_queue;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_pane_writer_transient_error.rs"]
 mod tests_pane_writer_transient_error;
 
@@ -4131,6 +5159,10 @@ mod tests_dashdash_window_name;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue600_bash_rehome.rs"]
 mod tests_issue600_bash_rehome;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_nu_rehome.rs"]
+mod tests_nu_rehome;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue672_shell_basename_classify.rs"]
@@ -4151,3 +5183,14 @@ mod tests_issue615_warm_claim_cwd_hint;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue683_shell_env.rs"]
 mod tests_issue683_shell_env;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_issue712_bash_quote_strip.rs"]
+mod tests_issue712_bash_quote_strip;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue794_argv_metachars.rs"]
+mod test_issue794_argv_metachars;
+#[cfg(test)]
+#[path = "../tests-rs/test_issue924_store_shell_session0.rs"]
+mod test_issue924_store_shell_session0;

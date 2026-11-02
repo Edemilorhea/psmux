@@ -17,9 +17,7 @@ use crate::rendering::{
 };
 use crate::style::{map_color, parse_tmux_style_components};
 use crate::config::{parse_key_string, normalize_key_for_binding};
-use crate::clipboard::{
-    copy_to_system_clipboard, read_from_system_clipboard, system_clipboard_has_image,
-};
+use crate::clipboard::{copy_to_system_clipboard, read_from_system_clipboard_waiting, system_clipboard_has_image, PASTE_GESTURE_TIMEOUT};
 use crate::debug_log::{client_log, client_log_enabled, input_log, input_log_enabled,
     reconnect_log, reconnect_log_enabled};
 use crate::layout::RowRunsJson;
@@ -38,6 +36,52 @@ pub(crate) struct FloatJson {
     #[serde(default)] pub focused: bool,
     #[serde(default)] pub title: String,
     #[serde(default)] pub rows: Vec<crate::layout::RowRunsJson>,
+    /// The float's own cursor, content relative (#767).
+    #[serde(default)] pub cursor_row: u16,
+    #[serde(default)] pub cursor_col: u16,
+    #[serde(default)] pub hide_cursor: bool,
+    /// new-pane -s: the float's window-style (and window-active-style).
+    #[serde(default)] pub style: String,
+    /// new-pane -S: its pane-active-border-style.
+    #[serde(default)] pub astyle: String,
+    /// new-pane -R: its pane-border-style.
+    #[serde(default)] pub bstyle: String,
+}
+
+/// Content rect of a float on screen: the same placement and border inset
+/// `render_float_overlays` draws it with. `None` for a float too small to draw.
+pub(crate) fn float_inner_rect(content_chunk: Rect, fl: &FloatJson) -> Option<Rect> {
+    if fl.w < 2 || fl.h < 2 { return None; }
+    let w = fl.w.min(content_chunk.width);
+    let h = fl.h.min(content_chunk.height);
+    let x = content_chunk.x + fl.x.min(content_chunk.width.saturating_sub(w));
+    let y = content_chunk.y + fl.y.min(content_chunk.height.saturating_sub(h));
+    if fl.border == "none" {
+        Some(Rect { x, y, width: w, height: h })
+    } else {
+        Some(Rect { x: x + 1, y: y + 1, width: w.saturating_sub(2), height: h.saturating_sub(2) })
+    }
+}
+
+/// Where the terminal cursor goes when a floating pane holds the focus (#767).
+///
+/// tmux puts the cursor in the active pane, and a focused floating pane IS
+/// the active pane, so the cursor sits at that pane's cursor inside the float
+/// (`server_client_reset_state`, server-client.c, using `wp->xoff`/`wp->yoff`
+/// of the floating pane). The outer `None` means no float is focused, so the
+/// tiled active pane decides. `Some(None)` means a float is focused but its
+/// cursor is hidden (or the float cannot be drawn): the cursor must not fall
+/// back to the tiled pane behind it.
+pub(crate) fn focused_float_cursor(content_chunk: Rect, floats: &[FloatJson]) -> Option<Option<(u16, u16)>> {
+    let fl = floats.iter().rev().find(|fl| fl.focused)?;
+    let inner = match float_inner_rect(content_chunk, fl) {
+        Some(r) if r.width > 0 && r.height > 0 => r,
+        _ => return Some(None),
+    };
+    if fl.hide_cursor { return Some(None); }
+    let cx = inner.x + fl.cursor_col.min(inner.width - 1);
+    let cy = inner.y + fl.cursor_row.min(inner.height - 1);
+    Some(Some((cx, cy)))
 }
 
 /// Extract the `-T <table>` argument of a `switch-client` command line.
@@ -82,6 +126,23 @@ pub enum BindingDispatch {
     Commands { cmds: Vec<String>, latch: Option<String> },
 }
 
+/// The line a binding's or the command prompt's command list goes out as.
+///
+/// One `\;` joined line, which the server splits again, so it knows which
+/// commands are one list: tmux removes the rest of a list after a command in
+/// it fails (cmd-queue.c:750-754, cmdq_remove_group), and the next line the
+/// client sends is a list of its own (#954). Sent one command per line, the
+/// rest ran after the failure. It also keeps the order of a foreground
+/// `run-shell` (PR #740): the server holds the tail of the line until the
+/// shell exits, as tmux's run-shell item waits in the queue
+/// (cmd-run-shell.c returns CMD_RETURN_WAIT, cmd-queue.c CMDQ_WAITING).
+pub(crate) fn binding_wire_lines(cmds: &[String]) -> Vec<String> {
+    if cmds.is_empty() {
+        return Vec::new();
+    }
+    vec![format!("{}\n", cmds.join(" \\; "))]
+}
+
 /// Split a binding into the command list tmux would dispatch and report the key
 /// table it leaves latched (issue #640).
 ///
@@ -111,18 +172,23 @@ pub fn dispatch_binding_commands(binding: &str) -> BindingDispatch {
             Some("switch-client") | Some("switchc")
         );
         if is_switch && switch_client_table_arg(only).is_none() {
-            // Only `-n` / `-p` / `-l` are session navigation the client performs
+            // Only `-n` / `-p` are session navigation the client performs
             // itself. `switch-client -t <target>` names an explicit destination
             // and must reach the server, which resolves the session, validates
             // any window/pane component and signals the re-attach (#483, #555).
-            // Deciding this by `contains("-n")` over the whole string also
-            // misread any target that merely contained those two characters, so
-            // the flags are matched as parsed tokens.
+            // So must `-l`: the last session is this client's own history,
+            // which the server keeps (issue #566). Taken here it ran as `-p`,
+            // the previous session by name, which is a different session as
+            // soon as there are three. Deciding this by `contains("-n")` over
+            // the whole string also misread any target that merely contained
+            // those two characters, so the flags are matched as parsed tokens.
             let has_target = argv.iter().any(|a| a == "-t");
+            let has_last = argv.iter().any(|a| a == "-l");
             let nav = argv
                 .iter()
-                .find(|a| matches!(a.as_str(), "-n" | "-p" | "-l"))
-                .map(|a| a == "-n");
+                .find(|a| matches!(a.as_str(), "-n" | "-p"))
+                .map(|a| a == "-n")
+                .filter(|_| !has_last);
             if !has_target {
                 if let Some(next) = nav {
                     return BindingDispatch::SessionNav { next };
@@ -149,48 +215,166 @@ pub fn dispatch_binding_commands(binding: &str) -> BindingDispatch {
     BindingDispatch::Commands { cmds, latch }
 }
 
+/// Keeps the attached client's `switch-client -T` latch in step with the key
+/// table the server holds.
+///
+/// tmux has a single `c->keytable`: a `switch-client -T` run from a binding,
+/// the command prompt, the CLI, run-shell or a hook all write it, and the next
+/// key is looked up in it. psmux dispatches keys in the client, so a table the
+/// server set behind the client's back (everything except a binding the client
+/// dispatched itself) used to change `#{client_key_table}` and nothing else:
+/// the next key still went to root.
+///
+/// The server reports its table in every state frame. A change there that the
+/// client did not cause itself is adopted as the client's latch. The client's
+/// own writes (the reset to root before a latched key's binding, a binding's
+/// `switch-client -T`, the drop on the prefix key) are queued, so their echoes,
+/// including a frame that was already in flight when a fast second key landed,
+/// never re-arm a latch the client has just consumed.
+///
+/// It also holds the session's `key-table` option (tmux
+/// `server_client_get_key_table`): the table a client returns to after every
+/// key, root unless set. A latch naming it is no latch at all.
+#[derive(Debug, Default)]
+pub(crate) struct KeyTableSync {
+    last_server: Option<String>,
+    own_writes: std::collections::VecDeque<Option<String>>,
+    /// The session's `key-table`; empty means root.
+    default: String,
+}
+
+impl KeyTableSync {
+    /// The table keys are looked up in when nothing is latched.
+    pub(crate) fn default_table(&self) -> &str {
+        if self.default.is_empty() { "root" } else { &self.default }
+    }
+
+    /// The server reported the session's `key-table` (absent = root).
+    pub(crate) fn set_default(&mut self, table: Option<&str>) {
+        self.default = match table {
+            Some(t) if t != "root" => t.to_string(),
+            _ => String::new(),
+        };
+    }
+
+    /// The server stores the default table as no table at all.
+    fn normalize(&self, table: Option<&str>) -> Option<String> {
+        match table {
+            None => None,
+            Some(t) if t == self.default_table() => None,
+            Some(t) => Some(t.to_string()),
+        }
+    }
+
+    /// The latch a binding's `switch-client -T` leaves: naming the default
+    /// table puts the client on it, which is the unlatched state.
+    pub(crate) fn latch_for(&self, table: Option<String>) -> Option<String> {
+        self.normalize(table.as_deref())
+    }
+
+    /// The client sent the server a table change of its own.
+    pub(crate) fn note_own_write(&mut self, table: Option<&str>) {
+        if self.own_writes.len() >= 32 {
+            self.own_writes.pop_front();
+        }
+        let v = self.normalize(table);
+        self.own_writes.push_back(v);
+    }
+
+    /// A state frame reported `server` as the server's table. Returns
+    /// `Some(latch)` when the client must adopt it (`Some(None)` = back to the
+    /// default table).
+    pub(crate) fn on_server_table(&mut self, server: Option<&str>) -> Option<Option<String>> {
+        let v = self.normalize(server);
+        if let Some(pos) = self.own_writes.iter().position(|w| *w == v) {
+            // An echo of the client's own write: the latch already says so.
+            self.own_writes.drain(..=pos);
+            self.last_server = v;
+            return None;
+        }
+        if v != self.last_server {
+            self.last_server = v.clone();
+            self.own_writes.clear();
+            return Some(v);
+        }
+        None
+    }
+}
+
 /// Extract the actual command from a confirm-before argument string.
 /// Handles: `confirm-before -p 'prompt text' kill-pane`
 /// Returns the command to execute after confirmation (e.g. "kill-pane").
-fn extract_confirm_command(args: &str) -> String {
-    let parts: Vec<&str> = args.split_whitespace().collect();
-    let mut i = 0;
-    while i < parts.len() {
-        if parts[i] == "-p" {
-            i += 1; // skip flag
-            // skip the prompt value (may be quoted with single quotes spanning multiple parts)
-            if i < parts.len() {
-                if parts[i].starts_with('\'') {
-                    // scan until closing quote
-                    while i < parts.len() && !parts[i].ends_with('\'') {
-                        i += 1;
-                    }
-                } else if parts[i].starts_with('"') {
-                    while i < parts.len() && !parts[i].ends_with('"') {
-                        i += 1;
-                    }
-                }
-                i += 1; // move past the prompt value
-            }
-        } else if parts[i].starts_with('-') {
-            i += 1; // skip other flags like -b, -y
-        } else {
-            // Remaining parts form the command
-            return parts[i..].join(" ");
-        }
+/// The chooser a binding opens on this client without asking the server: a
+/// `choose-tree` with no flag but `-Z`, `-s` and `-w`, as the default
+/// prefix+w and prefix+s are (`choose-tree -Zw`, `choose-tree -Zs`). Anything
+/// else goes to the server, which sends the chooser back as a directive.
+pub(crate) fn local_chooser(cmd: &str) -> Option<crate::choose_tree::ChooserKind> {
+    let words = crate::commands::parse_command_line(cmd);
+    let (name, args) = words.split_first()?;
+    if name != "choose-tree" {
+        return None;
     }
-    args.to_string()
+    let plain = args
+        .iter()
+        .all(|a| a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| matches!(c, 'Z' | 's' | 'w')));
+    plain.then(|| crate::choose_tree::chooser_kind(args))
 }
 
 /// What a `command-prompt` binding's flags asked the client to do: the text the
 /// prompt opens with (`-I`), the overlay heading (`-p`), and the command to run
 /// with `%%` replaced by whatever the user typed. A bare `command-prompt`
 /// leaves all three empty and the typed line is itself the command.
+///
+/// The same parse serves a prefix binding and `psmux command-prompt` run from
+/// the command line, which the server hands to the attached client (#789
+/// follow up), so the two cannot drift apart.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct CommandPromptSpec {
-    initial: String,
-    label: Option<String>,
-    template: Option<String>,
+pub(crate) struct CommandPromptSpec {
+    pub(crate) initial: String,
+    pub(crate) label: Option<String>,
+    pub(crate) template: Option<String>,
+    /// `-k`: the next key answers the prompt with its NAME
+    /// (PROMPT_KEY, status.c:1438).
+    pub(crate) key: bool,
+    /// `-1`: the next character answers the prompt (PROMPT_SINGLE).
+    pub(crate) single: bool,
+    /// `-N`: only digits are typed; any other key answers the prompt and is
+    /// then handled as the key it is (PROMPT_NUMERIC, status.c:1449).
+    pub(crate) numeric: bool,
+    /// `-T search`: Up and Down walk the search history, not the command
+    /// history (tmux keeps one history per prompt type).
+    pub(crate) search: bool,
+    /// `-T` as given, for the server's check of the type name.
+    pub(crate) prompt_type: Option<String>,
+    /// `-F`: the template is expanded as a format before it is used.
+    pub(crate) format: bool,
+    /// `-b`: the command line that asked for the prompt does not wait for it.
+    pub(crate) background: bool,
+    /// `-l`: the labels are one literal string, not split on commas.
+    pub(crate) literal: bool,
+    /// `-t`: the client the prompt opens on.
+    pub(crate) target: Option<String>,
+}
+
+impl CommandPromptSpec {
+    /// One `(label, initial text)` per prompt: `-p a,b` asks twice, and `-I`
+    /// splits the same way (cmd-command-prompt.c:131 to :154).
+    pub(crate) fn prompts(&self) -> Vec<(Option<String>, String)> {
+        let labels: Vec<Option<String>> = match &self.label {
+            Some(l) if !self.literal => l.split(',').map(|s| Some(s.to_string())).collect(),
+            other => vec![other.clone()],
+        };
+        let inputs: Vec<String> = if self.literal {
+            vec![self.initial.clone()]
+        } else {
+            self.initial.split(',').map(str::to_string).collect()
+        };
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(n, l)| (l, inputs.get(n).cloned().unwrap_or_default()))
+            .collect()
+    }
 }
 
 /// Parse the arguments of a `command-prompt` binding — everything after the
@@ -207,7 +391,20 @@ struct CommandPromptSpec {
 /// template stays in the template), `--` ends them explicitly, a value glued to
 /// its flag (`-pindex`) satisfies it on its own, and one token can carry
 /// several flags.
-fn parse_command_prompt_args(args: &str) -> CommandPromptSpec {
+/// The text inside the `{ ... }` block that ends `args`: from the first `{`
+/// standing as a word of its own to the last `}`, trimmed.
+fn brace_block_body(args: &str) -> Option<String> {
+    let close = args.rfind('}')?;
+    let bytes = args.as_bytes();
+    let open = args.char_indices().find(|&(at, c)| {
+        c == '{'
+            && (at == 0 || bytes[at - 1].is_ascii_whitespace())
+            && bytes.get(at + 1).is_none_or(|b| b.is_ascii_whitespace())
+    })?.0;
+    (open < close).then(|| args[open + 1..close].trim().to_string())
+}
+
+pub(crate) fn parse_command_prompt_args(args: &str) -> CommandPromptSpec {
     let tokens = crate::config::shell_words(args);
     let mut spec = CommandPromptSpec::default();
     let mut i = 0;
@@ -231,6 +428,15 @@ fn parse_command_prompt_args(args: &str) -> CommandPromptSpec {
         // left the prompt headed after the template instead.
         for (at, flag) in rest.char_indices() {
             if !crate::cli::flag_takes_value("command-prompt", flag) {
+                match flag {
+                    'k' => spec.key = true,
+                    '1' => spec.single = true,
+                    'N' => spec.numeric = true,
+                    'F' => spec.format = true,
+                    'b' => spec.background = true,
+                    'l' => spec.literal = true,
+                    _ => {}
+                }
                 continue;
             }
             let glued = &rest[at + flag.len_utf8()..];
@@ -243,9 +449,14 @@ fn parse_command_prompt_args(args: &str) -> CommandPromptSpec {
             match flag {
                 'I' => spec.initial = value.unwrap_or_default(),
                 'p' => spec.label = value,
-                // -t (target) and -T (prompt type) are consumed and dropped:
-                // psmux has no per-client prompt routing and no prompt-type
+                // -T: the prompt type. Only `search` changes anything here,
+                // which history Up and Down walk; psmux has no prompt type
                 // completion.
+                'T' => {
+                    spec.search = value.as_deref() == Some("search");
+                    spec.prompt_type = value;
+                }
+                't' => spec.target = value,
                 _ => {}
             }
             break;
@@ -253,7 +464,16 @@ fn parse_command_prompt_args(args: &str) -> CommandPromptSpec {
         i += 1;
     }
     if i < tokens.len() {
-        let template = tokens[i..].join(" ");
+        // A `{ ... }` block is the template as written, quotes included: tmux's
+        // own bindings are written that way (`command-prompt -p '(goto line)'
+        // { send -X goto-line -- '%%' }`), and the tokens above have had
+        // their quotes taken off, so joining them ran `{ rename-window a b }`
+        // for `{ rename-window "%%" }`. The block is cut from the raw text,
+        // as the copy mode prompt's parser does (#789 follow up).
+        let block = (tokens[i] == "{" && tokens.last().map(String::as_str) == Some("}"))
+            .then(|| brace_block_body(args))
+            .flatten();
+        let template = block.unwrap_or_else(|| tokens[i..].join(" "));
         if spec.label.is_none() {
             // With no -p, tmux's prompt names the command it is about to run.
             // cmd-command-prompt.c:113 asks for that name and wraps it:
@@ -276,6 +496,111 @@ fn parse_command_prompt_args(args: &str) -> CommandPromptSpec {
 /// A session header is `is_win == true` with `win_id == usize::MAX`.
 pub(crate) type TreeRow = (bool, usize, usize, String, String);
 
+/// A kill one of the choosers has asked about: the question on screen, and
+/// which row it names. The answer acts only when the cursor is still on that
+/// row, because the mouse wheel can move it while the question is up, where
+/// tmux's prompt holds the terminal and nothing can move under it.
+pub(crate) struct ChooserKill {
+    /// The confirm box's text, without the `? (y/n)` the box adds.
+    pub prompt: String,
+    /// The tree chooser's window id, or `None` in the session chooser, whose
+    /// rows are sessions.
+    pub window: Option<usize>,
+    /// The session the row belongs to, which in the session chooser is the row
+    /// itself.
+    pub session: String,
+}
+
+/// Whether a key answers a chooser's kill question with yes. tmux asks with
+/// `status_prompt_set(... PROMPT_SINGLE ...)`, which takes a single key, and
+/// its callback kills only when that key was `y` (`window-tree.c:1306` and
+/// `:1137`), so every other key cancels.
+pub(crate) fn chooser_kill_confirmed(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Char('y') | KeyCode::Char('Y'))
+}
+
+/// Make a window or pane current in ANOTHER session's server before the
+/// client switches to it, so choosing a row of that session in the tree lands
+/// on that row (discussion #776). `focus` is one `focus-window <id>` or
+/// `focus-pane <id>` line. Written on an authenticated connection of its own
+/// and closed, so the server runs it before the switching client attaches.
+fn chooser_focus_in_session(session: &str, focus: &str) {
+    let Ok(port_str) = std::fs::read_to_string(crate::paths::port_file(session)) else { return };
+    let Ok(port) = port_str.trim().parse::<u16>() else { return };
+    let key = read_session_key(session).unwrap_or_default();
+    let _ = crate::session::send_auth_cmd(&format!("127.0.0.1:{}", port), key.trim(), focus.as_bytes());
+}
+
+/// What the tree chooser's kill question names. Its rows are built as
+/// `"  2: bash* (1 panes)"`, and tmux's own question carries the window index
+/// alone, `"Kill window 2? "` (`window-tree.c:1295`), so the part in front of
+/// the colon is what the question takes.
+pub(crate) fn chooser_kill_target(label: &str) -> String {
+    let label = label.trim();
+    label.split(':').next().unwrap_or(label).trim().to_string()
+}
+
+/// The session chooser's kill question. Its rows are registry bases, which
+/// under `-L ns` carry the `ns__` prefix, so the question names the session
+/// the way the user typed it, as tmux's "Kill session %s? " names `s->name`
+/// (`window-tree.c:1498`), and not the prefixed file stem.
+pub(crate) fn chooser_kill_session_prompt(current_session: &str, row: &str) -> String {
+    let ns = crate::session::session_namespace(current_session);
+    format!("kill-session {}", crate::session::display_session_name(ns, row))
+}
+
+/// The choose-tree header of one session: `name: N windows`, plus
+/// ` (attached)` on the client's own. `base` is the registry base, which reads
+/// `ns__name` under `-L ns`; the header shows the name, as choose-session and
+/// tmux's `#{session_name}` (window-tree.c) do.
+pub(crate) fn tree_session_header(ns: Option<&str>, base: &str, windows: usize, attached: bool) -> String {
+    format!(
+        "{}: {} windows{}",
+        crate::session::display_session_name(ns, base),
+        windows,
+        if attached { " (attached)" } else { "" }
+    )
+}
+
+/// The registry base (port file stem) of this client's own session, once a
+/// frame has said what the session is called now.
+///
+/// tmux's client holds its session by pointer (`server_client_set_session`,
+/// server-client.c), and cmd-rename-session.c only replaces `s->name`, so a
+/// rename never changes which session a client is in. psmux's client names its
+/// session by the base it attached with, and a rename moves the .port and .key
+/// files to the new base, so the base has to follow the name or every lookup
+/// by it (choose-buffer, prefix ( and ), the choosers' own row) misses.
+///
+/// The frame carries the short name; the base is `<ns>__<name>` under `-L ns`,
+/// prefixed whatever the name looks like, as `AppState::port_file_base` and
+/// RenameSession build it. `ns` is the client's namespace, read once from the
+/// base it attached with (`client_namespace`): a rename never changes the
+/// socket a server listens on, so it is never read back off a renamed base,
+/// where a name such as `my__x` in the default namespace would pass for
+/// namespace `my` and send the next rename to `my__<name>`. An empty name, or
+/// a standby that has not been claimed yet, leaves the base as it is.
+pub(crate) fn session_base_after_rename(ns: Option<&str>, current_base: &str, live_name: &str) -> String {
+    if live_name.is_empty() || crate::session::is_warm_session(live_name) {
+        return current_base.to_string();
+    }
+    match ns {
+        Some(n) => format!("{}__{}", n, live_name),
+        None => live_name.to_string(),
+    }
+}
+
+/// The `-L` namespace of the base a client attached with. A warm standby's
+/// base `<ns>____warm__` has no namespace for `session_namespace`, so it is
+/// read off the warm suffix.
+pub(crate) fn client_namespace(attach_base: &str) -> Option<String> {
+    if crate::session::is_warm_session(attach_base) {
+        attach_base.strip_suffix("____warm__").map(str::to_string)
+    } else {
+        crate::session::session_namespace(attach_base).map(str::to_string)
+    }
+}
+
 /// Classify every row of a choose-tree model so the tmux line rules in
 /// `crate::choose_tree` can be applied to it.
 pub(crate) fn tree_row_kinds(rows: &[TreeRow]) -> Vec<crate::choose_tree::RowKind> {
@@ -297,6 +622,26 @@ pub(crate) fn tree_rebuild_visible(
     (rows, map)
 }
 
+/// The name a `command-prompt -k` prompt answers with, as tmux's
+/// `key_string_lookup_key` writes it (key-string.c:327): modifiers as `C-`,
+/// `M-`, `S-`, then the table name (`Left`, `PPage`, `NPage`, `IC`, `DC`,
+/// `F1`, `BTab`, `Space`, `BSpace`, `Escape`, `Enter`, `Tab`). Shift is part of
+/// a character (`A`, not `S-a`) and of BTab, and an AltGr character is the
+/// character, as the console reports AltGr as Ctrl+Alt.
+pub(crate) fn prompt_key_answer_name(code: KeyCode, mods: KeyModifiers) -> String {
+    let mut mods = mods;
+    if let KeyCode::Char(c) = code {
+        if is_altgr_char(c, mods) {
+            mods = KeyModifiers::NONE;
+        }
+    }
+    if matches!(code, KeyCode::Char(_) | KeyCode::BackTab) {
+        mods.remove(KeyModifiers::SHIFT);
+    }
+    let mods = mods & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+    crate::config::format_key_binding(&(code, mods))
+}
+
 /// Build a send-key name with modifier prefix (e.g. "C-Left", "S-Right", "C-S-Up").
 pub(crate) fn modified_key_name(base: &str, mods: KeyModifiers) -> String {
     let mut prefix = String::new();
@@ -308,6 +653,30 @@ pub(crate) fn modified_key_name(base: &str, mods: KeyModifiers) -> String {
     } else {
         format!("{}{}", prefix, base)
     }
+}
+
+/// The wire line that forwards one key by name: `send-key <name>\n`.
+///
+/// The server tokenizes the line with the quote aware command parser, so a
+/// name holding a quote is quoted here (issue #888): raw, `send-key M-'`
+/// opened a single quote and the server read the key as `M-`, and wrote
+/// nothing to the pane.  Names that need no quoting go out unchanged.
+pub(crate) fn send_key_line(name: &str) -> String {
+    format!("send-key {}\n", crate::util::quote_arg_if_needed(name))
+}
+
+/// The `send-key` name for an Escape key event (issue #766).
+///
+/// A front end that writes `ESC ESC` in one write reaches the client, on the
+/// console input route, as ONE Alt+Escape key record: conhost's input parser
+/// reads an ESC in front of another key as the Alt prefix, exactly as it turns
+/// `ESC a` into Alt+a.  Naming that "esc" threw the Alt away and the pane read
+/// a single ESC.  tmux reads the same bytes as M-Escape (tty-keys.c) and
+/// writes M-Escape to the pane as `\033\033` (input-keys.c, the meta prefix),
+/// so Alt is kept here and the server writes both bytes.  Ctrl and Shift have
+/// no encoding of their own on Escape, in tmux as here, so they stay "esc".
+pub(crate) fn escape_key_name(mods: KeyModifiers) -> &'static str {
+    if mods.contains(KeyModifiers::ALT) { "M-Escape" } else { "esc" }
 }
 
 /// Extract selected text from the layout tree given absolute terminal coordinates.
@@ -338,6 +707,8 @@ thread_local! {
     /// recursive `render_layout_json`.
     static FRAME_HYPERLINKS: std::cell::RefCell<Vec<HyperlinkRun>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static PREVIOUS_HYPERLINK_ROWS: std::cell::RefCell<Vec<u16>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn frame_hyperlinks_clear() {
@@ -352,34 +723,17 @@ pub(crate) fn frame_hyperlinks_take() -> Vec<HyperlinkRun> {
     FRAME_HYPERLINKS.with(|h| std::mem::take(&mut *h.borrow_mut()))
 }
 
-/// SGR parameters for a ratatui color as a foreground (`base` 38/foreground)
-/// or background (`base` 48). Returns the numeric params without the leading
-/// `\x1b[` or trailing `m`.
-fn color_sgr(c: ratatui::style::Color, fg: bool) -> String {
-    use ratatui::style::Color::*;
-    // 30-37 / 40-47 normal, 90-97 / 100-107 bright, 39/49 default.
-    let (base, bright_base, def) = if fg { (30u8, 90u8, 39u8) } else { (40u8, 100u8, 49u8) };
-    match c {
-        Reset => def.to_string(),
-        Black => (base).to_string(),
-        Red => (base + 1).to_string(),
-        Green => (base + 2).to_string(),
-        Yellow => (base + 3).to_string(),
-        Blue => (base + 4).to_string(),
-        Magenta => (base + 5).to_string(),
-        Cyan => (base + 6).to_string(),
-        Gray => (base + 7).to_string(),
-        DarkGray => (bright_base).to_string(),
-        LightRed => (bright_base + 1).to_string(),
-        LightGreen => (bright_base + 2).to_string(),
-        LightYellow => (bright_base + 3).to_string(),
-        LightBlue => (bright_base + 4).to_string(),
-        LightMagenta => (bright_base + 5).to_string(),
-        LightCyan => (bright_base + 6).to_string(),
-        White => (bright_base + 7).to_string(),
-        Indexed(n) => format!("{};5;{}", if fg { 38 } else { 48 }, n),
-        Rgb(r, g, b) => format!("{};2;{};{};{}", if fg { 38 } else { 48 }, r, g, b),
-    }
+use crate::sixel::draw::{
+    build_sixel_overlay, frame_sixels_clear, frame_sixels_push, frame_sixels_take,
+    merge_image_blobs, plan_sixel_frame, SixelEmit,
+};
+
+pub(crate) fn previous_hyperlink_rows_get() -> Vec<u16> {
+    PREVIOUS_HYPERLINK_ROWS.with(|rows| rows.borrow().clone())
+}
+
+pub(crate) fn previous_hyperlink_rows_set(new_rows: Vec<u16>) {
+    PREVIOUS_HYPERLINK_ROWS.with(|rows| *rows.borrow_mut() = new_rows);
 }
 
 /// Build the raw escape sequence that overlays the collected hyperlink runs on
@@ -387,7 +741,6 @@ fn color_sgr(c: ratatui::style::Color, fg: bool) -> String {
 /// position, set its style, write the text wrapped in OSC 8, and finally
 /// restore the cursor. Pure function so it can be unit-tested.
 pub(crate) fn build_osc8_overlay(runs: &[HyperlinkRun]) -> String {
-    use ratatui::style::Modifier;
     if runs.is_empty() {
         return String::new();
     }
@@ -399,23 +752,36 @@ pub(crate) fn build_osc8_overlay(runs: &[HyperlinkRun]) -> String {
         }
         // Move to 1-based (row;col), reset, then set the run's style.
         out.push_str(&format!("\x1b[{};{}H\x1b[0m", run.y + 1, run.x + 1));
-        let mut params = vec![color_sgr(run.style.fg.unwrap_or(ratatui::style::Color::Reset), true),
-                              color_sgr(run.style.bg.unwrap_or(ratatui::style::Color::Reset), false)];
-        let m = run.style.add_modifier;
-        if m.contains(Modifier::BOLD) { params.push("1".into()); }
-        if m.contains(Modifier::DIM) { params.push("2".into()); }
-        if m.contains(Modifier::ITALIC) { params.push("3".into()); }
-        if m.contains(Modifier::UNDERLINED) { params.push("4".into()); }
-        if m.contains(Modifier::SLOW_BLINK) { params.push("5".into()); }
-        if m.contains(Modifier::REVERSED) { params.push("7".into()); }
-        if m.contains(Modifier::CROSSED_OUT) { params.push("9".into()); }
-        out.push_str(&format!("\x1b[{}m", params.join(";")));
+        out.push_str(&crate::style::style_sgr(run.style));
         // OSC 8 open ; text ; OSC 8 close.
         out.push_str(&format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", run.uri, run.text));
     }
     out.push_str("\x1b[0m"); // reset SGR
     out.push_str("\x1b8"); // DECRC: restore cursor
     out
+}
+
+pub(crate) fn hyperlink_rows(runs: &[HyperlinkRun]) -> Vec<u16> {
+    let mut rows: Vec<u16> = runs
+        .iter()
+        .filter(|run| !run.text.is_empty())
+        .map(|run| run.y)
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
+pub(crate) fn redraw_hyperlink_rows(buffer: &mut ratatui::buffer::Buffer, rows: &[u16]) {
+    let area = buffer.area;
+    for &row in rows {
+        if row < area.top() || row >= area.bottom() {
+            continue;
+        }
+        for column in area.left()..area.right() {
+            buffer[(column, row)].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+        }
+    }
 }
 
 /// tmux ships a non-empty `pane-border-format`, so `set pane-border-status top`
@@ -447,14 +813,7 @@ pub(crate) fn pane_content_inner(area: Rect, border_status: &str, border_format:
 /// agree on it to the cell, or the cursor lands off the popup it belongs to
 /// (#507), so both call this instead of recomputing the geometry.
 pub(crate) fn popup_overlay_rect(content_chunk: Rect, want_w: u16, want_h: u16) -> Rect {
-    let w = want_w.min(content_chunk.width.saturating_sub(2));
-    let h = want_h.min(content_chunk.height.saturating_sub(2));
-    Rect {
-        x: content_chunk.x + (content_chunk.width.saturating_sub(w)) / 2,
-        y: content_chunk.y + (content_chunk.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    }
+    crate::popup::popup_rect(content_chunk, want_w, want_h)
 }
 
 /// Screen position of a PTY popup's cursor, given the popup-inner cursor cell
@@ -470,19 +829,31 @@ pub(crate) fn popup_cursor_screen_pos(
     scroll: u16,
     cursor: (u16, u16),
 ) -> Option<(u16, u16)> {
+    popup_cursor_screen_pos_framed(content_chunk, want_w, want_h, scroll, cursor, true)
+}
+
+/// [`popup_cursor_screen_pos`] for a popup drawn with or without a border
+/// (`display-popup -B` puts the content at the popup's own origin, #792).
+pub(crate) fn popup_cursor_screen_pos_framed(
+    content_chunk: Rect,
+    want_w: u16,
+    want_h: u16,
+    scroll: u16,
+    cursor: (u16, u16),
+    has_border: bool,
+) -> Option<(u16, u16)> {
     let (cc, cr) = cursor;
     let popup_area = popup_overlay_rect(content_chunk, want_w, want_h);
-    let inner_w = popup_area.width.saturating_sub(2);
-    let inner_h = popup_area.height.saturating_sub(2);
-    if inner_w == 0 || inner_h == 0 {
+    let inner = crate::popup::popup_inner_rect(popup_area, has_border);
+    if inner.width == 0 || inner.height == 0 {
         return None;
     }
     // Same scroll offset the popup paragraph is drawn with.
     let row = cr.checked_sub(scroll)?;
-    if row >= inner_h || cc >= inner_w {
+    if row >= inner.height || cc >= inner.width {
         return None;
     }
-    Some((popup_area.x + 1 + cc, popup_area.y + 1 + row))
+    Some((inner.x + cc, inner.y + row))
 }
 
 fn collect_leaves<'a>(node: &'a LayoutJson, area: Rect, out: &mut Vec<PaneLeaf<'a>>) {
@@ -846,8 +1217,23 @@ fn active_copy_sel_end(layout: &LayoutJson) -> Option<(u16, u16)> {
 /// `None` for a gesture whose endpoint never made it to the screen (a flick the
 /// frames did not catch up with): the newest drag cell stands, as it does in
 /// tmux, and the flick is copied.
-fn copy_release_repin(pane_id: usize, painted: Option<(u16, u16)>) -> Option<String> {
-    painted.map(|(row, col)| format!("pane-mouse {} 32 {} {} M\n", pane_id, col, row))
+///
+/// The painted cell is a CONTENT column, the way the server reports it, and
+/// a mouse report carries a view column, so the line number gutter has to be
+/// put back on before this goes out: the server takes it off again
+/// (`window_ops::handle_pane_mouse`). `gutter` is 0 whenever no gutter is
+/// drawn, which leaves the column alone.
+fn copy_release_repin(
+    pane_id: usize,
+    painted: Option<(u16, u16)>,
+    gutter: u16,
+    pane_width: u16,
+) -> Option<String> {
+    painted.map(|(row, col)| {
+        let col = crate::copy_line_numbers::cursor_offset(
+            gutter as usize, col as usize, pane_width as usize);
+        format!("pane-mouse {} 32 {} {} M\n", pane_id, col, row)
+    })
 }
 
 /// The commands a copy-mode drag release sends, in order: the re-pin of the
@@ -862,10 +1248,12 @@ fn copy_release_commands(
     dragged: bool,
     painted: Option<(u16, u16)>,
     release: (i16, i16),
+    gutter: u16,
+    pane_width: u16,
 ) -> Vec<String> {
     let mut cmds = Vec::new();
     if dragged {
-        if let Some(repin) = copy_release_repin(pane_id, painted) {
+        if let Some(repin) = copy_release_repin(pane_id, painted, gutter, pane_width) {
             cmds.push(repin);
         }
     }
@@ -880,15 +1268,28 @@ mod copy_release_repin_tests {
     #[test]
     fn the_repin_reports_the_painted_cell_as_a_drag() {
         assert_eq!(
-            copy_release_repin(7, Some((3, 14))).expect("a painted cell must be re-reported"),
+            copy_release_repin(7, Some((3, 14)), 0, 80).expect("a painted cell must be re-reported"),
             "pane-mouse 7 32 14 3 M\n",
             "col 14, row 3: the same order the drag itself uses"
         );
     }
 
+    /// With a gutter on screen the painted cell is reported where it is
+    /// PAINTED: the server reads a mouse column as a view column and takes
+    /// the gutter back off, so a re-pin that sent the content column moved
+    /// the endpoint left by the width of the gutter.
+    #[test]
+    fn the_repin_reports_the_column_the_gutter_painted_it_at() {
+        assert_eq!(
+            copy_release_repin(7, Some((3, 14)), 4, 80).expect("a painted cell must be re-reported"),
+            "pane-mouse 7 32 18 3 M\n",
+            "content column 14 is drawn at view column 18 behind a 4-wide gutter"
+        );
+    }
+
     #[test]
     fn a_gesture_with_nothing_painted_sends_no_repin() {
-        assert!(copy_release_repin(7, None).is_none());
+        assert!(copy_release_repin(7, None, 0, 80).is_none());
     }
 
     /// The reported bug, at the client end: the drag reached cell 15 and only
@@ -897,7 +1298,7 @@ mod copy_release_repin_tests {
     #[test]
     fn a_drag_release_repins_the_painted_cell_before_reporting_up() {
         assert_eq!(
-            copy_release_commands(7, true, Some((3, 14)), (15, 3)),
+            copy_release_commands(7, true, Some((3, 14)), (15, 3), 0, 80),
             vec![
                 "pane-mouse 7 32 14 3 M\n".to_string(),
                 "pane-mouse 7 0 15 3 m\n".to_string(),
@@ -908,7 +1309,7 @@ mod copy_release_repin_tests {
     #[test]
     fn a_release_with_nothing_painted_sends_only_the_release() {
         assert_eq!(
-            copy_release_commands(7, true, None, (15, 3)),
+            copy_release_commands(7, true, None, (15, 3), 0, 80),
             vec!["pane-mouse 7 0 15 3 m\n".to_string()]
         );
     }
@@ -958,7 +1359,7 @@ mod copy_release_repin_tests {
     #[test]
     fn a_click_never_repins() {
         assert_eq!(
-            copy_release_commands(7, false, Some((3, 14)), (14, 3)),
+            copy_release_commands(7, false, Some((3, 14)), (14, 3), 0, 80),
             vec!["pane-mouse 7 0 14 3 m\n".to_string()]
         );
     }
@@ -1074,12 +1475,7 @@ fn is_on_separator(layout: &LayoutJson, area: Rect, x: u16, y: u16) -> bool {
 /// In zoom mode this must mirror `render_layout_json`: only the visible child
 /// is traversed, and it keeps the full parent area. Mouse hit-testing and
 /// pane-relative coordinates would otherwise retain the pre-zoom split offset.
-pub(crate) fn collect_pane_rects(
-    node: &LayoutJson,
-    area: Rect,
-    zoomed: bool,
-    out: &mut Vec<(usize, Rect)>,
-) {
+pub(crate) fn collect_pane_rects(node: &LayoutJson, area: Rect, zoomed: bool, out: &mut Vec<(usize, Rect)>) {
     match node {
         LayoutJson::Leaf { id, .. } => {
             out.push((*id, area));
@@ -1385,8 +1781,22 @@ pub(crate) fn render_float_overlays(
             // single/simple/number/spaces/unknown -> plain line box
             _ => Some(BorderType::Plain),
         };
+        // A float's own -S/-R border style and -s content style, set by
+        // new-pane, go over the session's (tmux sets them as the pane's own
+        // options, cmd-split-window.c).
+        let own_border = if fl.focused { &fl.astyle } else { &fl.bstyle };
         let pane_border_style = if fl.focused { active_border_style } else { border_style };
+        let pane_border_style = if own_border.is_empty() {
+            pane_border_style
+        } else {
+            complete_pane_border_colors(pane_border_style.patch(crate::style::parse_tmux_style(own_border)))
+        };
         let window_style = window_styles.for_pane(fl.focused);
+        let window_style = if fl.style.is_empty() {
+            window_style
+        } else {
+            Some(window_style.unwrap_or_default().patch(crate::style::parse_tmux_style(&fl.style)))
+        };
         let window_dim = window_styles.dim_for_pane(fl.focused);
         // Paths that paint straight from the window style take it pre dimmed;
         // `apply_window_content_style` dims the cell colours itself.
@@ -1415,6 +1825,7 @@ pub(crate) fn render_float_overlays(
                 if run.flags & 16 != 0 { style = style.add_modifier(Modifier::REVERSED); }
                 if run.flags & 32 != 0 { style = style.add_modifier(Modifier::SLOW_BLINK); }
                 if run.flags & 128 != 0 { style = style.add_modifier(Modifier::CROSSED_OUT); }
+                style = crate::rendering::with_overline(style, run.ol);
                 let run_w = run.width.max(1);
                 let text = if run.flags & 64 != 0 {
                     " ".repeat(run_w as usize)
@@ -1504,6 +1915,54 @@ pub struct CopyLnRender {
     pub hide_position: bool,
     pub num_style: Style,
     pub cur_style: Style,
+    /// Search match, current match and mark styles for `copy_hl` (#694).
+    pub hl: CopyHighlightStyles,
+}
+
+/// The three copy-mode highlight styles, tmux's `copy-mode-match-style`,
+/// `copy-mode-current-match-style` and `copy-mode-mark-style`.
+#[derive(Clone, Copy)]
+pub struct CopyHighlightStyles {
+    pub match_style: Style,
+    pub current_match_style: Style,
+    pub mark_style: Style,
+}
+
+impl Default for CopyHighlightStyles {
+    /// tmux's defaults (options-table.c, 3.4 to 3.7b).
+    fn default() -> Self {
+        CopyHighlightStyles {
+            match_style: crate::style::parse_tmux_style("bg=cyan,fg=black"),
+            current_match_style: crate::style::parse_tmux_style("bg=magenta,fg=black"),
+            mark_style: crate::style::parse_tmux_style("bg=red,fg=black"),
+        }
+    }
+}
+
+/// The style a copy-mode highlight gives the cell at row `r`, column `c`,
+/// or None. tmux's `window_copy_update_style` applies the mark first and the
+/// search marks over it, and the marked cell itself has its colours swapped.
+pub(crate) fn copy_highlight_style(hl: &[[u16; 4]], r: u16, c: u16, styles: &CopyHighlightStyles) -> Option<Style> {
+    let mut best: Option<u16> = None;
+    // Higher wins: current match 4, match 3, marked cell 2, marked line 1.
+    let rank = |k: u16| match k { 1 => 4, 0 => 3, 3 => 2, _ => 1 };
+    for h in hl {
+        if h[0] == r && c >= h[1] && c <= h[2] {
+            if best.map_or(true, |b| rank(h[3]) > rank(b)) { best = Some(h[3]); }
+        }
+    }
+    match best? {
+        0 => Some(styles.match_style),
+        1 => Some(styles.current_match_style),
+        3 => {
+            let m = styles.mark_style;
+            let mut s = m;
+            s.fg = m.bg;
+            s.bg = m.fg;
+            Some(s)
+        }
+        _ => Some(styles.mark_style),
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1579,6 +2038,7 @@ pub(crate) fn render_popup_runs_line(
         if run.flags & 16 != 0 { style = style.add_modifier(Modifier::REVERSED); }
         if run.flags & 32 != 0 { style = style.add_modifier(Modifier::SLOW_BLINK); }
         if run.flags & 128 != 0 { style = style.add_modifier(Modifier::CROSSED_OUT); }
+        style = crate::rendering::with_overline(style, run.ol);
         let run_w = run.width.max(1);
         // ratatui-crossterm omits SGR 8 (HIDDEN), render as spaces. One space
         // per column of the run: the column accounting below advances by
@@ -1791,8 +2251,8 @@ pub(crate) fn draw_pane_border_arrows(
 /// turns the last selected cell into "text colour on the default background",
 /// which reads as if it were not selected at all -- the copy then looks one
 /// cell longer than the highlight even though the selection is correct.  The
-/// selection style already marks the cell, so the caller skips both when this
-/// returns true.
+/// selection style already marks the cell, so the caller does not reverse it
+/// when this returns true, and only parks the host cursor there.
 pub(crate) fn copy_cursor_in_selection(
     cr: u16,
     cc: u16,
@@ -1817,6 +2277,21 @@ pub(crate) fn copy_cursor_in_selection(
                 cr > sr && cr < er
             }
         }
+    }
+}
+
+/// Text as ratatui should lay it out: U+00AD SOFT HYPHEN becomes a space.
+///
+/// The emulator gives a soft hyphen one column (see `vt100::char_width`), but
+/// ratatui measures spans with `unicode-width`, which gives it zero. The rest of
+/// the row then lands one column left of the background runs that psmux sent,
+/// and the stripes of colour (such as `colorcolumn`) break up. A soft hyphen is
+/// invisible anyway, so a space draws the same.
+fn ratatui_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\u{AD}') {
+        std::borrow::Cow::Owned(text.replace('\u{AD}', " "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
     }
 }
 
@@ -1867,8 +2342,13 @@ pub fn render_layout_json(
             content,
             rows_v2,
             title,
+            // Sixel image descriptors (#431): positioned here and collected
+            // into FRAME_SIXELS for the post-draw emit path (M6).
+            images,
+            copy_hl,
         } => {
             let window_style = window_styles.for_pane(*active);
+            let hl_styles = copy_ln.map(|cfg| cfg.hl).unwrap_or_default();
             let window_dim = window_styles.dim_for_pane(*active);
             // Paths that paint straight from the window style take it pre
             // dimmed; `apply_window_content_style` dims the cell colours itself.
@@ -1876,6 +2356,37 @@ pub fn render_layout_json(
             // Reserve 1 row for the border label so it doesn't overlap content (#288).
             let has_border_label = border_status != "off" && !border_format.is_empty() && area.height > 1;
             let inner = pane_content_inner(area, border_status, border_format);
+            // ── Sixel: collect the visible part of each image for post-draw emit (#431) ──
+            // Mirror FRAME_HYPERLINKS: push geometry+id during render, defer the
+            // blob-cache-presence check to emit time (the cache is not in scope
+            // here). An image that sticks out of the pane's inner content rect,
+            // scrolled up past its top or past its right or bottom edge, is cut
+            // to the cells inside it when it is drawn, and the cells text has
+            // been written over since are left out, as Windows Terminal erases
+            // them.
+            for desc in images {
+                for &hidden in &desc.hid {
+                    crate::sixel::draw::frame_sixel_hid_push(desc.id, hidden);
+                }
+                let Some(part) = crate::sixel::scale::visible_cells(
+                    desc.row, desc.col, desc.cw, desc.ch, inner.width, inner.height,
+                ) else {
+                    continue;
+                };
+                for rect in crate::sixel::scale::drawn_rects(part, &desc.erased) {
+                    frame_sixels_push(SixelEmit {
+                        x: inner.x + rect.x,
+                        y: inner.y + rect.y,
+                        id: desc.id,
+                        cw: desc.cw,
+                        ch: desc.ch,
+                        i: rect.i,
+                        j: rect.j,
+                        rx: rect.rx,
+                        ry: rect.ry,
+                    });
+                }
+            }
             let mut lines: Vec<Line> = Vec::new();
             let use_full_cells = *copy_mode && *active && !content.is_empty();
             // If the source pane is larger than the preview area, reflow
@@ -1935,6 +2446,12 @@ pub fn render_layout_json(
                         if in_selection {
                             let ms = crate::style::parse_tmux_style(mode_style_str);
                             style = ms;
+                        } else if *copy_mode && *active && !copy_hl.is_empty() {
+                            // Search matches and the mark (#694); the selection,
+                            // drawn over them in tmux too, wins above.
+                            if let Some(hs) = copy_highlight_style(copy_hl, r, c, &hl_styles) {
+                                style = hs;
+                            }
                         }
                         if cell.inverse { style = style.add_modifier(Modifier::REVERSED); }
                         if cell.dim { style = style.add_modifier(Modifier::DIM); }
@@ -1943,14 +2460,15 @@ pub fn render_layout_json(
                         if cell.underline { style = style.add_modifier(Modifier::UNDERLINED); }
                         if cell.blink { style = style.add_modifier(Modifier::SLOW_BLINK); }
                         if cell.strikethrough { style = style.add_modifier(Modifier::CROSSED_OUT); }
-                        let text: &str = if cell.hidden {
+                        style = crate::rendering::with_overline(style, cell.overline);
+                        let text = ratatui_text(if cell.hidden {
                             " "
                         } else if cell.text.is_empty() {
                             " "
                         } else {
                             &cell.text
-                        };
-                        let char_width = vt100::str_width(text) as u16;
+                        });
+                        let char_width = vt100::str_width(&text) as u16;
                         if char_width >= 2 && c + char_width > max_c {
                             spans.push(Span::styled(" ", style));
                             c += 1;
@@ -2007,13 +2525,14 @@ pub fn render_layout_json(
                         }
                         if run.flags & 32 != 0 { style = style.add_modifier(Modifier::SLOW_BLINK); }
                         if run.flags & 128 != 0 { style = style.add_modifier(Modifier::CROSSED_OUT); }
+                        style = crate::rendering::with_overline(style, run.ol);
                         let run_w = run.width.max(1);
                         let text = if run.flags & 64 != 0 {
                             " ".repeat(run_w as usize)
                         } else if run.text.is_empty() {
                             " ".to_string()
                         } else {
-                            run.text.clone()
+                            ratatui_text(&run.text).into_owned()
                         };
                         if c + run_w > inner.width {
                             let avail = (inner.width - c) as usize;
@@ -2130,20 +2649,26 @@ pub fn render_layout_json(
             if *copy_mode && *active {
                 if let (Some(cr), Some(cc)) = (copy_cursor_row, copy_cursor_col) {
                     let cr = (*cr).min(inner.height.saturating_sub(1));
-                    // The gutter shifts content right, so the cursor shifts too.
+                    // The gutter shifts content right, so the cursor shifts
+                    // too. A mouse column is brought back through the same
+                    // shift on the way in, so the two directions are one pair
+                    // of functions (tmux `window_copy_cursor_offset` and
+                    // `window_copy_cursor_unoffset`).
                     let cc = (*cc).min(inner.width.saturating_sub(1).saturating_sub(gutter_w));
                     let cy = inner.y + cr;
-                    let cx = inner.x + gutter_w + cc;
+                    let cx = inner.x + crate::copy_line_numbers::cursor_offset(
+                        gutter_w as usize, cc as usize, inner.width as usize) as u16;
                     // While a selection is on screen the copy cursor sits on one
-                    // of its endpoints.  Reversing that cell (and parking the
-                    // host terminal's cursor on it) turns a selected cell into
-                    // "text colour on the default background", which reads as if
-                    // the last selected cell were *not* selected: users then
-                    // report the copy as one cell longer than the highlight,
-                    // even though the selection itself is right.  The selection
-                    // style already marks the cell, so leave it alone and keep
-                    // the host cursor off it (skipping set_cursor_position also
-                    // keeps ratatui's ?25l, i.e. hides it for this frame).
+                    // of its endpoints.  Reversing that cell turns a selected
+                    // cell into "text colour on the default background", which
+                    // reads as if the last selected cell were *not* selected:
+                    // users then reported the copy as one cell longer than the
+                    // highlight (4853ddd).  So the cell keeps the selection
+                    // style.  The host terminal's cursor still goes there, which
+                    // is how tmux shows the copy cursor inside a selection (it
+                    // is the terminal's own cursor, window-copy.c moves it to
+                    // cx/cy): hiding it as well left `o` (other-end) with no
+                    // visible effect (discussion #694).
                     let cursor_in_selection = copy_cursor_in_selection(
                         cr,
                         cc,
@@ -2151,8 +2676,8 @@ pub fn render_layout_json(
                         (*sel_end_row).zip(*sel_end_col),
                         sel_mode.as_deref().unwrap_or("char"),
                     );
+                    f.set_cursor_position((cx, cy));
                     if !cursor_in_selection {
-                        f.set_cursor_position((cx, cy));
                         let buf = f.buffer_mut();
                         let buf_area = buf.area;
                         if cy >= buf_area.y && cy < buf_area.y + buf_area.height
@@ -2325,6 +2850,131 @@ const RECONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// either way.
 const ATTACH_CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
 
+/// The value of `last_sent_size` that means "the server has not been told this
+/// client's size". The size-send check is a plain `!=`, so this sentinel makes
+/// the next loop tick report the size again.
+///
+/// Two things set it back: the server's `status_lines` changing (the content
+/// height the server needs changes with it), and a reconnect. The reconnect one
+/// is not an optimisation: the server keys `client_sizes` on the connection and
+/// a reconnect is a new connection with a new server-side client id, so the
+/// size the window was being sized from died with the old id. Without the
+/// reset, an idle desktop client that got torn down and reconnected became
+/// invisible to `window-size latest` for the rest of its life, and the window
+/// stayed at the other (phone/SSH) client's size even after that client left
+/// (see `tests-rs/test_client_size_after_reconnect.rs`).
+const SIZE_NOT_REPORTED: (u16, u16) = (0, 0);
+
+/// Rows the status line takes from the terminal, which is what the client
+/// subtracts before it reports its size to the server (issue #883). With
+/// `status off` that is zero, as in tmux, where `status_line_size` returns
+/// `s->statuslines` (status.c:113) and that is 0 for off; the window then gets
+/// `tty.sy - 0` rows (resize.c:194, resize.c:299). The draw already gives the
+/// panes every row when the status is off, so reserving a row here left the
+/// panes one row short of what the client draws and the bottom row blank.
+pub(crate) fn status_rows_reserved(status_visible: bool, status_lines: usize) -> u16 {
+    if status_visible { status_lines.max(1).min(u16::MAX as usize) as u16 } else { 0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientTerminal {
+    WindowsTerminal,
+    WezTerm,
+    Alacritty,
+    AnsiConEmu,
+    ClassicConsole,
+    Unknown,
+}
+
+fn identify_client_terminal(
+    env: impl Fn(&str) -> Option<String>,
+    classic_console: impl Fn() -> bool,
+) -> ClientTerminal {
+    use ClientTerminal::*;
+    let conemu_pid = env("ConEmuPID");
+    let conemu_ansi = env("ConEmuANSI");
+    let wt_session = env("WT_SESSION");
+    let wt_profile = env("WT_PROFILE_ID");
+    let program = env("TERM_PROGRAM");
+    let version = env("TERM_PROGRAM_VERSION");
+    let wezterm_pane = env("WEZTERM_PANE");
+    let alacritty_log = env("ALACRITTY_LOG");
+    let modern = [&wt_session, &wt_profile, &program, &version, &wezterm_pane, &alacritty_log];
+    let modern_present = modern.iter().any(|value| value.is_some());
+    if ["TERMINAL_EMULATOR", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter().any(|name| env(name).is_some())
+        || modern.into_iter().flatten().any(|value| value.is_empty())
+    {
+        return Unknown;
+    }
+    if conemu_pid.is_some() || conemu_ansi.is_some() {
+        return if !modern_present && conemu_pid.is_some_and(|pid| !pid.is_empty())
+            && conemu_ansi.as_deref() == Some("ON")
+        { AnsiConEmu } else { Unknown };
+    }
+    if modern_present {
+        let windows_terminal = wt_session.is_some() || wt_profile.is_some();
+        let wezterm = wezterm_pane.is_some() || program.as_deref() == Some("WezTerm");
+        let alacritty = alacritty_log.is_some();
+        if program.as_deref().is_some_and(|name| name != "WezTerm")
+            || (version.is_some() && !wezterm)
+        {
+            return Unknown;
+        }
+        return match (windows_terminal, wezterm, alacritty) {
+            (true, false, false) => WindowsTerminal,
+            (false, true, false) => WezTerm,
+            (false, false, true) => Alacritty,
+            _ => Unknown,
+        };
+    }
+    if classic_console() { ClassicConsole } else { Unknown }
+}
+
+fn advertise_color_256(terminal: ClientTerminal) -> bool {
+    match terminal {
+        ClientTerminal::WindowsTerminal | ClientTerminal::WezTerm | ClientTerminal::Alacritty
+        | ClientTerminal::AnsiConEmu | ClientTerminal::ClassicConsole | ClientTerminal::Unknown => true,
+    }
+}
+
+fn advertise_rgb(terminal: ClientTerminal) -> bool {
+    match terminal {
+        ClientTerminal::WindowsTerminal | ClientTerminal::WezTerm | ClientTerminal::Alacritty
+        | ClientTerminal::AnsiConEmu | ClientTerminal::ClassicConsole | ClientTerminal::Unknown => true,
+    }
+}
+
+fn advertise_hyperlinks(terminal: ClientTerminal) -> bool {
+    match terminal {
+        ClientTerminal::AnsiConEmu | ClientTerminal::ClassicConsole => false,
+        ClientTerminal::WindowsTerminal | ClientTerminal::WezTerm | ClientTerminal::Alacritty
+        | ClientTerminal::Unknown => true,
+    }
+}
+
+fn advertise_title(terminal: ClientTerminal) -> bool {
+    match terminal {
+        ClientTerminal::WindowsTerminal | ClientTerminal::WezTerm | ClientTerminal::Alacritty
+        | ClientTerminal::AnsiConEmu | ClientTerminal::ClassicConsole | ClientTerminal::Unknown => true,
+    }
+}
+
+fn reported_terminal_features(
+    env: impl Fn(&str) -> Option<String>,
+    classic_console: impl Fn() -> bool,
+) -> crate::terminal_features::TerminalFeatures {
+    use crate::terminal_features::TerminalFeatures;
+    let terminal = identify_client_terminal(env, classic_console);
+    let mut bits = 0;
+    // Unknown terminals retain each feature's compatibility advertisement.
+    if advertise_color_256(terminal) { bits |= TerminalFeatures::COLOR_256.bits(); }
+    if advertise_rgb(terminal) { bits |= TerminalFeatures::RGB.bits(); }
+    if advertise_hyperlinks(terminal) { bits |= TerminalFeatures::HYPERLINKS.bits(); }
+    if advertise_title(terminal) { bits |= TerminalFeatures::TITLE.bits(); }
+    TerminalFeatures::from_bits(bits)
+}
+
 fn establish_connection_with_timeout(
     addr: &str,
     key: &str,
@@ -2368,7 +3018,20 @@ fn establish_connection_with_timeout(
     // results were discarded; now they are at least reported when the reconnect
     // trace is on.
     let persistent_res = writer.write_all(b"PERSISTENT\n");
-    let attach_res = writer.write_all(b"client-attach\n");
+    // This client's environment, for the server's update-environment (tmux's
+    // client sends its environ in MSG_IDENTIFY_ENVIRON, #775). It must come
+    // BEFORE client-attach, which is what applies it.
+    {
+        use base64::Engine;
+        let block = crate::client_env::encode_env_block(std::env::vars_os());
+        let line = format!("client-environ {}\n", base64::engine::general_purpose::STANDARD.encode(&block));
+        let _ = writer.write_all(line.as_bytes());
+    }
+    let features = reported_terminal_features(
+        |name| std::env::var(name).ok(), crate::platform::is_classic_console_output,
+    );
+    let attach = format!("client-attach features={:#x}\n", features.bits());
+    let attach_res = writer.write_all(attach.as_bytes());
     if (persistent_res.is_err() || attach_res.is_err()) && crate::debug_log::reconnect_log_enabled() {
         crate::debug_log::reconnect_log(&format!(
             "handshake write FAILED: persistent={:?} client-attach={:?}",
@@ -2389,6 +3052,13 @@ fn establish_connection_with_timeout(
             );
         }
     }
+    // `attach -r` (issue #724): ask to be a read only client. Like the last
+    // session above it must follow client-attach, and it is resent on every
+    // reconnect because the flag lives on the connection. Sent only when set,
+    // so a normal attach is byte-identical to before.
+    if std::env::var("PSMUX_CLIENT_READONLY").map(|v| v == "1").unwrap_or(false) {
+        let _ = writer.write_all(b"client-flags read-only\n");
+    }
     // Issue #473: report the host terminal's colors (queried once at client
     // startup) so the server can answer pane color queries (OSC 4/10/11,
     // CSI ?996n) with the real palette instead of the Campbell fallback.
@@ -2399,7 +3069,11 @@ fn establish_connection_with_timeout(
 
     // 2-second read timeout keeps the thread from blocking forever on process exit.
     let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
-    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<String>();
+    // A frame queued behind another frame replaces it, so a terminal that
+    // stops reading cannot pile up frames here, and the reader never blocks:
+    // blocking it would stall the server's writer into its 5 s write timeout
+    // and get this client dropped. See client_frame_queue.rs.
+    let (frame_tx, frame_rx) = crate::client_frame_queue::frame_queue();
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = String::with_capacity(64 * 1024);
@@ -2444,7 +3118,7 @@ fn establish_connection_with_timeout(
             // directives like SWITCH want to be acted on now. Both are rare
             // enough that they cannot spin.
             let worth_waking = line.trim_end() != "NC";
-            if frame_tx.send(line).is_err() { return; }
+            if !frame_tx.send(line) { return; }
             if worth_waking {
                 // Break the main loop out of its console wait NOW. Without this
                 // the frame sits in the channel until the poll interval expires.
@@ -2457,7 +3131,7 @@ fn establish_connection_with_timeout(
 }
 
 /// A live connection: write half + incoming-frame channel.
-type Connection = (std::net::TcpStream, std::sync::mpsc::Receiver<String>);
+type Connection = (std::net::TcpStream, crate::client_frame_queue::FrameReceiver);
 
 /// The one answer to a connection that has gone away, whoever notices first.
 ///
@@ -2706,7 +3380,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     crate::session::touch_session_activity(&name);
     // The name this client keeps restamping while the user types. `None` for a
     // warm (standby) session, which is internal and never a routing candidate.
-    let activity_name: Option<String> =
+    // A rename-session moves it along with `current_session` (below), as the
+    // server moves the stamp itself (carry_session_activity_file).
+    let mut activity_name: Option<String> =
         if crate::session::is_warm_session(&name) { None } else { Some(name.clone()) };
 
     // ── Open persistent TCP connection ───────────────────────────────────
@@ -2756,6 +3432,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // default (root) table. The prefix key always wins and forces the prefix
     // table, exactly as in `server_client_handle_key`'s `table_changed` block.
     let mut key_table_latch: Option<String> = None;
+    // Tables the server set without the client (CLI, command prompt,
+    // run-shell, hooks) arrive in the state frame and are adopted here.
+    let mut key_table_sync = KeyTableSync::default();
     // Track whether IME was open before we suppressed it for prefix mode (issue #286).
     #[cfg(windows)]
     let mut ime_was_open = false;
@@ -2763,22 +3442,82 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     let mut renaming = false;
     let mut session_renaming = false;
     let mut rename_buf = String::new();
-    let mut pane_renaming = false;
-    let mut pane_title_buf = String::new();
+    // Where the cursor sits in `rename_buf`, counted in characters back from
+    // the end, the way the copy-mode prompts count it
+    // (`AppState::copy_prompt_back`). Zero is the end, where a prompt that has
+    // just opened puts it.
+    let mut rename_back: usize = 0;
+    // What C-w last cut, for C-y to insert again. One for the command prompt
+    // and the rename overlay, as tmux keeps one `prompt_saved` per client:
+    // only one of them is open at a time, and each opening clears it. The
+    // next prompt of a `-p a,b` keeps it, as tmux's status_prompt_update does.
+    let mut prompt_saved: Option<String> = None;
+    // The server's `word-separators`, which C-w, M-f and M-b split words with
+    // at the command prompt and the rename overlay. It arrives with every
+    // frame; before the first one no prompt can be open.
+    let mut word_separators = String::new();
     let mut command_input = false;
     let mut command_buf = String::new();
-    let mut command_cursor: usize = 0;
+    // Characters from the END of `command_buf`, the way the shared prompt
+    // editor and the rename overlay count (`copy_mode::prompt_edit`).
+    let mut command_back: usize = 0;
     let mut command_history: Vec<String> = Vec::new();
     let mut command_history_idx: usize = 0;
     // Template for command-prompt -I '#W' 'rename-window "%%"' style bindings.
     // When set, Enter substitutes %% with user input and executes the template.
     let mut command_template: Option<String> = None;
+    // `command-prompt -k` / `-1`: the next key, or character, answers the
+    // prompt on its own (status.c:1438 to :1470). Set on every open.
+    let mut command_key_answer = false;
+    let mut command_single = false;
+    // `-N`: digits only, any other key answers and then acts as itself.
+    let mut command_numeric = false;
+    // `-T search`: this prompt walks `search_history`, not `command_history`.
+    let mut command_search = false;
+    let mut search_history: Vec<String> = Vec::new();
+    // `-p a,b`: the prompts still to ask, and the answers given so far
+    // (cmd_command_prompt_callback, cmd-command-prompt.c:180).
+    let mut command_prompt_queue: Vec<(Option<String>, String)> = Vec::new();
+    let mut command_answers: Vec<String> = Vec::new();
+    // A prompt the server asked for (`psmux command-prompt`, a hook): its
+    // request id, reported back with `prompt-done <id>` once it closes, so
+    // a waiting command line returns (#789 follow up).
+    let mut command_request_id: Option<u64> = None;
+    let mut last_prompt_request_id: u64 = 0;
+    let mut prompt_done_pending: Vec<u64> = Vec::new();
+    // The server has a prompt open (a copy mode prompt): its frame carries the
+    // prompt's cursor. Every key goes to that prompt, the prefix key included.
+    let mut srv_prompt_open = false;
     // Custom prompt label from command-prompt -p 'prompt:'
     let mut command_prompt_label: Option<String> = None;
+    // Open the command prompt: the one place a prefix binding's prompt and a
+    // prompt the server asked for (#789 follow up) are set up, so the two
+    // behave the same. `$prompts` is one `(label, initial text)` per prompt.
+    macro_rules! open_command_prompt {
+        ($prompts:expr, $template:expr, $key:expr, $single:expr, $numeric:expr, $search:expr) => {{
+            let mut prompts: Vec<(Option<String>, String)> = $prompts;
+            let (label, initial) = if prompts.is_empty() { (None, String::new()) } else { prompts.remove(0) };
+            let single: bool = $single;
+            let numeric: bool = !single && $numeric;
+            let key: bool = !single && !numeric && $key;
+            let search: bool = $search;
+            command_input = true;
+            command_buf = initial;
+            command_back = 0;
+            prompt_saved = None;
+            command_prompt_label = label;
+            command_prompt_queue = prompts;
+            command_answers = Vec::new();
+            command_template = $template;
+            command_key_answer = key;
+            command_single = single;
+            command_numeric = numeric;
+            command_search = search;
+            command_history_idx = if search { search_history.len() } else { command_history.len() };
+        }};
+    }
     // Track active window name from last dump-state for #W expansion
     let mut active_window_name = String::new();
-    let mut window_idx_input = false;
-    let mut window_idx_buf = String::new();
 
     let mut tree_chooser = false;
     // The VISIBLE rows of the chooser, which is what tmux calls line_list:
@@ -2788,6 +3527,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // but never reach tree_entries, matching mode_tree_build_lines, which only
     // recurses into the children of an expanded item.
     let mut tree_all: Vec<(bool, usize, usize, String, String)> = Vec::new();
+    // (session base, window id) -> window index, for the `=s:idx.` target a
+    // choose-tree template is given (tmux window_tree_get_target).
+    let mut tree_win_index: std::collections::HashMap<(String, usize), usize> = std::collections::HashMap::new();
+    // choose-tree's template argument (#912): run for the chosen row in
+    // place of the chooser's own switch. None for prefix w / prefix s.
+    let mut chooser_template: Option<String> = None;
     // Indices into tree_all that are collapsed. Seeded by
     // choose_tree::default_collapsed so every window starts collapsed, which is
     // what `choose-tree -w` (the command prefix+w runs) does in tmux.
@@ -2797,12 +3542,32 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     let mut tree_vis_map: Vec<usize> = Vec::new();
     let mut tree_selected: usize = 0;
     let mut tree_scroll: usize = 0;
+    // How many list rows each chooser drew on its last frame. tmux pages by
+    // `mtd->height`, the list height (mode-tree.c:1318-1333), so Page Up and
+    // Page Down read these instead of a fixed 10 (discussion #776).
+    let mut tree_page_h: usize = 10;
+    let mut session_page_h: usize = 10;
+    let mut buffer_page_h: usize = 10;
     let mut buffer_chooser = false;
-    let mut buffer_entries: Vec<(usize, usize, String)> = Vec::new();  // (index, byte_len, preview)
+    let mut buffer_entries: Vec<(String, usize, String)> = Vec::new();  // (name, byte_len, preview)
     let mut buffer_selected: usize = 0;
     let mut buffer_scroll: usize = 0;
     // Digit-jump buffer for the choose-buffer picker.
     let mut buffer_num_buffer = String::new();
+    // Open the buffer chooser: the one place prefix = and the prompt's
+    // choose-buffer fetch its rows. With no buffers there is no chooser.
+    macro_rules! open_buffer_chooser {
+        () => {{
+            buffer_chooser = true;
+            buffer_selected = 0;
+            buffer_scroll = 0;
+            buffer_num_buffer.clear();
+            buffer_entries = fetch_buffer_entries(port, &session_key);
+            if buffer_entries.is_empty() {
+                buffer_chooser = false;
+            }
+        }};
+    }
     let mut session_chooser = false;
     let mut session_entries: Vec<(String, String)> = Vec::new();
     let mut session_selected: usize = 0;
@@ -2836,15 +3601,38 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     let mut popup_drag_anchor: (u16, u16) = (0, 0);
     let mut popup_initial_offset: (i32, i32) = (0, 0);
     let mut popup_rect_last: Option<Rect> = None;
-    let mut confirm_cmd: Option<String> = None;  // pending kill confirmation
-    let current_session = name.clone();
-    let mut last_sent_size: (u16, u16) = (0, 0);
+    let mut confirm_cmd: Option<crate::confirm::PendingConfirm> = None;  // pending confirm-before
+    // The kill a chooser's `x` has asked about and is waiting on, with the
+    // chooser still open behind it, the way tmux's `status_prompt_set(...
+    // PROMPT_SINGLE ...)` leaves the mode open behind its own prompt
+    // (`window-tree.c:1306`).
+    let mut chooser_kill: Option<ChooserKill> = None;
+    // Whether any overlay was up on the previous loop pass, so the pass that
+    // closes one still draws a frame (#767): see `overlay_closed` below.
+    let mut prev_overlays_active = false;
+    // The port file base of this client's own session: under `-L ns` it reads
+    // `ns__name`. The choosers, prefix ( and ) and choose-buffer find "this
+    // session" by it, so it follows a rename-session: each parsed frame carries
+    // the live name (`session_name`) and session_base_after_rename turns it
+    // back into a base. The port and key this client attached with (`port`,
+    // `session_key`) need no such care, because a rename keeps both.
+    let mut current_session = name.clone();
+    // The namespace that base lives in, fixed at attach (see
+    // session_base_after_rename for why it is not read off a renamed base).
+    let own_namespace = client_namespace(&name);
+    // What the session is CALLED, as against `current_session`, which is the
+    // port file base. The server puts the live name in every frame
+    // (`session_name`, issue #7 batch D), so this follows a rename. Until the
+    // first frame lands there is nothing better than the base to show.
+    let mut session_label = name.clone();
+    let mut last_sent_size: (u16, u16) = SIZE_NOT_REPORTED;
     let mut last_status_lines: u16 = 1; // track server's status_lines for correct client-size height
     let mut last_dump_time = Instant::now() - Duration::from_millis(250);
     let mut force_dump = true;
     let mut last_tree: Vec<WinTree> = Vec::new();
     // Default prefix is Ctrl+B, updated dynamically from server config
-    let mut prefix_key: (KeyCode, KeyModifiers) = (KeyCode::Char('b'), KeyModifiers::CONTROL);
+    // None after `set prefix None` (#802): no key arms the prefix table.
+    let mut prefix_key: Option<(KeyCode, KeyModifiers)> = Some((KeyCode::Char('b'), KeyModifiers::CONTROL));
     // Precompute the raw control character for the default prefix
     let mut prefix_raw_char: Option<char> = Some('\x02');
     // Secondary prefix key (prefix2), default None
@@ -2875,6 +3663,35 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // mouse-drag-enter-copy-mode (mirror of the server option): a drag
     // enters copy mode instead of painting the client-side overlay.
     let mut mouse_drag_enter_copy_mode: bool = false;
+    // ctrl-wheel-zoom (mirror of the server option, default off): Ctrl+Wheel
+    // is handed back to the hosting Windows Terminal as its font zoom key.
+    let mut ctrl_wheel_zoom: bool = false;
+    // Whether MouseDragEnd1Pane still has its built-in default (copy and
+    // leave) in the copy-mode table; when it does not, a client-side drag
+    // selection ends in server copy mode so the binding decides.
+    let mut drag_end_default: bool = true;
+    // Client routed mouse keys that are not their built-in default.
+    let mut mouse_overrides: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // B built-in (or absent), U user binding, F to the program, D nothing.
+    let mouse_route = |m: &std::collections::HashMap<String, String>, name: &str, in_copy: bool| -> char {
+        m.get(name)
+            .and_then(|s| s.chars().nth(if in_copy { 1 } else { 0 }))
+            .unwrap_or('B')
+    };
+    // The key name a mouse event is looked up by: with modifiers held and a
+    // binding for the modified name (`M-MouseDown3Pane`), that name; else the
+    // plain one, whose built-in behaviour has always ignored modifiers.
+    let routed_name = |m: &std::collections::HashMap<String, String>, base: &str, mods: KeyModifiers| -> String {
+        if m.is_empty() || mods.is_empty() {
+            return base.to_string();
+        }
+        let mut n = String::new();
+        if mods.contains(KeyModifiers::CONTROL) { n.push_str("C-"); }
+        if mods.contains(KeyModifiers::ALT) { n.push_str("M-"); }
+        if mods.contains(KeyModifiers::SHIFT) { n.push_str("S-"); }
+        n.push_str(base);
+        if m.contains_key(&n) { n } else { base.to_string() }
+    };
     // When false, Ctrl+V is forwarded to the child app instead of being
     // intercepted for paste detection.
     let mut paste_detection_enabled: bool = true;
@@ -2887,7 +3704,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // (up to 300ms), then send as a single bracketed paste (send-paste).
     // If <3 chars arrive within 5ms, flush them as normal send-text.
     // NOTE: 5ms is short enough that human typing (max ~16 chars/sec = 62ms
-    // between keys) can never trigger the ≥3 char threshold, eliminating
+    // between keys) can never trigger the 3 char threshold, eliminating
     // false paste detection while still catching real pastes (which inject
     // dozens of chars in <2ms).
     // Pending chars being examined for paste detection.
@@ -2902,9 +3719,21 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // Set to true when Ctrl+V Release is seen — confirms the burst was a paste.
     #[cfg(windows)]
     let mut paste_confirmed: bool = false;
-    // Buffer size at previous stage2 timeout check — for growth detection.
+    // Length of paste_pend when it last grew, and when that was.  Stage 2
+    // ends on a real gap between characters, measured from the last arrival
+    // (see stage2_paste_is_over), not on whether two loop wake ups happened
+    // to straddle one.
     #[cfg(windows)]
-    let mut paste_stage2_last_len: usize = 0;
+    let mut paste_seen_len: usize = 0;
+    #[cfg(windows)]
+    let mut paste_last_growth: Option<Instant> = None;
+    // Set when a paste went out because stage 2 ran quiet.  It keeps a late
+    // Ctrl+V Release from reading the clipboard back (that would paste the
+    // same text twice), and, unlike paste_suppress_until, it never discards
+    // characters: what arrives after a stage 2 send was never sent, so it is
+    // more of the user's input, not a duplicate of it.
+    #[cfg(windows)]
+    let mut paste_fallback_suppress_until: Option<Instant> = None;
     // Suppression window: after right-click copy, discard text key events
     // for a short period to prevent VS Code ConPTY duplicate injection.
     // Declared on every platform because the right-click handler assigns it
@@ -2921,6 +3750,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // Windows paths ever populate it.
     #[allow(unused_variables)]
     let mut paste_gesture = PasteGesture::default();
+    // The Ctrl+V press that reached the client, if any (issue #858): with it,
+    // a release that nothing paste shaped preceded reads no clipboard, and an
+    // unbound press goes to the pane as C-v.
+    #[cfg(windows)]
+    let mut ctrlv_press = CtrlVPress::default();
     // Track an image Ctrl+V Press until Release so key repeats and the matching
     // Release do not forward the same paste more than once.
     #[cfg(windows)]
@@ -2934,6 +3768,28 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // One log line per held group, not one per loop turn.
     #[cfg(windows)]
     let mut paste_head_logged = false;
+    // Whether the key that opened the current pending group was a character
+    // typed with Shift alone (issue #766, see PasteHeadEvidence::shifted_head).
+    #[cfg(windows)]
+    let mut paste_head_shifted = false;
+    // The key that opened the current pending group, and whether its release
+    // has been read yet (see PasteHeadEvidence::head_released).
+    #[cfg(windows)]
+    let mut paste_head_key: Option<char> = None;
+    #[cfg(windows)]
+    let mut paste_head_released = false;
+    // Whether this client's input has ever carried a key release. The VT
+    // input route (PSMUX_VT_INPUT, ssh) has no release events at all, so a
+    // missing release proves nothing there and the head is judged as before.
+    #[cfg(windows)]
+    let mut key_releases_seen = false;
+    // And only the console record route reads a host's press and release
+    // pair from one buffer in one drain. The VT route parses them on a reader
+    // thread, so a pasted character's release can trail its press past the
+    // drain (measured: the 19045 drip under PSMUX_VT_INPUT=1 split 43 of 43
+    // characters out of the bracket), so there the head is judged as before.
+    #[cfg(windows)]
+    let release_shape_is_evidence = matches!(input, crate::ssh_input::InputSource::Crossterm { .. });
 
     // Track whether a modified Enter Press was already handled this keypress
     // cycle.  WezTerm sends Shift+Enter as Release-only (no Press), so we
@@ -2954,7 +3810,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     #[allow(unused_assignments)]
     let mut srv_popup_active = false;
     #[allow(unused_assignments)]
-    let mut srv_popup_command = String::new();
+    // The frame the server resolved for the open popup (#792).
+    let mut srv_popup_frame = crate::popup::PopupFrame::new("", "single", crate::popup::DEFAULT_POPUP_BORDER_STYLE, "");
     #[allow(unused_assignments)]
     let mut srv_popup_width: u16 = 80;
     #[allow(unused_assignments)]
@@ -2974,6 +3831,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     let mut srv_confirm_active = false;
     #[allow(unused_assignments)]
     let mut srv_confirm_prompt = String::new();
+    let mut srv_confirm_key = 'y';
+    let mut srv_confirm_default_yes = false;
     #[allow(unused_assignments)]
     let mut srv_menu_active = false;
     #[allow(unused_assignments)]
@@ -3034,10 +3893,15 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     fn default_status_lines() -> usize { 1 }
     fn default_status_visible() -> bool { true }
     fn default_repeat_time() -> u64 { 500 }
+    fn default_escape_time() -> u64 { crate::types::DEFAULT_ESCAPE_TIME_MS }
     fn default_bold_is_bright() -> bool { true }
+    // #431: default TRUE so a server without the `sixel` field still attempts
+    // rendering (a non-capable outer terminal simply ignores the DCS).
+    fn default_sixel() -> bool { true }
     fn default_paste_detection() -> bool { true }
     fn default_mouse_selection() -> bool { true }
     fn default_scroll_enter_copy_mode() -> bool { true }
+    fn default_true_drag_end() -> bool { true }
 
     /// A single key binding synced from the server.
     #[derive(serde::Deserialize, Clone, Debug)]
@@ -3081,6 +3945,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     struct DumpState {
         layout: LayoutJson,
         windows: Vec<WinStatus>,
+        /// The session's own name, which a `rename-session` changes under the
+        /// client's feet. The port file base cannot stand in for it.
+        #[serde(default)]
+        session_name: Option<String>,
         #[serde(default)]
         prefix: Option<String>,
         #[serde(default)]
@@ -3124,6 +3992,14 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         copy_mode_line_number_style: Option<String>,
         #[serde(default)]
         copy_mode_current_line_number_style: Option<String>,
+        /// copy-mode-match-style, copy-mode-current-match-style and
+        /// copy-mode-mark-style, sent only when the user set them (#694).
+        #[serde(default)]
+        copy_mode_match_style: Option<String>,
+        #[serde(default)]
+        copy_mode_current_match_style: Option<String>,
+        #[serde(default)]
+        copy_mode_mark_style: Option<String>,
         /// window-status-format (short key to save bandwidth)
         #[serde(default)]
         wsf: Option<String>,
@@ -3151,6 +4027,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// When true, hardcoded default keybindings are suppressed (set by unbind-key -a)
         #[serde(default)]
         defaults_suppressed: bool,
+        /// The key table the server holds for this client (`switch-client -T`),
+        /// absent for root. See `KeyTableSync`.
+        #[serde(default)]
+        key_table: Option<String>,
+        /// The session's `key-table` option, absent for root.
+        #[serde(default)]
+        default_key_table: Option<String>,
         /// scroll-enter-copy-mode option (mirror of server-side AppState field).
         /// When false, root key bindings that enter copy mode (e.g. PageUp ->
         /// copy-mode -u) are skipped so the key reaches the PTY (#284).
@@ -3162,6 +4045,18 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// instead of painting the client-side selection overlay.
         #[serde(default)]
         mouse_drag_enter_copy_mode: bool,
+        /// ctrl-wheel-zoom option (mirror of the server-side field).
+        #[serde(default)]
+        ctrl_wheel_zoom: bool,
+        /// MouseDragEnd1Pane is its built-in default (absent from an older
+        /// server: true).
+        #[serde(default = "default_true_drag_end")]
+        drag_end_default: bool,
+        /// Client routed mouse keys that lost their built-in default:
+        /// name -> two dispatch letters (outside / inside copy mode), see
+        /// mouse_keys::client_overrides. Empty from an older server.
+        #[serde(default)]
+        mouse_overrides: std::collections::HashMap<String, String>,
         /// pwsh-mouse-selection option (mirror of server-side AppState field)
         #[serde(default)]
         pwsh_mouse_selection: bool,
@@ -3215,6 +4110,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// Used as fallback when no child process has set a cursor shape.
         #[serde(default)]
         cursor_style_code: Option<u8>,
+        /// `cursor-blink` when it was set and `cursor-style` names no shape,
+        /// `null` otherwise. A shape carries its own blink in the DECSCUSR
+        /// code above; this is the blink on its own, which only DEC private
+        /// mode 12 can express.
+        #[serde(default)]
+        cursor_blink_mode: Option<bool>,
         /// One-shot clipboard text (base64-encoded) for OSC 52 delivery.
         #[serde(default)]
         clipboard_osc52: Option<String>,
@@ -3236,12 +4137,29 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// Repeat key timeout in ms (default: 500, synced from server)
         #[serde(default = "default_repeat_time")]
         repeat_time: u64,
+        /// escape-time in ms (issue #841 follow up): bounds how long the
+        /// input layer may hold an ambiguous Escape.
+        #[serde(default = "default_escape_time")]
+        escape_time: u64,
         /// bold-is-bright option (issue #425): controls whether the console
         /// writer rewrites crossterm's 256-indexed basic colors to standard SGR.
         /// The writer lives in this client process, so the value is synced from
         /// the server and pushed into the writer's atomic each frame.
         #[serde(default = "default_bold_is_bright")]
         bold_is_bright: bool,
+        /// Sixel option gate (#431): false when the server-side `sixel`
+        /// option is off. Defaults TRUE so an older server still attempts
+        /// render. A newer server sends the option itself in `sixel_mode`.
+        #[serde(default = "default_sixel")]
+        sixel: bool,
+        /// The server-side `sixel` option, off/on/auto.
+        #[serde(default)]
+        sixel_mode: Option<String>,
+        /// One-shot-per-id sixel blob map (#431): stringified image id -> base64
+        /// of the raw ESC P..ST bytes. Shipped ONCE per id (empty {} on steady
+        /// frames), so the client accumulates these into a persistent cache.
+        #[serde(default)]
+        image_blobs: std::collections::HashMap<String, String>,
         /// Whether a pane is currently zoomed (borders should be hidden)
         #[serde(default)]
         zoomed: bool,
@@ -3251,6 +4169,16 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         popup_active: bool,
         #[serde(default)]
         popup_command: Option<String>,
+        /// Popup frame (#792): title, border line set, border style and
+        /// content style, resolved by the server (crate::popup::popup_frame_wire).
+        #[serde(default)]
+        popup_title: String,
+        #[serde(default)]
+        popup_border_lines: Option<String>,
+        #[serde(default)]
+        popup_border_style: Option<String>,
+        #[serde(default)]
+        popup_style: String,
         #[serde(default)]
         popup_width: Option<u16>,
         #[serde(default)]
@@ -3277,6 +4205,16 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         confirm_active: bool,
         #[serde(default)]
         confirm_prompt: Option<String>,
+        /// The confirm overlay's `-c` key and `-y` (absent from an older
+        /// server: `y`, and Enter answers no).
+        #[serde(default)]
+        confirm_key: Option<String>,
+        #[serde(default)]
+        confirm_default_yes: bool,
+        /// A command prompt the server asks one client to open (#789 follow
+        /// up): `psmux command-prompt`, or one a hook ran.
+        #[serde(default)]
+        prompt_request: Option<crate::types::PromptRequest>,
         /// Menu overlay active
         #[serde(default)]
         menu_active: bool,
@@ -3295,6 +4233,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// Status bar message from display-message (without -p)
         #[serde(default)]
         status_message: Option<String>,
+        /// Byte offset of the cursor inside `status_message`, sent only when
+        /// the message is an open copy-mode prompt (search, goto line, or a
+        /// command prompt from the copy-mode table). `None` for a
+        /// display-message, which has no cursor of its own.
+        #[serde(default)]
+        status_cursor: Option<usize>,
+        /// Byte length of that prompt's label, the part before the typed
+        /// text. Only the text after it scrolls when the prompt outgrows the
+        /// line, so the label stays readable (tmux status.c:922 to :948).
+        #[serde(default)]
+        status_label: Option<usize>,
         /// Customize-mode overlay active
         #[serde(default)]
         customize_active: bool,
@@ -3367,6 +4316,26 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     let mut rsel_block: bool = false;
     let mut selection_changed = false; // forces redraw for selection overlay
     let mut border_drag = false; // true when dragging a pane separator (resize)
+    // A press on a separator whose MouseDrag1Border lost its built-in
+    // default: the dispatch letter (U runs the binding on every drag motion,
+    // F / D do nothing), until the release.
+    let mut border_drag_route: Option<char> = None;
+    // A left press in a pane while MouseDown1Pane or MouseDrag1Pane lost its
+    // built-in default: (pane, rect, press route, drag route, press cell
+    // pane-relative, drag handed to copy mode yet). The whole gesture then
+    // goes through the key tables instead of the client selection.
+    let mut pane_gesture: Option<(usize, Rect, char, char, (i16, i16), bool)> = None;
+    // tmux's click timer for the status line, used only while a
+    // Second/Double/TripleClick1Status binding exists: (presses so far, the
+    // window's end, target, col, row).
+    let mut status_clicks: Option<(u8, Instant, String, u16, u16)> = None;
+    // The copy-mode line number mode and scrollback size the frames are being
+    // painted with, which is what the gutter width is computed from. Kept out
+    // here because a copy-mode release re-reports a cell the server gave as a
+    // content column, and a mouse report carries a view column
+    // (`copy_release_repin`).
+    let mut client_copy_ln: (crate::copy_line_numbers::CopyLnMode, usize) =
+        (crate::copy_line_numbers::CopyLnMode::Off, 0);
     // Track rendered tab positions for accurate mouse click detection.
     // (row, window_display_idx, x_start, x_end) — one entry per clickable tab
     // span, on WHICHEVER status row it renders (#593: multi-row bars carry
@@ -3397,13 +4366,30 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // Buffered OSC 52 clipboard text — written AFTER terminal.draw() to
     // avoid corrupting ratatui's output buffer.
     let mut pending_osc52: Option<String> = None;
-    let mut pending_bell = false;
     // Last OSC 0 (host terminal title) value emitted to the host terminal.
     // Tracked across iterations so we only re-emit when the title changes.
     let mut last_emitted_host_title: Option<String> = None;
     // Issue #269: last OSC 9;4 (host terminal progress) value emitted.
     // Same debounce pattern as host_title.
     let mut last_emitted_host_progress: Option<String> = None;
+    // ── Sixel graphics (#431) ───────────────────────────────────────
+    // Session-lifetime blob cache: image id -> decoded raw ESC P..ST bytes.
+    // Blobs are shipped ONCE per id in the dump-state `image_blobs` map, so
+    // this MUST persist across frames (declared outside the per-frame loop).
+    // M6 reads this cache to re-emit visible images each frame.
+    let mut image_blob_cache: std::collections::HashMap<u64, Vec<u8>> =
+        std::collections::HashMap::new();
+    // Images decoded from those blobs and the parts drawn of them, for an
+    // image the pane cuts or a terminal whose cells are not 10 by 20.
+    let mut sixel_draw_cache = crate::sixel::draw::SixelDrawCache::default();
+    // Latest value of the server `sixel` option, refreshed each frame
+    // (deferred init: assigned at the top of every frame before any read).
+    // M6 gates its emit block on this (plus outer-terminal capability).
+    let mut sixel_mode: crate::types::SixelMode;
+    // The images the last frame left on the outer terminal, and the screen
+    // size it was drawn at (plan_sixel_frame).
+    let mut last_sixel_drawn: Vec<SixelEmit> = Vec::new();
+    let mut last_sixel_area = Rect::default();
     // VT input mode (SSH / JediTerm / WezTerm): used to pick the Win32
     // caret path below.  The periodic mouse-enable refresh keyed off
     // last_mouse_enable runs in EVERY input mode via send_mouse_keepalive —
@@ -3415,7 +4401,233 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // ── Cursor blink stabilisation ──────────────────────────────────
     // Cache the last-sent DECSCUSR code so we only write it when it
     // actually changes (avoids resetting WT's blink timer every frame).
-    let mut last_cursor_style: u8 = 255;
+    //
+    // It starts at 0, the code for "no shape asserted", because that is the
+    // state the terminal is in before this client writes anything: whatever
+    // cursor its user configured. A frame that also wants 0 therefore writes
+    // nothing, and the reset goes out only to undo a shape this client itself
+    // sent. tmux keeps the same latch and the same rule in
+    // `tty_update_cursor` (tty.c): for `SCREEN_CURSOR_DEFAULT` it sends `Se`,
+    // or `Ss 0`, only `if (tty->cstyle != SCREEN_CURSOR_DEFAULT)`.
+    let mut last_cursor_style: u8 = 0;
+    // The blink this client last asserted on its own, through DEC private mode
+    // 12, for a `cursor-style` that names no shape. `None` is "said nothing",
+    // which is where every client starts and what an unset `cursor-blink`
+    // leaves it at.
+    let mut last_blink_mode: Option<bool> = None;
+    // Open prefix+w's tree chooser and prefix+s's session list. A key
+    // binding opens them, and so does the server's CHOOSE-TREE or
+    // CHOOSE-SESSION directive, sent when choose-tree runs on the server (the
+    // command prompt, a root table binding, a hook, a menu, the CLI).
+    macro_rules! open_tree_chooser {
+        () => {{
+            tree_chooser = true;
+            tree_entries.clear();
+            tree_all.clear();
+            tree_collapsed.clear();
+            tree_vis_map.clear();
+            tree_win_index.clear();
+            tree_selected = 0;
+            tree_scroll = 0;
+            popup_offset = (0, 0);
+            popup_dragging = false;
+            popup_rect_last = None;
+            if choose_tree_preview_default { preview_enabled = true; }
+            // Query ALL sessions (like tmux choose-tree)
+            let dir = crate::paths::psmux_dir();
+            // A -L socket is a separate server in tmux; a client never
+            // sees another socket's sessions. Same rule `ls` applies
+            // and the same predicate the session picker uses (ed52715).
+            let tree_ns = crate::session::session_namespace(&current_session);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut sessions: Vec<(String, Vec<(usize, String, bool, Vec<(usize, String)>, usize)>)> = Vec::new();
+                for e in entries.flatten() {
+                    if let Some(fname) = e.file_name().to_str().map(|s| s.to_string()) {
+                        if let Some((base, ext)) = fname.rsplit_once('.') {
+                            if ext == "port" {
+                                if crate::session::is_warm_session(base) { continue; }
+                                if !crate::session::session_visible_from(base, tree_ns) { continue; }
+                                if let Ok(port_str) = std::fs::read_to_string(e.path()) {
+                                    if let Ok(p) = port_str.trim().parse::<u16>() {
+                                        let sess_addr = format!("127.0.0.1:{}", p);
+                                        let sess_key = read_session_key(base).unwrap_or_default();
+                                        // Centralized AUTH+command helper handles the OK ack race
+                                        // (issue #250) and bounds the response size.
+                                        if let Some(tree_line) = crate::session::fetch_authed_response_multi(
+                                            &sess_addr,
+                                            &sess_key,
+                                            b"list-tree\n",
+                                            Duration::from_millis(50),
+                                            Duration::from_millis(100),
+                                        ) {
+                                            if let Ok(wins) = serde_json::from_str::<Vec<WinTree>>(tree_line.trim()) {
+                                                let mut win_data = Vec::new();
+                                                for w in &wins {
+                                                    let panes: Vec<(usize, String)> = w.panes.iter().map(|p| (p.id, p.title.clone())).collect();
+                                                    win_data.push((w.id, w.name.clone(), w.active, panes, w.idx));
+                                                }
+                                                sessions.push((base.to_string(), win_data));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                sessions.sort_by(|a, b| {
+                    if a.0 == current_session { std::cmp::Ordering::Less }
+                    else if b.0 == current_session { std::cmp::Ordering::Greater }
+                    else { a.0.cmp(&b.0) }
+                });
+                // Row index of the current session's active window, so the
+                // chooser opens its cursor on it (issue #373) instead of the
+                // hardcoded top row. The active window is also marked with `*`,
+                // glyph-adjacent, matching list_windows_tmux and real tmux.
+                let mut active_tree_row: Option<usize> = None;
+                for (sess_name, wins) in &sessions {
+                    let is_current = sess_name == &current_session;
+                    let nw = wins.len();
+                    // The row keeps the base to switch to and to
+                    // kill; the label shows the session's name.
+                    tree_all.push((true, usize::MAX, 0,
+                        tree_session_header(tree_ns, sess_name, nw, is_current),
+                        sess_name.clone()));
+                    // Every session's windows carry their panes, as
+                    // tmux's window_tree_build_window builds pane items
+                    // for every window of every session. Only the
+                    // current session's rows used to get them, so
+                    // another session's windows had nothing to expand
+                    // (discussion #776, note 3).
+                    for (wid, wname, active, panes, disp) in wins.iter() {
+                        tree_win_index.insert((sess_name.clone(), *wid), *disp);
+                        let marker = if *active { "*" } else { "" };
+                        if *active && is_current { active_tree_row = Some(tree_all.len()); }
+                        tree_all.push((true, *wid, 0,
+                            format!("  {}: {}{} ({} panes)", disp, wname, marker, panes.len()),
+                            sess_name.clone()));
+                        for (pid, ptitle) in panes {
+                            tree_all.push((false, *wid, *pid,
+                                format!("    {}", ptitle),
+                                sess_name.clone()));
+                        }
+                    }
+                }
+                if let Some(r) = active_tree_row { tree_selected = r; }
+            }
+            if tree_all.is_empty() {
+                for wi in &last_tree {
+                    let marker = if wi.active { "*" } else { "" };
+                    if wi.active { tree_selected = tree_all.len(); }
+                    tree_all.push((true, wi.id, 0, format!("{}{}", wi.name, marker), current_session.clone()));
+                    for pi in &wi.panes {
+                        tree_all.push((false, wi.id, pi.id, pi.title.clone(), current_session.clone()));
+                    }
+                }
+            }
+            // tmux `window_tree_build_window` under `choose-tree -w`:
+            // every window row opens collapsed, so the visible lines are
+            // the session headers and their windows and nothing else.
+            // That is what makes the jump digit line up with the window
+            // number in the status bar however many panes a window holds.
+            let kinds = tree_row_kinds(&tree_all);
+            tree_collapsed = crate::choose_tree::default_collapsed(&kinds);
+            let model_cursor = tree_selected;
+            let (rows, map) = tree_rebuild_visible(&tree_all, &tree_collapsed);
+            tree_entries = rows;
+            tree_vis_map = map;
+            tree_selected = tree_vis_map
+                .iter()
+                .position(|&i| i == model_cursor)
+                .unwrap_or(0);
+        }};
+    }
+    macro_rules! open_session_chooser {
+        () => {{
+            session_chooser = true;
+            session_entries.clear();
+            session_selected = 0;
+            session_scroll = 0;
+            session_num_buffer.clear();
+            session_filter_active = false;
+            session_filter.clear();
+            popup_offset = (0, 0);
+            popup_dragging = false;
+            popup_rect_last = None;
+            if choose_tree_preview_default { preview_enabled = true; }
+            let dir = crate::paths::psmux_dir();
+            // Collect (label, addr, key) for every port file, then run ONE
+            // bounded liveness probe per session in parallel. This both lists
+            // and prunes: total wall time is ~one probe window regardless of
+            // how many sessions exist, so the picker stays responsive (no
+            // sequential O(N * timeout) cleanup pass).
+            let mut targets: Vec<(String, String, String)> = Vec::new();
+            // A -L socket is a separate server in tmux; a client never
+            // sees another socket's sessions. Same rule `ls` applies.
+            let picker_ns = crate::session::session_namespace(&current_session);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    if let Some(fname) = e.file_name().to_str() {
+                        if let Some((base, ext)) = fname.rsplit_once('.') {
+                            if ext == "port" {
+                                if crate::session::is_warm_session(base) { continue; }
+                                if !crate::session::session_visible_from(base, picker_ns) { continue; }
+                                if let Ok(port_str) = std::fs::read_to_string(e.path()) {
+                                    if let Ok(p) = port_str.trim().parse::<u16>() {
+                                        let sess_addr = format!("127.0.0.1:{}", p);
+                                        let sess_key = read_session_key(base).unwrap_or_default();
+                                        targets.push((base.to_string(), sess_addr, sess_key));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Issue #259 (batch D): sort by label so the picker's order is
+            // deterministic, matching the tree_chooser's established
+            // convention (session.rs::list_all_sessions_tree sorts by name)
+            // and the g/G Home/End contract. Without this, order followed
+            // raw directory-enumeration order, which the Win32 API
+            // explicitly does not guarantee to be stable or alphabetical.
+            targets.sort_by(|a, b| a.0.cmp(&b.0));
+            let verdicts = crate::session::classify_sessions_parallel(
+                targets,
+                Duration::from_millis(50),
+                Duration::from_millis(250),
+            );
+            for (label, liveness) in verdicts {
+                match liveness {
+                    crate::session::SessionLiveness::Alive(info) => {
+                        session_entries.push((label, info));
+                    }
+                    crate::session::SessionLiveness::Dead => {
+                        // Server gone (crashed, killed by a reboot, or its
+                        // port reused by another server). Reap it so it never
+                        // shows as a "(not responding)" zombie. A live-but-slow
+                        // server self-heals on its next 5s registry tick.
+                        if crate::debug_log::session_log_enabled() {
+                            crate::debug_log::session_log("picker",
+                                &format!("reaping dead session '{}' from chooser", label));
+                        }
+                        crate::session::remove_session_registry(&label);
+                    }
+                    crate::session::SessionLiveness::Unreachable => {
+                        // Could not connect (transient, non-refused). Keep it
+                        // and show the honest "(not responding)" rather than
+                        // deleting on an ambiguous failure.
+                        session_entries.push((label.clone(), format!("{}: (not responding)", label)));
+                    }
+                }
+            }
+            if session_entries.is_empty() {
+                session_entries.push((current_session.clone(), format!("{}: (current)", current_session)));
+            }
+            for (i, (sname, _)) in session_entries.iter().enumerate() {
+                if sname == &current_session { session_selected = i; break; }
+            }
+        }};
+    }
     // Trap Ctrl+Break (and stray Ctrl+C) console signals so they interrupt the
     // pane's foreground program instead of terminating this client and
     // detaching the still-running session (issue #454).  The signal is drained
@@ -3441,6 +4653,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         frame_rx = new_rx;
                         force_dump = true;
                         dump_in_flight = false;
+                        // The reconnect is a new TCP connection, and the server
+                        // keys client sizes on the connection: the size it sized
+                        // the window with is gone. Report it again on the next
+                        // tick, or `window-size latest` can never pick this
+                        // client again (SIZE_NOT_REPORTED above).
+                        last_sent_size = SIZE_NOT_REPORTED;
                     }
                     // If quit is already set (user detached while reconnect was
                     // in-flight), let new_writer drop here so the TcpStream
@@ -3465,6 +4683,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // Drain channel, keeping only the most recent frame.
         let mut got_frame = false;
         let mut _nc_count = 0u32;
+        let mut drained_oneshots = crate::frame_oneshot::OneShots::default();
+        let mut pending_chooser: Option<(crate::choose_tree::ChooserKind, Option<String>)> = None;
         loop {
             match frame_rx.try_recv() {
                 Ok(line) => {
@@ -3518,11 +4738,25 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         // parent shell on exit (tmux -P parity, issue #275).
                         kill_parent_on_exit = true;
                         quit = true;
+                    } else if let Some(open) = crate::choose_tree::parse_directive(line.trim()) {
+                        // choose-tree ran on the server (the command prompt,
+                        // a root table binding, a hook, a menu, the CLI).
+                        // Opened after the drain, as a key binding opens it.
+                        pending_chooser = Some(open);
                     } else {
                         if client_log_enabled() {
                             client_log("frame", &format!("received {} bytes", line.len()));
                         }
                         crate::pty_trace::mark_plain("d", line.len());
+                        if crate::startup_trace::on() {
+                            crate::startup_trace::mark_detail("cli.frame", &format!("len={}", line.len()));
+                        }
+                        // The clipboard write, bell and image blobs come off
+                        // the frame here, before the next frame in this drain
+                        // replaces it, and the frame kept for rendering never
+                        // carries them, so a redraw from it cannot repeat them.
+                        let mut line = line;
+                        drained_oneshots.merge_newer(crate::frame_oneshot::take(&mut line));
                         dump_buf = line; got_frame = true; dump_in_flight = false;
                     }
                 }
@@ -3536,6 +4770,43 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     break;
                 }
             }
+        }
+        // One chooser at a time, as a pane holds one mode in tmux.
+        match pending_chooser {
+            Some((crate::choose_tree::ChooserKind::Tree, template)) => {
+                session_chooser = false;
+                buffer_chooser = false;
+                open_tree_chooser!();
+                chooser_template = template;
+            }
+            Some((crate::choose_tree::ChooserKind::Session, template)) => {
+                tree_chooser = false;
+                buffer_chooser = false;
+                open_session_chooser!();
+                chooser_template = template;
+            }
+            None => {}
+        }
+        // Image blobs come off each frame in the drain as well, since the
+        // server ships each one once and the frame kept may not be its own.
+        for id in merge_image_blobs(&mut image_blob_cache, &drained_oneshots.image_blob_map()) {
+            sixel_draw_cache.forget(id);
+        }
+        // ── OSC 52 and bell from the server, once each, now ─────────────
+        // Not tied to drawing a frame: the frame they came in may be
+        // identical to the last one drawn, or never be drawn at all. Neither
+        // moves the cursor or touches a cell, so writing them between frames
+        // cannot disturb ratatui's output.
+        if let Some(clip_b64) = drained_oneshots.clip_b64.take() {
+            if let Some(clip_text) = crate::util::base64_decode(&clip_b64) {
+                // Also set the local Win32 clipboard for non-SSH scenarios
+                copy_to_system_clipboard(&clip_text);
+                crate::copy_mode::emit_osc52(&mut std::io::stdout(), &clip_text);
+            }
+        }
+        if drained_oneshots.bell {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x07");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         if quit && !got_frame {
             if reconnect_log_enabled() {
@@ -3589,6 +4860,19 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // Flush or promote chars based on how long they've been buffered.
         #[cfg(windows)]
         {
+            // An unbound Ctrl+V press that no paste followed within the
+            // gesture window is the pane's C-v (issue #858), even with the key
+            // still held down.
+            if ctrlv_press.take_due(PASTE_GESTURE_WINDOW) {
+                if input_log_enabled() {
+                    input_log("paste", "Ctrl+V press: nothing followed it, sending C-v to the pane");
+                }
+                cmd_batch.push("send-key C-v\n".to_string());
+            }
+            if paste_pend.len() != paste_seen_len {
+                paste_seen_len = paste_pend.len();
+                paste_last_growth = if paste_pend.is_empty() { None } else { Some(Instant::now()) };
+            }
             if let Some(start) = paste_pend_start {
                 let elapsed = start.elapsed();
                 if paste_confirmed {
@@ -3618,16 +4902,14 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         // because IME routinely generates 3+ chars in <5ms and would
                         // trigger a false-positive 300ms delay (fixes #91).
                         paste_stage2 = true;
-                        paste_stage2_last_len = paste_pend.len();
                         if input_log_enabled() {
                             input_log("paste", &format!("stage2: {} chars in 5ms, waiting for Ctrl+V Release", paste_pend.len()));
                         }
                     } else if has_non_ascii && meets_unicode_paste_threshold(&paste_pend) {
-                        // ≥8 non-ASCII chars in 5ms — almost certainly a paste
+                        // ≥20 non-ASCII chars in 5ms — almost certainly a paste
                         // containing Unicode content (em-dashes, CJK, etc.), not
                         // IME composition (which rarely exceeds a few chars).
                         paste_stage2 = true;
-                        paste_stage2_last_len = paste_pend.len();
                         if input_log_enabled() {
                             input_log("paste", &format!("stage2 (large non-ASCII): {} chars in 5ms", paste_pend.len()));
                         }
@@ -3686,18 +4968,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         paste_pend_start = None;
                     }
                 } else if paste_stage2 && elapsed > Duration::from_millis(300) {
-                    // Stage 2 timeout — no Ctrl+V Release arrived.
-                    // Growth detection: if the buffer grew since last check,
-                    // ConPTY is still injecting characters (large paste).
-                    // Extend the window instead of splitting the paste.
-                    if paste_pend.len() > paste_stage2_last_len {
-                        paste_stage2_last_len = paste_pend.len();
-                        paste_pend_start = Some(Instant::now() - Duration::from_millis(280));
-                    } else {
-                        // Buffer stopped growing — send accumulated chars as
-                        // send-paste so the server wraps in bracketed paste.
+                    // Stage 2 timeout — no Ctrl+V Release arrived.  While
+                    // characters keep arriving the paste is still coming in
+                    // (a large paste, or one sshd's ConPTY hands over in
+                    // fragments), so it is held until it has been quiet for
+                    // PASTE_STAGE2_QUIET since its LAST character.
+                    let quiet = paste_last_growth.map_or(Duration::MAX, |t| t.elapsed());
+                    if stage2_paste_is_over(elapsed, quiet) {
+                        // Quiet: send accumulated chars as send-paste so the
+                        // server wraps them in one bracketed paste.
                         if input_log_enabled() {
-                            input_log("paste", &format!("stage2 timeout, sending {} chars as send-paste", paste_pend.len()));
+                            input_log("paste", &format!("stage2 timeout, sending {} chars as send-paste (quiet {} ms)", paste_pend.len(), quiet.as_millis()));
                         }
                         paste_gesture.record(&paste_pend);
                         let encoded = base64_encode(&paste_pend);
@@ -3705,11 +4986,14 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         paste_pend.clear();
                         paste_pend_start = None;
                         paste_stage2 = false;
-                        paste_stage2_last_len = 0;
                         // Suppress the clipboard-read fallback that fires
                         // when Ctrl+V Release arrives later (the paste was
-                        // already sent via stage2).
-                        paste_suppress_until = Some(Instant::now() + Duration::from_millis(200));
+                        // already sent via stage2).  Characters are NOT
+                        // suppressed: this paste went out because input went
+                        // quiet, so anything after it is input nobody has
+                        // forwarded yet.  Dropping it lost the middle of a
+                        // fragmented paste (issue #598, sweep 2026-10-01).
+                        paste_fallback_suppress_until = Some(Instant::now() + Duration::from_millis(200));
                     }
                 }
             }
@@ -3736,6 +5020,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             if crate::pty_trace::on() && matches!(_pending_evt, Some(Event::Key(_))) {
                 crate::pty_trace::mark_plain("k", poll_ms as usize);
             }
+            // A key a `command-prompt -N` answered goes round again, so it is
+            // handled as the key it is once the prompt is closed (status.c:1456).
+            let mut redispatch_evt: Option<Event> = None;
             while let Some(_cur_evt) = _pending_evt {
                 // Input debug: log every raw event BEFORE filtering
                 if input_log_enabled() {
@@ -3772,6 +5059,24 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         crate::session::touch_session_activity_throttled(sess);
                     }
                 }
+                // The release of the key that opened a pending group, read in
+                // the same drain as its press, is what a host writing text
+                // into the console input buffer looks like (it writes each
+                // character as a press and release pair). A hand on a keyboard
+                // lets go tens of milliseconds later.
+                #[cfg(windows)]
+                if let Event::Key(k) = &_cur_evt {
+                    if k.kind == KeyEventKind::Release {
+                        key_releases_seen = true;
+                    }
+                    if k.kind == KeyEventKind::Release && !paste_pend.is_empty() {
+                        if let (KeyCode::Char(c), Some(h)) = (k.code, paste_head_key) {
+                            if c.to_lowercase().eq(h.to_lowercase()) {
+                                paste_head_released = true;
+                            }
+                        }
+                    }
+                }
                 match _cur_evt {
                     // ── Windows Ctrl+V paste interception ────────────────
                     // ── Suppress phantom modified-Enter Release (Windows Terminal) ──
@@ -3796,6 +5101,53 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     // as a bracketed-paste so child apps (Claude CLI, etc.)
                     // can distinguish paste from typed input.
                     // Skipped when paste-detection is off.
+                    //
+                    // Measured for #858 on Windows Terminal (26200, default
+                    // ctrl+v binding): no press arrives, the clipboard DOES
+                    // arrive as key records, then this release with Ctrl
+                    // held.  So in practice the release confirms a burst the
+                    // client already holds, and the clipboard read is the
+                    // fallback for a host whose characters never show up.
+                    //
+                    // All of that is only true when the press did NOT reach the
+                    // client.  When it did (issue #858: a terminal with no
+                    // Ctrl+V paste binding, or one that delivers the press and
+                    // then the clipboard as key records) the press is what
+                    // decides: nothing paste shaped after it means nothing was
+                    // pasted, and the release must not read the clipboard.
+                    #[cfg(windows)]
+                    Event::Key(key) if key.kind == KeyEventKind::Release
+                        && matches!(key.code, KeyCode::Char('v'))
+                        && paste_detection_enabled
+                        && ctrlv_press.pending() =>
+                    {
+                        // The press already forwarded an image Ctrl+V, if any.
+                        image_ctrl_v_press_forwarded = false;
+                        match ctrlv_press.release() {
+                            Some(CtrlVRelease::NoPaste { send_cv }) => {
+                                if input_log_enabled() {
+                                    input_log("paste", &format!(
+                                        "Ctrl+V Release after a press with nothing pasted between: no clipboard read{}",
+                                        if send_cv { ", sending C-v to the pane" } else { "" }));
+                                }
+                                if send_cv {
+                                    cmd_batch.push("send-key C-v\n".to_string());
+                                }
+                                paste_gesture.finish();
+                            }
+                            _ => {
+                                if input_log_enabled() {
+                                    input_log("paste", &format!("Ctrl+V Release after a pasting press, paste_pend len={}", paste_pend.len()));
+                                }
+                                // Same as before #858: a release with Ctrl
+                                // still held confirms the paste; one with Ctrl
+                                // already up leaves it to the stage 2 timer.
+                                if key.modifiers == KeyModifiers::CONTROL {
+                                    paste_confirmed = true;
+                                }
+                            }
+                        }
+                    }
                     #[cfg(windows)]
                     Event::Key(key) if key.kind == KeyEventKind::Release
                         && matches!(key.code, KeyCode::Char('v'))
@@ -3820,7 +5172,6 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     && !srv_customize_active
                                     && !command_input
                                     && !renaming
-                                    && !pane_renaming
                                     && !tree_chooser
                                     && !buffer_chooser
                                     && !session_chooser
@@ -3849,7 +5200,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         crate::platform::augment_enter_shift(&mut key);
                         modified_enter_press_handled = true;
                         // Skip paste buffering — forward directly like a Press.
-                        let is_prefix = (key.code, key.modifiers) == prefix_key
+                        let is_prefix = prefix_key == Some((key.code, key.modifiers))
                             || prefix_raw_char.map_or(false, |c| matches!(key.code, KeyCode::Char(ch) if ch == c))
                             || prefix2_key.map_or(false, |p2| (key.code, key.modifiers) == p2)
                             || prefix2_raw_char.map_or(false, |c| matches!(key.code, KeyCode::Char(ch) if ch == c));
@@ -3873,6 +5224,37 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             key.code = folded.0;
                             key.modifiers = folded.1;
                         }
+                        // Issue #858: note a Ctrl+V press that reached the
+                        // client, and whether what follows it is a paste (the
+                        // host's characters) or an ordinary key, before which
+                        // a held back C-v has to go out.
+                        #[cfg(windows)]
+                        if paste_detection_enabled {
+                            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                            let alt = key.modifiers.contains(KeyModifiers::ALT);
+                            let owed = if matches!(key.code, KeyCode::Char('v')) && key.modifiers == KeyModifiers::CONTROL {
+                                ctrlv_press.press()
+                            } else {
+                                let paste_shaped = match key.code {
+                                    // AltGr arrives as Ctrl+Alt on a non letter.
+                                    KeyCode::Char(c) => (!ctrl && !alt) || (ctrl && alt && !c.is_ascii_lowercase()),
+                                    KeyCode::Enter | KeyCode::Tab => !ctrl && !alt,
+                                    _ => false,
+                                };
+                                if paste_shaped {
+                                    ctrlv_press.note_paste_input();
+                                    false
+                                } else {
+                                    ctrlv_press.take_before_key()
+                                }
+                            };
+                            if owed {
+                                if input_log_enabled() {
+                                    input_log("paste", "Ctrl+V press: nothing followed it, sending C-v to the pane before the next key");
+                                }
+                                cmd_batch.push("send-key C-v\n".to_string());
+                            }
+                        }
                         // On Windows, VS Code's xterm.js sends ESC+CR for
                         // Shift+Enter.  ConPTY interprets the ESC as Alt, so
                         // crossterm reports Alt+Enter.  Poll the physical
@@ -3887,6 +5269,55 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 modified_enter_press_handled = true;
                             } else {
                                 modified_enter_press_handled = false;
+                            }
+                        }
+                        // A key that arrives after a held paste has gone quiet
+                        // is not part of that paste (issue #766). The paste goes
+                        // out first, as its own bracketed paste, and the key is
+                        // handled after it, in the order the two were written.
+                        // Before this, stage 2 kept holding the paste until its
+                        // 300 ms window ran out and appended whatever came in
+                        // meanwhile, so an Enter written 150 ms after a paste
+                        // reached the pane as `text CR ESC[201~`, a pasted
+                        // newline instead of a submit. Chars pushed earlier in
+                        // this same batch count as arriving now: they came in
+                        // together with this key, so there was no gap.
+                        #[cfg(windows)]
+                        {
+                            if paste_pend.len() != paste_seen_len {
+                                paste_seen_len = paste_pend.len();
+                                paste_last_growth = if paste_pend.is_empty() { None } else { Some(Instant::now()) };
+                            }
+                            let quiet = paste_last_growth.map_or(Duration::MAX, |t| t.elapsed());
+                            if stage2_paste_ended_by_new_key(paste_stage2, !paste_pend.is_empty(), quiet) {
+                                if input_log_enabled() {
+                                    input_log("paste", &format!(
+                                        "stage2 paste ended by a key after {} ms quiet, sending {} chars as send-paste before it",
+                                        quiet.as_millis(), paste_pend.len()));
+                                }
+                                paste_gesture.record(&paste_pend);
+                                let encoded = base64_encode(&paste_pend);
+                                cmd_batch.push(format!("send-paste {}\n", encoded));
+                                paste_pend.clear();
+                                paste_pend_start = None;
+                                paste_stage2 = false;
+                                paste_seen_len = 0;
+                                paste_last_growth = None;
+                                // Same reason as the stage 2 timeout send: a late
+                                // Ctrl+V Release must not read the clipboard back,
+                                // and nothing that follows is discarded.
+                                paste_fallback_suppress_until = Some(Instant::now() + Duration::from_millis(200));
+                            }
+                            // The key that opens a pending group decides whether
+                            // its head is a shifted character (issue #766).
+                            if paste_pend.is_empty() {
+                                paste_head_shifted = key.modifiers == KeyModifiers::SHIFT
+                                    && matches!(key.code, KeyCode::Char(c) if c != ' ');
+                                paste_head_key = match key.code {
+                                    KeyCode::Char(c) => Some(c),
+                                    _ => None,
+                                };
+                                paste_head_released = false;
                             }
                         }
                         // Flush pending paste buffer before processing any non-bufferable key.
@@ -3916,7 +5347,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             }
                         }
                         // Dynamic prefix key check (default: Ctrl+B, configurable via .psmux.conf)
-                        let is_prefix = (key.code, key.modifiers) == prefix_key
+                        let is_prefix = prefix_key == Some((key.code, key.modifiers))
                             || prefix_raw_char.map_or(false, |c| matches!(key.code, KeyCode::Char(ch) if ch == c))
                             || prefix2_key.map_or(false, |p2| (key.code, key.modifiers) == p2)
                             || prefix2_raw_char.map_or(false, |c| matches!(key.code, KeyCode::Char(ch) if ch == c));
@@ -4047,14 +5478,20 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             }
                         }
                         else if srv_confirm_active {
-                            match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                    cmd_batch.push("confirm-respond y\n".into());
-                                }
-                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                    cmd_batch.push("confirm-respond n\n".into());
-                                }
-                                _ => {} // Ignore other keys during confirm
+                            // One key answers, as tmux's PROMPT_SINGLE prompt
+                            // does: the confirm key (or Enter with -y) is yes,
+                            // every other key no (cmd-confirm-before.c:134).
+                            if crate::confirm::ConfirmInput::answers(key.code) {
+                                let yes = crate::confirm::is_yes(
+                                    srv_confirm_key,
+                                    srv_confirm_default_yes,
+                                    crate::confirm::ConfirmInput::from_key_code(key.code),
+                                );
+                                cmd_batch.push(if yes { "confirm-respond y\n" } else { "confirm-respond n\n" }.into());
+                                // Answered: the keys typed before the next
+                                // frame are the user's again, not more answers
+                                // to a prompt that is already gone.
+                                srv_confirm_active = false;
                             }
                         }
                         else if srv_menu_active {
@@ -4091,15 +5528,19 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     KeyCode::Esc => { cmd_batch.push("customize-edit-cancel\n".into()); }
                                     KeyCode::Enter => { cmd_batch.push("customize-edit-confirm\n".into()); }
                                     KeyCode::Backspace => {
-                                        if srv_customize_cursor > 0 {
-                                            let mut buf = srv_customize_edit_buf.clone();
-                                            buf.remove(srv_customize_cursor - 1);
+                                        // The cursor is a byte offset (the server parks it
+                                        // at edit_buffer.len()); remove the whole character
+                                        // before it, not byte cursor-1, which panicked on a
+                                        // value ending in a multi byte char (#712 audit).
+                                        let mut buf = srv_customize_edit_buf.clone();
+                                        if crate::util::str_remove_char_before(&mut buf, srv_customize_cursor) {
                                             cmd_batch.push(format!("customize-edit-update {}\n", buf));
                                         }
                                     }
                                     KeyCode::Char(c) => {
                                         let mut buf = srv_customize_edit_buf.clone();
-                                        buf.insert(srv_customize_cursor, c);
+                                        let at = crate::util::str_prefix_within(&buf, srv_customize_cursor).len();
+                                        buf.insert(at, c);
                                         cmd_batch.push(format!("customize-edit-update {}\n", buf));
                                     }
                                     _ => {}
@@ -4163,8 +5604,33 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }
                             }
                         }
-                        else if matches!(key.code, KeyCode::Esc) && (command_input || renaming || pane_renaming || tree_chooser || buffer_chooser || session_chooser || confirm_cmd.is_some() || keys_viewer) {
-                            if session_chooser && !session_filter.is_empty() {
+                        // A binding's confirm-before box takes the next key
+                        // whatever it is, as tmux's PROMPT_SINGLE prompt does:
+                        // the confirm key (or Enter with -y) runs the command
+                        // and every other key, the prefix included, closes the
+                        // box (cmd-confirm-before.c:134). The Y key of a non
+                        // Latin layout counts as y (issue #616).
+                        else if confirm_cmd.is_some() && crate::confirm::ConfirmInput::answers(key.code) {
+                            if let Some(pending) = confirm_cmd.take() {
+                                if crate::confirm::is_yes(pending.key, pending.default_yes,
+                                    crate::confirm::ConfirmInput::from_key_code(key.code)) {
+                                    cmd_batch.push(format!("{}\n", pending.command));
+                                }
+                            }
+                        }
+                        // A `-k` prompt is answered by Escape like any other
+                        // key ("Escape", status.c:1438), so it is left to the
+                        // prompt's own arm.
+                        else if matches!(key.code, KeyCode::Esc) && ((command_input && !command_key_answer && !command_numeric) || renaming || tree_chooser || buffer_chooser || session_chooser || confirm_cmd.is_some() || keys_viewer) {
+                            if chooser_kill.is_some() {
+                                // Escape answers a chooser's kill question with
+                                // "no" and leaves the chooser open, which is
+                                // what tmux's single key prompt does with any
+                                // key that is not `y`. Without this the branch
+                                // below would take Escape and close the chooser
+                                // under the question.
+                                chooser_kill = None;
+                            } else if session_chooser && !session_filter.is_empty() {
                                 let selected_entry = session_filter_escape_selection(
                                     &session_entries,
                                     &session_filter,
@@ -4177,11 +5643,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 session_num_buffer.clear();
                             } else {
                                 command_input = false;
-                                command_cursor = 0;
+                                command_back = 0;
                                 command_template = None;
                                 command_prompt_label = None;
                                 renaming = false;
-                                pane_renaming = false;
+                                // Which of the two renames the overlay was
+                                // doing goes with it. Without this the flag
+                                // outlived the cancelled prompt and the next
+                                // `,` renamed the session: the arm further
+                                // down that clears both never runs, because
+                                // this branch takes Escape first.
+                                session_renaming = false;
                                 tree_chooser = false;
                                 buffer_chooser = false;
                                 session_chooser = false;
@@ -4206,8 +5678,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             rsel_end = None;
                             selection_changed = true;
                         }
-                        // Paste detection owns Ctrl+V before root key bindings.
-                        // Text remains on the existing send-paste path. Image
+                        // Paste detection owns an image Ctrl+V before root key
+                        // bindings. Text keeps the #858 press/release path. Image
                         // clipboards are forwarded as one raw Ctrl+V so the
                         // foreground app can read the non-text clipboard data.
                         else if cfg!(windows)
@@ -4216,31 +5688,43 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             && key.modifiers == KeyModifiers::CONTROL
                             && !command_input
                             && !renaming
-                            && !pane_renaming
                             && !tree_chooser
                             && !buffer_chooser
                             && !session_chooser
                             && !keys_viewer
                             && confirm_cmd.is_none()
+                            && system_clipboard_has_image()
                         {
-                            let already_forwarded = key.kind == KeyEventKind::Repeat
-                                && image_ctrl_v_press_forwarded;
-                            match clipboard_ctrl_v_route(
-                                system_clipboard_has_image(),
-                                already_forwarded,
-                            ) {
-                                ClipboardCtrlVRoute::Text => {}
-                                ClipboardCtrlVRoute::ForwardImage => {
-                                    if input_log_enabled() {
-                                        input_log("paste", "Ctrl+V image clipboard forwarded to child");
-                                    }
-                                    cmd_batch.push("send-key C-v\n".to_string());
-                                    image_ctrl_v_press_forwarded = true;
+                            let already_forwarded =
+                                key.kind == KeyEventKind::Repeat && image_ctrl_v_press_forwarded;
+                            if clipboard_ctrl_v_route(true, already_forwarded)
+                                == ClipboardCtrlVRoute::ForwardImage
+                            {
+                                if input_log_enabled() {
+                                    input_log("paste", "Ctrl+V image clipboard forwarded to child");
                                 }
-                                ClipboardCtrlVRoute::SuppressImageDuplicate => {}
+                                cmd_batch.push("send-key C-v\n".to_string());
+                                image_ctrl_v_press_forwarded = true;
                             }
                         }
-                        else if is_prefix && !prefix_armed {
+                        // An open prompt takes the key first, the prefix key
+                        // included. tmux hands a key to `status_prompt_key`
+                        // before the key table that holds the prefix is even
+                        // looked at (`server-client.c:1485` to `:1489`, tag
+                        // 3.7c), so `C-b` at a prompt with the default prefix
+                        // moves the cursor one character left. psmux armed the
+                        // prefix instead, which left the prompt's own `C-b`
+                        // unreachable on a default configuration and ate the
+                        // next key as a prefix command. Only the two prompts
+                        // with an editor are excluded here; the choosers keep
+                        // what they had. The window index prompt is the
+                        // command prompt since #821, so it is one of the two.
+                        // A prompt the SERVER has open (a copy mode prompt) takes
+                        // it too: the client sees that prompt only as a status
+                        // line with a cursor, and used to arm the prefix on C-b,
+                        // which is cursor left there and the answer at a -k
+                        // prompt (#789 follow up).
+                        else if is_prefix && !prefix_armed && !command_input && !renaming && !srv_prompt_open {
                             // Suppress IME while in prefix mode so command keys
                             // are not intercepted by the input method (issue #286).
                             #[cfg(windows)]
@@ -4249,6 +5733,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             // forces a switch to the prefix table", so a
                             // pending `switch-client -T` latch is dropped here.
                             key_table_latch = None;
+                            // prefix-begin clears the server's table too.
+                            key_table_sync.note_own_write(None);
                             prefix_armed = true; prefix_armed_at = Instant::now(); prefix_repeating = false; cmd_batch.push("prefix-begin\n".into());
                         }
                         // NOTE: when the prefix key is pressed while the prefix is
@@ -4267,32 +5753,51 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         // A pending `switch-client -T` latch is checked before
                         // the root table, so `key_table_latch.is_none()` gates
                         // this arm and lets the dispatch arm below run instead.
-                        else if !prefix_armed && key_table_latch.is_none() && !command_input && !renaming && !pane_renaming && !tree_chooser && !buffer_chooser && !session_chooser && !keys_viewer && confirm_cmd.is_none() && {
+                        else if !prefix_armed && key_table_latch.is_none() && !command_input && !renaming && !srv_prompt_open && !tree_chooser && !buffer_chooser && !session_chooser && !keys_viewer && confirm_cmd.is_none() && {
                             let key_tuple = normalize_key_for_binding((key.code, key.modifiers));
                             synced_bindings.iter().any(|b| {
-                                b.t == "root" && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
+                                b.t == key_table_sync.default_table() && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
                                 // Skip scroll-triggered copy mode bindings when option is off (#284)
                                 && !(!scroll_enter_copy_mode && crate::copy_mode::is_page_up_copy_mode_command(&b.c))
                             })
                         } {
                             let key_tuple = normalize_key_for_binding((key.code, key.modifiers));
                             if let Some(entry) = synced_bindings.iter().find(|b| {
-                                b.t == "root" && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
+                                b.t == key_table_sync.default_table() && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
                                 && !(!scroll_enter_copy_mode && crate::copy_mode::is_page_up_copy_mode_command(&b.c))
                             }) {
                                 if entry.c == "detach-client" || entry.c == "detach" {
                                     quit = true;
                                 } else {
-                                    // Split on \; to support command chaining (issue #192)
-                                    let sub_cmds = crate::config::split_chained_commands_pub(&entry.c);
-                                    for sub in &sub_cmds {
-                                        cmd_batch.push(format!("{}\n", sub));
+                                    // A root binding goes through the same
+                                    // dispatch as a prefix or latched one, so a
+                                    // `bind -n F6 switch-client -T mytbl` latches
+                                    // the table for the next key. Forwarding the
+                                    // chain verbatim told the server (so
+                                    // #{client_key_table} said mytbl) but never
+                                    // armed the client, which kept looking the
+                                    // next key up in root. Chaining on \; is
+                                    // preserved (issue #192).
+                                    match dispatch_binding_commands(&entry.c) {
+                                        BindingDispatch::SessionNav { .. } => {
+                                            // Unchanged: root session
+                                            // navigation stays a server command.
+                                            let sub_cmds = crate::config::split_chained_commands_pub(&entry.c);
+                                            cmd_batch.extend(binding_wire_lines(&sub_cmds));
+                                        }
+                                        BindingDispatch::Commands { cmds, latch } => {
+                                            cmd_batch.extend(binding_wire_lines(&cmds));
+                                            if latch.is_some() {
+                                                key_table_sync.note_own_write(latch.as_deref());
+                                                key_table_latch = key_table_sync.latch_for(latch);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         else if prefix_armed
-                            || (key_table_latch.is_some() && !command_input && !renaming && !pane_renaming
+                            || (key_table_latch.is_some() && !command_input && !renaming
                                 && !tree_chooser && !buffer_chooser && !session_chooser && !keys_viewer
                                 && confirm_cmd.is_none())
                         {
@@ -4324,7 +5829,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             // client's own latch, which `take()` above has
                             // already cleared.
                             if latched_table.is_some() {
-                                cmd_batch.push("switch-client -T root\n".into());
+                                // Back to the session's key-table, which is
+                                // root unless `key-table` is set.
+                                cmd_batch.push(format!("switch-client -T {}\n",
+                                    crate::util::quote_arg_if_needed(key_table_sync.default_table())));
+                                key_table_sync.note_own_write(None);
                             }
 
                             // Check synced bindings from server (includes defaults from PREFIX_DEFAULTS)
@@ -4333,11 +5842,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 b.t == active_table && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
                             });
                             // tmux: a key with no binding in a custom table
-                            // falls back to the root table before being
-                            // swallowed ("trying in root table").
+                            // falls back to the default table (root unless
+                            // `key-table` is set) before being swallowed
+                            // ("trying in root table").
                             if user_binding.is_none() && latched_table.is_some() {
                                 user_binding = synced_bindings.iter().find(|b| {
-                                    b.t == "root" && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
+                                    b.t == key_table_sync.default_table() && parse_key_string(&b.k).map_or(false, |k| normalize_key_for_binding(k) == key_tuple)
                                 });
                             }
                             if let Some(entry) = user_binding {
@@ -4347,37 +5857,63 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 let cmd = &entry.c;
                                 if cmd == "detach-client" || cmd == "detach" {
                                     quit = true;
-                                } else if cmd.starts_with("confirm-before") {
-                                    // Extract the actual command from confirm-before wrapper
-                                    let inner = cmd.strip_prefix("confirm-before").unwrap_or(cmd).trim();
-                                    // Skip -p 'prompt' flags to get the actual command
-                                    let actual_cmd = extract_confirm_command(inner);
-                                    confirm_cmd = Some(actual_cmd);
+                                } else if cmd.starts_with("confirm-before") || cmd == "confirm" || cmd.starts_with("confirm ") {
+                                    // The binding's flags (-c, -p, -y) shape
+                                    // the box; the rest is what runs on yes.
+                                    match crate::confirm::PendingConfirm::from_line(cmd) {
+                                        Ok(mut pending) => {
+                                            // A -p prompt is expanded as a format
+                                            // (`kill-pane #P? (y/n)`), as tmux
+                                            // expands it in status_prompt_set.
+                                            if pending.prompt.contains('#') {
+                                                let fmt = crate::util::quote_arg_if_needed(&pending.prompt);
+                                                pending.prompt = overlay_initial_name(port, &session_key, &fmt, &pending.prompt);
+                                            }
+                                            confirm_cmd = Some(pending);
+                                        }
+                                        Err(e) => {
+                                            cmd_batch.push(format!("display-message {}\n",
+                                                crate::util::quote_arg_if_needed(&format!("confirm-before: {}", e))));
+                                        }
+                                    }
                                 } else if cmd == "kill-pane" || cmd == "kill-window" || cmd == "kill-session" {
                                     // Direct kill without confirmation (user explicitly bound without confirm-before)
                                     cmd_batch.push(format!("{}\n", cmd));
                                 } else if cmd == "rename-window" {
-                                    renaming = true; rename_buf.clear();
+                                    // Say which rename this is rather than
+                                    // leaving whatever the last one set, and
+                                    // open on the current name, as tmux does
+                                    // with `command-prompt -I'#W'`.
+                                    renaming = true; session_renaming = false;
+                                    rename_buf = overlay_initial_name(
+                                        port, &session_key, "#{window_name}", &active_window_name);
+                                    rename_back = 0;
+                                    prompt_saved = None;
                                 } else if cmd == "rename-session" {
-                                    renaming = true; rename_buf.clear(); session_renaming = true;
+                                    renaming = true; session_renaming = true;
+                                    rename_buf = overlay_initial_name(
+                                        port, &session_key, "#{session_name}", &session_label);
+                                    rename_back = 0;
+                                    prompt_saved = None;
                                 } else if cmd == "command-prompt" || cmd.starts_with("command-prompt ") {
-                                    command_input = true;
-                                    command_history_idx = command_history.len();
                                     let spec = parse_command_prompt_args(
                                         cmd.strip_prefix("command-prompt")
                                             .unwrap_or("")
                                             .trim_start(),
                                     );
                                     // Expand format variables in initial text
-                                    command_buf = spec
-                                        .initial
-                                        .replace("#W", &active_window_name)
-                                        .replace("#{window_name}", &active_window_name)
-                                        .replace("#S", &current_session)
-                                        .replace("#{session_name}", &current_session);
-                                    command_cursor = command_buf.len();
-                                    command_template = spec.template;
-                                    command_prompt_label = spec.label;
+                                    let prompts: Vec<(Option<String>, String)> = spec
+                                        .prompts()
+                                        .into_iter()
+                                        .map(|(label, initial)| {
+                                            (label, initial
+                                                .replace("#W", &active_window_name)
+                                                .replace("#{window_name}", &active_window_name)
+                                                .replace("#S", &session_label)
+                                                .replace("#{session_name}", &session_label))
+                                        })
+                                        .collect();
+                                    open_command_prompt!(prompts, spec.template, spec.key, spec.single, spec.numeric, spec.search);
                                 } else if cmd == "list-keys" {
                                     keys_viewer_scroll = 0;
                                     let user_binds: Vec<(bool, String, String, String)> = synced_bindings
@@ -4387,13 +5923,19 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     keys_viewer_lines = help::build_overlay_lines(&user_binds, defaults_suppressed);
                                     keys_viewer = true;
                                 } else if cmd == "select-window-index" {
-                                    window_idx_input = true; window_idx_buf.clear();
-                                } else if cmd == "choose-tree" || cmd == "choose-window" {
-                                    do_choose_tree = true;
+                                    // The name the key had before it became
+                                    // tmux's prompt (#821), kept for a config
+                                    // that binds it: it opens the same prompt
+                                    // as the default `'` binding.
+                                    let spec = parse_command_prompt_args(help::WINDOW_INDEX_PROMPT_ARGS);
+                                    open_command_prompt!(spec.prompts(), spec.template, spec.key, spec.single, spec.numeric, spec.search);
+                                } else if let Some(kind) = local_chooser(cmd) {
+                                    match kind {
+                                        crate::choose_tree::ChooserKind::Tree => do_choose_tree = true,
+                                        crate::choose_tree::ChooserKind::Session => do_choose_session = true,
+                                    }
                                 } else if cmd == "choose-buffer" || cmd == "chooseb" {
                                     do_choose_buffer = true;
-                                } else if cmd == "choose-session" {
-                                    do_choose_session = true;
                                 } else {
                                     // Generic: the binding is a command list,
                                     // split on \; for chaining (issue #192).
@@ -4410,11 +5952,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             do_session_nav = Some(next);
                                         }
                                         BindingDispatch::Commands { cmds, latch } => {
-                                            for sub in &cmds {
-                                                cmd_batch.push(format!("{}\n", sub));
-                                            }
+                                            cmd_batch.extend(binding_wire_lines(&cmds));
                                             if latch.is_some() {
-                                                key_table_latch = latch;
+                                                key_table_sync.note_own_write(latch.as_deref());
+                                                key_table_latch = key_table_sync.latch_for(latch);
                                             }
                                         }
                                     }
@@ -4425,8 +5966,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Char('c') => { cmd_batch.push("new-window\n".into()); }
                                 KeyCode::Char('%') => { cmd_batch.push("split-window -h\n".into()); }
                                 KeyCode::Char('"') => { cmd_batch.push("split-window -v\n".into()); }
-                                KeyCode::Char('x') => { confirm_cmd = Some("kill-pane".into()); }
-                                KeyCode::Char('&') => { confirm_cmd = Some("kill-window".into()); }
+                                KeyCode::Char('x') => { confirm_cmd = Some(crate::confirm::PendingConfirm::plain("kill-pane", "kill-pane? (y/n)")); }
+                                KeyCode::Char('&') => { confirm_cmd = Some(crate::confirm::PendingConfirm::plain("kill-window", "kill-window? (y/n)")); }
                                 KeyCode::Char('z') => { cmd_batch.push("zoom-pane\n".into()); }
                                 KeyCode::Char('[') => { cmd_batch.push("copy-enter\n".into()); }
                                 // tmux key-bindings.c:422 binds ] to
@@ -4461,14 +6002,23 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Left => { cmd_batch.push("select-pane -L\n".into()); }
                                 KeyCode::Right => { cmd_batch.push("select-pane -R\n".into()); }
                                 KeyCode::Char('d') => { quit = true; }
-                                KeyCode::Char(',') => { renaming = true; rename_buf.clear(); }
+                                KeyCode::Char(',') => {
+                                    renaming = true; session_renaming = false;
+                                    rename_buf = overlay_initial_name(
+                                        port, &session_key, "#{window_name}", &active_window_name);
+                                    rename_back = 0;
+                                    prompt_saved = None;
+                                }
                                 KeyCode::Char('$') => {
-                                    // Rename session — reuse rename overlay
+                                    // Rename session, through the same overlay,
+                                    // opened on the current name as tmux does
+                                    // with `command-prompt -I'#S'`.
                                     renaming = true;
-                                    rename_buf.clear();
-                                    // Mark that we're renaming the session, not a window
-                                    // We'll detect this by checking if pane_renaming is used as a flag
                                     session_renaming = true;
+                                    rename_buf = overlay_initial_name(
+                                        port, &session_key, "#{session_name}", &session_label);
+                                    rename_back = 0;
+                                    prompt_saved = None;
                                 }
                                 KeyCode::Char('?') => {
                                     // Build comprehensive help overlay from help.rs
@@ -4488,18 +6038,27 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // because the `.` fallback below sets one and
                                 // this table is read before the first state dump
                                 // has a chance to rebuild either prompt.
-                                KeyCode::Char(':') => { command_input = true; command_buf.clear(); command_cursor = 0; command_history_idx = command_history.len(); command_template = None; command_prompt_label = None; }
-                                KeyCode::Char('\'') => { window_idx_input = true; window_idx_buf.clear(); }
+                                KeyCode::Char(':') => { command_input = true; command_buf.clear(); command_back = 0; prompt_saved = None; command_history_idx = command_history.len(); command_template = None; command_prompt_label = None; command_key_answer = false; command_single = false; }
+                                // Same command as the PREFIX_DEFAULTS entry for
+                                // `'`, for the moment before the first state
+                                // sync arrives.
+                                KeyCode::Char('\'') => {
+                                    let spec = parse_command_prompt_args(help::WINDOW_INDEX_PROMPT_ARGS);
+                                    open_command_prompt!(spec.prompts(), spec.template, spec.key, spec.single, spec.numeric, spec.search);
+                                }
                                 // Same command as the PREFIX_DEFAULTS entry for
                                 // `.`, so the key is not dead for the moment
                                 // before the first state sync arrives.
                                 KeyCode::Char('.') => {
                                     command_input = true;
                                     command_buf.clear();
-                                    command_cursor = 0;
+                                    command_back = 0;
+                                    prompt_saved = None;
                                     command_history_idx = command_history.len();
                                     command_template = Some("move-window -t '%%'".into());
                                     command_prompt_label = Some("(move-window)".into());
+                                    command_key_answer = false;
+                                    command_single = false;
                                 }
                                 KeyCode::Char('w') => { do_choose_tree = true; }
                                 KeyCode::Char('s') => { do_choose_session = true; }
@@ -4527,261 +6086,15 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             // Dispatch pending flags for complex client-side UI commands.
                             // These are shared between synced_bindings dispatch and pre-sync fallback.
                             if do_choose_tree {
-                                tree_chooser = true;
-                                tree_entries.clear();
-                                tree_all.clear();
-                                tree_collapsed.clear();
-                                tree_vis_map.clear();
-                                tree_selected = 0;
-                                tree_scroll = 0;
-                                popup_offset = (0, 0);
-                                popup_dragging = false;
-                                popup_rect_last = None;
-                                if choose_tree_preview_default { preview_enabled = true; }
-                                // Query ALL sessions (like tmux choose-tree)
-                                let dir = crate::paths::psmux_dir();
-                                // A -L socket is a separate server in tmux; a client never
-                                // sees another socket's sessions. Same rule `ls` applies
-                                // and the same predicate the session picker uses (ed52715).
-                                let tree_ns = crate::session::session_namespace(&current_session);
-                                if let Ok(entries) = std::fs::read_dir(&dir) {
-                                    let mut sessions: Vec<(String, Vec<(usize, String, bool, Vec<(usize, String)>, usize)>)> = Vec::new();
-                                    for e in entries.flatten() {
-                                        if let Some(fname) = e.file_name().to_str().map(|s| s.to_string()) {
-                                            if let Some((base, ext)) = fname.rsplit_once('.') {
-                                                if ext == "port" {
-                                                    if crate::session::is_warm_session(base) { continue; }
-                                                    if !crate::session::session_visible_from(base, tree_ns) { continue; }
-                                                    if let Ok(port_str) = std::fs::read_to_string(e.path()) {
-                                                        if let Ok(p) = port_str.trim().parse::<u16>() {
-                                                            let sess_addr = format!("127.0.0.1:{}", p);
-                                                            let sess_key = read_session_key(base).unwrap_or_default();
-                                                            // Centralized AUTH+command helper handles the OK ack race
-                                                            // (issue #250) and bounds the response size.
-                                                            if let Some(tree_line) = crate::session::fetch_authed_response_multi(
-                                                                &sess_addr,
-                                                                &sess_key,
-                                                                b"list-tree\n",
-                                                                Duration::from_millis(50),
-                                                                Duration::from_millis(100),
-                                                            ) {
-                                                                if let Ok(wins) = serde_json::from_str::<Vec<WinTree>>(tree_line.trim()) {
-                                                                    let mut win_data = Vec::new();
-                                                                    for w in &wins {
-                                                                        let panes: Vec<(usize, String)> = w.panes.iter().map(|p| (p.id, p.title.clone())).collect();
-                                                                        win_data.push((w.id, w.name.clone(), w.active, panes, w.idx));
-                                                                    }
-                                                                    sessions.push((base.to_string(), win_data));
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    sessions.sort_by(|a, b| {
-                                        if a.0 == current_session { std::cmp::Ordering::Less }
-                                        else if b.0 == current_session { std::cmp::Ordering::Greater }
-                                        else { a.0.cmp(&b.0) }
-                                    });
-                                    // Row index of the current session's active window, so the
-                                    // chooser opens its cursor on it (issue #373) instead of the
-                                    // hardcoded top row. The active window is also marked with `*`,
-                                    // glyph-adjacent, matching list_windows_tmux and real tmux.
-                                    let mut active_tree_row: Option<usize> = None;
-                                    for (sess_name, wins) in &sessions {
-                                        let is_current = sess_name == &current_session;
-                                        let attached = if is_current { " (attached)" } else { "" };
-                                        let nw = wins.len();
-                                        tree_all.push((true, usize::MAX, 0,
-                                            format!("{}: {} windows{}", sess_name, nw, attached),
-                                            sess_name.clone()));
-                                        if is_current {
-                                            for (wid, wname, active, panes, disp) in wins.iter() {
-                                                let marker = if *active { "*" } else { "" };
-                                                if *active { active_tree_row = Some(tree_all.len()); }
-                                                tree_all.push((true, *wid, 0,
-                                                    format!("  {}: {}{} ({} panes)", disp, wname, marker, panes.len()),
-                                                    sess_name.clone()));
-                                                for (pid, ptitle) in panes {
-                                                    tree_all.push((false, *wid, *pid,
-                                                        format!("    {}", ptitle),
-                                                        sess_name.clone()));
-                                                }
-                                            }
-                                        } else {
-                                            for (wid, wname, active, panes, disp) in wins.iter() {
-                                                let marker = if *active { "*" } else { "" };
-                                                tree_all.push((true, *wid, 0,
-                                                    format!("  {}: {}{} ({} panes)", disp, wname, marker, panes.len()),
-                                                    sess_name.clone()));
-                                            }
-                                        }
-                                    }
-                                    if let Some(r) = active_tree_row { tree_selected = r; }
-                                }
-                                if tree_all.is_empty() {
-                                    for wi in &last_tree {
-                                        let marker = if wi.active { "*" } else { "" };
-                                        if wi.active { tree_selected = tree_all.len(); }
-                                        tree_all.push((true, wi.id, 0, format!("{}{}", wi.name, marker), current_session.clone()));
-                                        for pi in &wi.panes {
-                                            tree_all.push((false, wi.id, pi.id, pi.title.clone(), current_session.clone()));
-                                        }
-                                    }
-                                }
-                                // tmux `window_tree_build_window` under `choose-tree -w`:
-                                // every window row opens collapsed, so the visible lines are
-                                // the session headers and their windows and nothing else.
-                                // That is what makes the jump digit line up with the window
-                                // number in the status bar however many panes a window holds.
-                                let kinds = tree_row_kinds(&tree_all);
-                                tree_collapsed = crate::choose_tree::default_collapsed(&kinds);
-                                let model_cursor = tree_selected;
-                                let (rows, map) = tree_rebuild_visible(&tree_all, &tree_collapsed);
-                                tree_entries = rows;
-                                tree_vis_map = map;
-                                tree_selected = tree_vis_map
-                                    .iter()
-                                    .position(|&i| i == model_cursor)
-                                    .unwrap_or(0);
+                                open_tree_chooser!();
+                                chooser_template = None;
                             }
                             if do_choose_session {
-                                session_chooser = true;
-                                session_entries.clear();
-                                session_selected = 0;
-                                session_scroll = 0;
-                                session_num_buffer.clear();
-                                session_filter_active = false;
-                                session_filter.clear();
-                                popup_offset = (0, 0);
-                                popup_dragging = false;
-                                popup_rect_last = None;
-                                if choose_tree_preview_default { preview_enabled = true; }
-                                let dir = crate::paths::psmux_dir();
-                                // Collect (label, addr, key) for every port file, then run ONE
-                                // bounded liveness probe per session in parallel. This both lists
-                                // and prunes: total wall time is ~one probe window regardless of
-                                // how many sessions exist, so the picker stays responsive (no
-                                // sequential O(N * timeout) cleanup pass).
-                                let mut targets: Vec<(String, String, String)> = Vec::new();
-                                // A -L socket is a separate server in tmux; a client never
-                                // sees another socket's sessions. Same rule `ls` applies.
-                                let picker_ns = crate::session::session_namespace(&current_session);
-                                if let Ok(entries) = std::fs::read_dir(&dir) {
-                                    for e in entries.flatten() {
-                                        if let Some(fname) = e.file_name().to_str() {
-                                            if let Some((base, ext)) = fname.rsplit_once('.') {
-                                                if ext == "port" {
-                                                    if crate::session::is_warm_session(base) { continue; }
-                                                    if !crate::session::session_visible_from(base, picker_ns) { continue; }
-                                                    if let Ok(port_str) = std::fs::read_to_string(e.path()) {
-                                                        if let Ok(p) = port_str.trim().parse::<u16>() {
-                                                            let sess_addr = format!("127.0.0.1:{}", p);
-                                                            let sess_key = read_session_key(base).unwrap_or_default();
-                                                            targets.push((base.to_string(), sess_addr, sess_key));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                // Issue #259 (batch D): sort by label so the picker's order is
-                                // deterministic, matching the tree_chooser's established
-                                // convention (session.rs::list_all_sessions_tree sorts by name)
-                                // and the g/G Home/End contract. Without this, order followed
-                                // raw directory-enumeration order, which the Win32 API
-                                // explicitly does not guarantee to be stable or alphabetical.
-                                targets.sort_by(|a, b| a.0.cmp(&b.0));
-                                let verdicts = crate::session::classify_sessions_parallel(
-                                    targets,
-                                    Duration::from_millis(50),
-                                    Duration::from_millis(250),
-                                );
-                                for (label, liveness) in verdicts {
-                                    match liveness {
-                                        crate::session::SessionLiveness::Alive(info) => {
-                                            session_entries.push((label, info));
-                                        }
-                                        crate::session::SessionLiveness::Dead => {
-                                            // Server gone (crashed, killed by a reboot, or its
-                                            // port reused by another server). Reap it so it never
-                                            // shows as a "(not responding)" zombie. A live-but-slow
-                                            // server self-heals on its next 5s registry tick.
-                                            if crate::debug_log::session_log_enabled() {
-                                                crate::debug_log::session_log("picker",
-                                                    &format!("reaping dead session '{}' from chooser", label));
-                                            }
-                                            crate::session::remove_session_registry(&label);
-                                        }
-                                        crate::session::SessionLiveness::Unreachable => {
-                                            // Could not connect (transient, non-refused). Keep it
-                                            // and show the honest "(not responding)" rather than
-                                            // deleting on an ambiguous failure.
-                                            session_entries.push((label.clone(), format!("{}: (not responding)", label)));
-                                        }
-                                    }
-                                }
-                                if session_entries.is_empty() {
-                                    session_entries.push((current_session.clone(), format!("{}: (current)", current_session)));
-                                }
-                                for (i, (sname, _)) in session_entries.iter().enumerate() {
-                                    if sname == &current_session { session_selected = i; break; }
-                                }
+                                open_session_chooser!();
+                                chooser_template = None;
                             }
                             if do_choose_buffer {
-                                buffer_chooser = true;
-                                buffer_entries.clear();
-                                buffer_selected = 0;
-                                buffer_scroll = 0;
-                                buffer_num_buffer.clear();
-                                // Fetch buffer list from server via TCP
-                                let port_file = crate::paths::port_file(&current_session);
-                                if let Ok(port_str) = std::fs::read_to_string(&port_file) {
-                                    if let Ok(p) = port_str.trim().parse::<u16>() {
-                                        let sess_key = read_session_key(&current_session).unwrap_or_default();
-                                        let addr = format!("127.0.0.1:{}", p);
-                                        if let Some(buf_line) = crate::session::fetch_authed_response_multi(
-                                            &addr,
-                                            &sess_key,
-                                            b"choose-buffer\n",
-                                            Duration::from_millis(100),
-                                            Duration::from_millis(200),
-                                        ) {
-                                            {
-                                                // Parse "buffer0: 17 bytes: "content"\nbuffer1: ..."
-                                                for line in buf_line.trim().split('\n') {
-                                                    let line = line.trim();
-                                                    if line.is_empty() { continue; }
-                                                    // Format: "bufferN: M bytes: "preview""
-                                                    if let Some(rest) = line.strip_prefix("buffer") {
-                                                        if let Some(colon_pos) = rest.find(':') {
-                                                            if let Ok(idx) = rest[..colon_pos].parse::<usize>() {
-                                                                let after_colon = &rest[colon_pos+1..].trim_start();
-                                                                let byte_len = after_colon.split_whitespace().next()
-                                                                    .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                                                                // Extract preview (after "bytes: ")
-                                                                let preview = if let Some(bp) = after_colon.find('"') {
-                                                                    let p = &after_colon[bp+1..];
-                                                                    p.trim_end_matches('"').to_string()
-                                                                } else {
-                                                                    after_colon.to_string()
-                                                                };
-                                                                buffer_entries.push((idx, byte_len, preview));
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if buffer_entries.is_empty() {
-                                    // No buffers — don't show chooser
-                                    buffer_chooser = false;
-                                }
+                                open_buffer_chooser!();
                             }
                             if let Some(dir_next) = do_session_nav {
                                 let dir = crate::paths::psmux_dir();
@@ -4884,7 +6197,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             // ten VISIBLE lines and M-a..M-z on lines 10..35, so the
                             // key is a zero based visible line index.
                             let mut effective_code = key.code;
-                            if tree_chooser {
+                            if tree_chooser && chooser_kill.is_none() {
                                 let jump = match key.code {
                                     KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
                                         crate::choose_tree::meta_line(c)
@@ -4901,7 +6214,160 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     }
                                 }
                             }
+                            // tmux `mode_tree_key` aliases the choosers did not
+                            // know (discussion #776): `q` and `C-g` exit every
+                            // mode (mode-tree.c:1289-1293), `C-p`/`C-n`/`C-b`/`C-f`
+                            // move like Up/Down/PageUp/PageDown (:1301, :1307,
+                            // :1319, :1327), and in the tree, whose rows have
+                            // depth, `h`/`-` collapse and `l`/`+` expand like
+                            // Left/Right (:1390-1412). Each alias becomes the key
+                            // the chooser already handles. A session filter
+                            // being typed keeps its printable keys.
+                            let mut chooser_exit = false;
+                            let filter_typing = session_chooser
+                                && session_filter_active
+                                && !key.modifiers.contains(KeyModifiers::CONTROL);
+                            if (tree_chooser || session_chooser || buffer_chooser)
+                                && chooser_kill.is_none()
+                                && !filter_typing
+                                && effective_code == key.code
+                            {
+                                use crate::choose_tree::ModeKey;
+                                match crate::choose_tree::mode_tree_alias(key.code, key.modifiers, tree_chooser) {
+                                    Some(ModeKey::Exit) => chooser_exit = true,
+                                    Some(ModeKey::Up) => effective_code = KeyCode::Up,
+                                    Some(ModeKey::Down) => effective_code = KeyCode::Down,
+                                    Some(ModeKey::PageUp) => effective_code = KeyCode::PageUp,
+                                    Some(ModeKey::PageDown) => effective_code = KeyCode::PageDown,
+                                    Some(ModeKey::Collapse) => effective_code = KeyCode::Left,
+                                    Some(ModeKey::Expand) => effective_code = KeyCode::Right,
+                                    None => {}
+                                }
+                            }
                             match effective_code {
+                                // A chooser's kill question takes the very next key, as
+                                // tmux's prompt does: it is set with PROMPT_SINGLE, so it
+                                // ends on one key (`window-tree.c:1306`), and its callback
+                                // kills only when that key was `y` (`:1137`). The chooser is
+                                // still open underneath either way, as tmux's mode is. This
+                                // arm comes before the chooser arms because theirs absorb
+                                // every remaining printable key, so an answer placed after
+                                // them would never be seen.
+                                code if chooser_kill.is_some() => {
+                                    // The question comes down whatever the key was, and
+                                    // survives as an answer only if that key was a yes.
+                                    let asked = chooser_kill.take().filter(|_| chooser_kill_confirmed(code));
+                                    if let Some(asked) = asked {
+                                        if tree_chooser {
+                                            // Copy out the fields we need so the immutable borrow
+                                            // ends before we mutate the model below.
+                                            if let Some((is_win, wid, sess_name)) = tree_entries
+                                                .get(tree_selected)
+                                                .map(|(iw, w, _p, _l, s)| (*iw, *w, s.clone()))
+                                            {
+                                                if is_win
+                                                    && Some(wid) == asked.window
+                                                    && sess_name == asked.session
+                                                    && sess_name == current_session
+                                                {
+                                                    cmd_batch.push(format!("focus-window {}\n", wid));
+                                                    cmd_batch.push("kill-window\n".into());
+                                                    // Drop the killed window and the panes underneath
+                                                    // it from the model, then rebuild the visible
+                                                    // lines so the chooser stays open for more kills.
+                                                    if let Some(model) = tree_vis_map.get(tree_selected).copied() {
+                                                        let kinds = tree_row_kinds(&tree_all);
+                                                        let mut end = model + 1;
+                                                        while end < kinds.len()
+                                                            && crate::choose_tree::depth(kinds[end])
+                                                                > crate::choose_tree::depth(kinds[model])
+                                                        {
+                                                            end += 1;
+                                                        }
+                                                        tree_all.drain(model..end);
+                                                        let shift = end - model;
+                                                        tree_collapsed = tree_collapsed
+                                                            .iter()
+                                                            .filter_map(|&i| {
+                                                                if i >= end { Some(i - shift) }
+                                                                else if i >= model { None }
+                                                                else { Some(i) }
+                                                            })
+                                                            .collect();
+                                                        let (rows, map) = tree_rebuild_visible(&tree_all, &tree_collapsed);
+                                                        tree_entries = rows;
+                                                        tree_vis_map = map;
+                                                    }
+                                                    if tree_selected >= tree_entries.len() && tree_selected > 0 {
+                                                        tree_selected -= 1;
+                                                    }
+                                                    if tree_entries.is_empty() {
+                                                        tree_chooser = false;
+                                                    }
+                                                }
+                                            }
+                                        } else if session_chooser {
+                                            // Kill the selected session (like tmux session chooser)
+                                            let selected_entry = session_filtered_indices(&session_entries, &session_filter)
+                                                .get(session_selected)
+                                                .copied();
+                                            // The cursor has to be on the row the question
+                                            // named, which the wheel could have moved it off.
+                                            let selected = selected_entry
+                                                .and_then(|i| session_entries.get(i))
+                                                .map(|(sname, _)| sname.clone())
+                                                .filter(|sname| *sname == asked.session);
+                                            if let Some(sname) = selected {
+                                                if sname == current_session {
+                                                    // Killing the current session, so exit after the kill
+                                                    cmd_batch.push("kill-session\n".into());
+                                                    session_chooser = false;
+                                                    quit = true;
+                                                } else {
+                                                    // Kill another session by connecting to it
+                                                    let port_path = crate::paths::port_file(&sname);
+                                                    let key_path = crate::paths::key_file(&sname);
+                                                    if let Ok(port_str) = std::fs::read_to_string(&port_path) {
+                                                        if let Ok(port) = port_str.trim().parse::<u16>() {
+                                                            let addr = format!("127.0.0.1:{}", port);
+                                                            let sess_key = std::fs::read_to_string(&key_path).unwrap_or_default();
+                                                            if let Ok(mut ss) = std::net::TcpStream::connect_timeout(
+                                                                &addr.parse().unwrap(), Duration::from_millis(100)
+                                                            ) {
+                                                                let _ = write!(ss, "AUTH {}\n", sess_key.trim());
+                                                                let _ = ss.write_all(b"kill-session\n");
+                                                            }
+                                                        }
+                                                    }
+                                                    // Remove the killed session from the list
+                                                    if let Some(idx) = selected_entry {
+                                                        session_entries.remove(idx);
+                                                    }
+                                                    let visible_len = session_filtered_indices(&session_entries, &session_filter).len();
+                                                    if session_selected >= visible_len && session_selected > 0 {
+                                                        session_selected -= 1;
+                                                    }
+                                                    if session_entries.is_empty() {
+                                                        session_chooser = false;
+                                                    }
+                                                    // Indexes shifted; drop any pending jump buffer.
+                                                    session_num_buffer.clear();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // `q` or `C-g`: the mode exits, as Escape does.
+                                _ if chooser_exit => {
+                                    tree_chooser = false;
+                                    session_chooser = false;
+                                    session_filter_active = false;
+                                    session_filter.clear();
+                                    session_num_buffer.clear();
+                                    buffer_chooser = false;
+                                    buffer_num_buffer.clear();
+                                    selection_changed = true;
+                                }
                                 KeyCode::Up if session_chooser => { if session_selected > 0 { session_selected -= 1; } }
                                 KeyCode::Down if session_chooser => {
                                     let visible_len = session_filtered_indices(&session_entries, &session_filter).len();
@@ -4937,10 +6403,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Char('G') if session_chooser => {
                                     session_selected = session_filtered_indices(&session_entries, &session_filter).len().saturating_sub(1);
                                 }
-                                KeyCode::PageUp if session_chooser => { session_selected = session_selected.saturating_sub(10); }
+                                KeyCode::PageUp if session_chooser => { session_selected = crate::choose_tree::page_up(session_selected, session_page_h); }
                                 KeyCode::PageDown if session_chooser => {
-                                    let last = session_filtered_indices(&session_entries, &session_filter).len().saturating_sub(1);
-                                    session_selected = (session_selected + 10).min(last);
+                                    let visible_len = session_filtered_indices(&session_entries, &session_filter).len();
+                                    session_selected = crate::choose_tree::page_down(session_selected, visible_len, session_page_h);
                                 }
                                 KeyCode::Home if session_chooser => { session_selected = 0; }
                                 KeyCode::End if session_chooser => {
@@ -4961,7 +6427,18 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     };
                                     if let Some(idx) = target_idx.and_then(|i| filtered_indices.get(i).copied()) {
                                         if let Some((sname, _)) = session_entries.get(idx) {
-                                            if sname != &current_session {
+                                            if let Some(template) = chooser_template.take() {
+                                                // choose-tree -s [template] (#912): the
+                                                // session row's target `=name:` goes in.
+                                                let ns = crate::session::session_namespace(&current_session);
+                                                let target = crate::choose_tree::session_row_target(
+                                                    crate::session::display_session_name(ns, sname));
+                                                let command = crate::choose_tree::template_command(&template, &target);
+                                                if !command.trim().is_empty() {
+                                                    let sub_cmds = crate::config::split_chained_commands_pub(&command);
+                                                    cmd_batch.extend(binding_wire_lines(&sub_cmds));
+                                                }
+                                            } else if sname != &current_session {
                                                 cmd_batch.push("client-detach\n".into());
                                                 env::set_var("PSMUX_SWITCH_TO", sname);
                                                 quit = true;
@@ -4976,48 +6453,20 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Backspace if session_chooser => {
                                     session_num_buffer.pop();
                                 }
+                                // The same question for the session chooser, where tmux asks
+                                // `"Kill session %s? "` (`window-tree.c:1290`).
                                 KeyCode::Char('x') if session_chooser => {
-                                    // Kill the selected session (like tmux session chooser)
-                                    let selected_entry = session_filtered_indices(&session_entries, &session_filter)
+                                    let sname = session_filtered_indices(&session_entries, &session_filter)
                                         .get(session_selected)
-                                        .copied();
-                                    if let Some((sname, _)) = selected_entry.and_then(|i| session_entries.get(i)) {
-                                        let sname = sname.clone();
-                                        if sname == current_session {
-                                            // Killing current session — exit after kill
-                                            cmd_batch.push("kill-session\n".into());
-                                            session_chooser = false;
-                                            quit = true;
-                                        } else {
-                                            // Kill another session by connecting to it
-                                            let port_path = crate::paths::port_file(&sname);
-                                            let key_path = crate::paths::key_file(&sname);
-                                            if let Ok(port_str) = std::fs::read_to_string(&port_path) {
-                                                if let Ok(port) = port_str.trim().parse::<u16>() {
-                                                    let addr = format!("127.0.0.1:{}", port);
-                                                    let sess_key = std::fs::read_to_string(&key_path).unwrap_or_default();
-                                                    if let Ok(mut ss) = std::net::TcpStream::connect_timeout(
-                                                        &addr.parse().unwrap(), Duration::from_millis(100)
-                                                    ) {
-                                                        let _ = write!(ss, "AUTH {}\n", sess_key.trim());
-                                                        let _ = ss.write_all(b"kill-session\n");
-                                                    }
-                                                }
-                                            }
-                                            // Remove the killed session from the list
-                                            if let Some(idx) = selected_entry {
-                                                session_entries.remove(idx);
-                                            }
-                                            let visible_len = session_filtered_indices(&session_entries, &session_filter).len();
-                                            if session_selected >= visible_len && session_selected > 0 {
-                                                session_selected -= 1;
-                                            }
-                                            if session_entries.is_empty() {
-                                                session_chooser = false;
-                                            }
-                                            // Indexes shifted; drop any pending jump buffer.
-                                            session_num_buffer.clear();
-                                        }
+                                        .copied()
+                                        .and_then(|i| session_entries.get(i))
+                                        .map(|(sname, _)| sname.clone());
+                                    if let Some(sname) = sname {
+                                        chooser_kill = Some(ChooserKill {
+                                            prompt: chooser_kill_session_prompt(&current_session, &sname),
+                                            window: None,
+                                            session: sname,
+                                        });
                                     }
                                 }
                                 KeyCode::Char('f') if session_chooser => {
@@ -5045,8 +6494,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // KEYC_LEFT and KEYC_RIGHT arms of tmux's mode_tree_key.
                                 // Left on an already collapsed row climbs to the parent and
                                 // collapses that; Right on an expanded row just steps down.
-                                // h/j/k/l stay plain cursor movement (issue #259), which is
-                                // what tmux itself does whenever line->flat holds.
+                                // `h`/`-` and `l`/`+` arrive here too, rewritten by
+                                // choose_tree::mode_tree_alias above, because tmux puts them
+                                // in the same arms (mode-tree.c:1390-1412, discussion #776).
                                 KeyCode::Left if tree_chooser => {
                                     let kinds = tree_row_kinds(&tree_all);
                                     let model = tree_vis_map.get(tree_selected).copied();
@@ -5077,16 +6527,14 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }
                                 KeyCode::Up if tree_chooser => { if tree_selected > 0 { tree_selected -= 1; } }
                                 KeyCode::Down if tree_chooser => { if tree_selected + 1 < tree_entries.len() { tree_selected += 1; } }
-                                // hjkl parity with tmux mode-tree (issue #259): h/k = up, j/l = down
-                                // for flat lists. g/G map to Home/End.
+                                // k/j move (issue #259); h/l are the Left/Right arms above.
+                                // g/G map to Home/End.
                                 KeyCode::Char('k') if tree_chooser => { if tree_selected > 0 { tree_selected -= 1; } }
                                 KeyCode::Char('j') if tree_chooser => { if tree_selected + 1 < tree_entries.len() { tree_selected += 1; } }
-                                KeyCode::Char('h') if tree_chooser => { if tree_selected > 0 { tree_selected -= 1; } }
-                                KeyCode::Char('l') if tree_chooser => { if tree_selected + 1 < tree_entries.len() { tree_selected += 1; } }
                                 KeyCode::Char('g') if tree_chooser => { tree_selected = 0; }
                                 KeyCode::Char('G') if tree_chooser => { tree_selected = tree_entries.len().saturating_sub(1); }
-                                KeyCode::PageUp if tree_chooser => { tree_selected = tree_selected.saturating_sub(10); }
-                                KeyCode::PageDown if tree_chooser => { tree_selected = (tree_selected + 10).min(tree_entries.len().saturating_sub(1)); }
+                                KeyCode::PageUp if tree_chooser => { tree_selected = crate::choose_tree::page_up(tree_selected, tree_page_h); }
+                                KeyCode::PageDown if tree_chooser => { tree_selected = crate::choose_tree::page_down(tree_selected, tree_entries.len(), tree_page_h); }
                                 KeyCode::Home if tree_chooser => { tree_selected = 0; }
                                 KeyCode::End if tree_chooser => { tree_selected = tree_entries.len().saturating_sub(1); }
                                 KeyCode::Enter if tree_chooser => {
@@ -5103,7 +6551,32 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     // without this the popup stayed painted until the next
                                     // keystroke forced a frame.
                                     selection_changed = true;
-                                    if let Some((is_win, wid, pid, _label, sess_name)) = tree_entries.get(tree_selected) {
+                                    if let Some(template) = chooser_template.take() {
+                                        // choose-tree [template] (#912): tmux puts the
+                                        // row's target where the template says and runs
+                                        // that instead (window_tree_key '\r',
+                                        // mode_tree_run_command). No switch of its own.
+                                        if let Some((is_win, wid, pid, _label, sess_name)) = tree_entries.get(tree_selected) {
+                                            let ns = crate::session::session_namespace(&current_session);
+                                            let name = crate::session::display_session_name(ns, sess_name);
+                                            let target = if *wid == usize::MAX {
+                                                crate::choose_tree::session_row_target(name)
+                                            } else {
+                                                match tree_win_index.get(&(sess_name.clone(), *wid)) {
+                                                    Some(&idx) if *is_win => crate::choose_tree::window_row_target(name, idx),
+                                                    Some(&idx) => crate::choose_tree::pane_row_target(name, idx, *pid),
+                                                    None if *is_win => format!("@{}", wid),
+                                                    None => format!("%{}", pid),
+                                                }
+                                            };
+                                            let command = crate::choose_tree::template_command(&template, &target);
+                                            if !command.trim().is_empty() {
+                                                let sub_cmds = crate::config::split_chained_commands_pub(&command);
+                                                cmd_batch.extend(binding_wire_lines(&sub_cmds));
+                                            }
+                                        }
+                                        tree_chooser = false;
+                                    } else if let Some((is_win, wid, pid, _label, sess_name)) = tree_entries.get(tree_selected) {
                                         if *wid == usize::MAX {
                                             // Session header: switch to that session
                                             if *sess_name != current_session {
@@ -5113,7 +6586,18 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             }
                                             tree_chooser = false;
                                         } else if *sess_name != current_session {
-                                            // Window/pane in another session: switch to that session
+                                            // Window/pane in another session: make the row the
+                                            // current window (and pane) of that session, then
+                                            // switch to it. tmux runs `switch-client -t` with
+                                            // the row's own target (window_tree_get_target),
+                                            // so the client lands on the window that was
+                                            // chosen, not on whatever that session had active.
+                                            let focus = if *is_win {
+                                                format!("focus-window {}\n", wid)
+                                            } else {
+                                                format!("focus-pane {}\n", pid)
+                                            };
+                                            chooser_focus_in_session(sess_name, &focus);
                                             cmd_batch.push("client-detach\n".into());
                                             env::set_var("PSMUX_SWITCH_TO", sess_name);
                                             quit = true;
@@ -5136,52 +6620,23 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Char('p') if tree_chooser => {
                                     preview_enabled = !preview_enabled;
                                 }
-                                // 'x' kills the highlighted window (mirrors the session
-                                // chooser's `x` and tmux's window_tree_key 'x'). Scoped to a
-                                // window row in the current session: focus the window, then
-                                // kill it.
+                                // 'x' asks before it kills the highlighted window, which is what
+                                // tmux does (`window-tree.c:1282-1310`) and what psmux itself does
+                                // for the same act from `prefix &` (`src/help.rs:35`). Scoped to a
+                                // window row in the current session, as before. The kill runs from
+                                // the answer arm above.
                                 KeyCode::Char('x') if tree_chooser => {
-                                    // Copy out the fields we need so the immutable borrow
-                                    // ends before we mutate the model below.
-                                    if let Some((is_win, wid, sess_name)) = tree_entries
+                                    if let Some((is_win, wid, label, sess_name)) = tree_entries
                                         .get(tree_selected)
-                                        .map(|(iw, w, _p, _l, s)| (*iw, *w, s.clone()))
+                                        .map(|(iw, w, _p, l, s)| (*iw, *w, l.clone(), s.clone()))
                                     {
                                         if is_win && wid != usize::MAX && sess_name == current_session {
-                                            cmd_batch.push(format!("focus-window {}\n", wid));
-                                            cmd_batch.push("kill-window\n".into());
-                                            // Drop the killed window and the panes underneath
-                                            // it from the model, then rebuild the visible
-                                            // lines so the chooser stays open for more kills.
-                                            if let Some(model) = tree_vis_map.get(tree_selected).copied() {
-                                                let kinds = tree_row_kinds(&tree_all);
-                                                let mut end = model + 1;
-                                                while end < kinds.len()
-                                                    && crate::choose_tree::depth(kinds[end])
-                                                        > crate::choose_tree::depth(kinds[model])
-                                                {
-                                                    end += 1;
-                                                }
-                                                tree_all.drain(model..end);
-                                                let shift = end - model;
-                                                tree_collapsed = tree_collapsed
-                                                    .iter()
-                                                    .filter_map(|&i| {
-                                                        if i >= end { Some(i - shift) }
-                                                        else if i >= model { None }
-                                                        else { Some(i) }
-                                                    })
-                                                    .collect();
-                                                let (rows, map) = tree_rebuild_visible(&tree_all, &tree_collapsed);
-                                                tree_entries = rows;
-                                                tree_vis_map = map;
-                                            }
-                                            if tree_selected >= tree_entries.len() && tree_selected > 0 {
-                                                tree_selected -= 1;
-                                            }
-                                            if tree_entries.is_empty() {
-                                                tree_chooser = false;
-                                            }
+                                            chooser_kill = Some(ChooserKill {
+                                                prompt: format!(
+                                                    "kill-window {}", chooser_kill_target(&label)),
+                                                window: Some(wid),
+                                                session: sess_name,
+                                            });
                                         }
                                     }
                                 }
@@ -5202,8 +6657,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Char('l') if buffer_chooser => { if buffer_selected + 1 < buffer_entries.len() { buffer_selected += 1; } }
                                 KeyCode::Char('g') if buffer_chooser => { buffer_selected = 0; }
                                 KeyCode::Char('G') if buffer_chooser => { buffer_selected = buffer_entries.len().saturating_sub(1); }
-                                KeyCode::PageUp if buffer_chooser => { buffer_selected = buffer_selected.saturating_sub(10); }
-                                KeyCode::PageDown if buffer_chooser => { buffer_selected = (buffer_selected + 10).min(buffer_entries.len().saturating_sub(1)); }
+                                KeyCode::PageUp if buffer_chooser => { buffer_selected = crate::choose_tree::page_up(buffer_selected, buffer_page_h); }
+                                KeyCode::PageDown if buffer_chooser => { buffer_selected = crate::choose_tree::page_down(buffer_selected, buffer_entries.len(), buffer_page_h); }
                                 KeyCode::Home if buffer_chooser => { buffer_selected = 0; }
                                 KeyCode::End if buffer_chooser => { buffer_selected = buffer_entries.len().saturating_sub(1); }
                                 KeyCode::Enter if buffer_chooser => {
@@ -5219,8 +6674,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     };
                                     if let Some(sel) = target_idx {
                                         if sel < buffer_entries.len() {
-                                            let (idx, _, _) = &buffer_entries[sel];
-                                            cmd_batch.push(format!("paste-buffer-at {}\n", idx));
+                                            let (name, _, _) = &buffer_entries[sel];
+                                            cmd_batch.push(format!("paste-buffer-named {}\n",
+                                                crate::util::quote_arg_if_needed(name)));
                                             buffer_chooser = false;
                                             buffer_num_buffer.clear();
                                         }
@@ -5229,13 +6685,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Char('d') | KeyCode::Delete if buffer_chooser => {
                                     // Delete selected buffer
                                     if buffer_selected < buffer_entries.len() {
-                                        let (idx, _, _) = &buffer_entries[buffer_selected];
-                                        cmd_batch.push(format!("delete-buffer-at {}\n", idx));
+                                        let (name, _, _) = &buffer_entries[buffer_selected];
+                                        cmd_batch.push(format!("delete-buffer -b {}\n",
+                                            crate::util::quote_arg_if_needed(name)));
                                         buffer_entries.remove(buffer_selected);
-                                        // Re-index remaining entries
-                                        for (i, entry) in buffer_entries.iter_mut().enumerate() {
-                                            entry.0 = i;
-                                        }
                                         if buffer_selected >= buffer_entries.len() && buffer_selected > 0 {
                                             buffer_selected -= 1;
                                         }
@@ -5272,58 +6725,221 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 KeyCode::Char('l') if keys_viewer => { keys_viewer_scroll += 1; }
                                 KeyCode::Char('g') if keys_viewer => { keys_viewer_scroll = 0; }
                                 KeyCode::Char('G') if keys_viewer => { keys_viewer_scroll = keys_viewer_lines.len().saturating_sub(1); }
-                                // --- kill confirmation: y/Y/Enter confirms, n/N/Esc cancels ---
-                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter if confirm_cmd.is_some() => {
-                                    if let Some(cmd) = confirm_cmd.take() {
-                                        cmd_batch.push(format!("{}\n", cmd));
+                                // A control character is an editing key, not
+                                // text, so it goes to the editor. AltGr is the
+                                // exception: Windows reports it as Ctrl+Alt, so
+                                // `@` on a German layout arrives as Ctrl+Alt+@
+                                // and has to be typed, which the text arm below
+                                // does. C-c and C-g close the prompt, as tmux's
+                                // prompt.c does.
+                                KeyCode::Char(c) if renaming
+                                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                                    && !is_altgr_char(c, key.modifiers) => {
+                                    if rename_overlay_ctrl_key(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, c,
+                                        || top_paste_buffer(port, &session_key)) {
+                                        renaming = false;
+                                        session_renaming = false;
+                                        // Nothing else asks for a repaint here:
+                                        // on an idle pane no frame comes, and the
+                                        // closed overlay stayed drawn. Escape's
+                                        // branch does the same.
+                                        selection_changed = true;
                                     }
                                 }
-                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if confirm_cmd.is_some() => {
-                                    confirm_cmd = None;
+                                // Alt with a character is a key, not text: M-f
+                                // and M-b move by word, and the editor has no
+                                // use for the rest, which tmux's prompt drops
+                                // rather than types (status.c:1710 to :1718).
+                                KeyCode::Char(c) if renaming
+                                    && key.modifiers.contains(KeyModifiers::ALT)
+                                    && !is_altgr_char(c, key.modifiers) => {
+                                    let name = crate::config::format_key_binding(&(key.code, key.modifiers));
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, &name, || None);
                                 }
-                                KeyCode::Char(c) if renaming && !key.modifiers.contains(KeyModifiers::CONTROL) && !paste_burst_active => { rename_buf.push(c); }
-                                KeyCode::Char(c) if pane_renaming && !key.modifiers.contains(KeyModifiers::CONTROL) && !paste_burst_active => { pane_title_buf.push(c); }
-                                KeyCode::Char(c) if window_idx_input && c.is_ascii_digit() && !paste_burst_active => { window_idx_buf.push(c); }
-                                KeyCode::Char(c) if command_input && !key.modifiers.contains(KeyModifiers::CONTROL) && !paste_burst_active => { command_buf.insert(command_cursor, c); command_cursor += c.len_utf8(); }
-                                KeyCode::Backspace if renaming => { let _ = rename_buf.pop(); }
-                                KeyCode::Backspace if pane_renaming => { let _ = pane_title_buf.pop(); }
-                                KeyCode::Backspace if window_idx_input => { let _ = window_idx_buf.pop(); }
-                                KeyCode::Backspace if command_input => {
-                                    if command_cursor > 0 {
-                                        // Walk back to the previous char boundary so we never split a UTF-8 sequence.
-                                        let prev_len = command_buf[..command_cursor].chars().next_back().map(|c| c.len_utf8()).unwrap_or(1);
-                                        let new_cursor = command_cursor - prev_len;
-                                        command_buf.replace_range(new_cursor..command_cursor, "");
-                                        command_cursor = new_cursor;
+                                KeyCode::Char(c) if renaming && !paste_burst_active => {
+                                    let mut buf = [0u8; 4];
+                                    crate::copy_mode::prompt_insert(&mut rename_buf, rename_back, c.encode_utf8(&mut buf));
+                                    paste_gesture.record_char(c);
+                                }
+                                // Text goes in at the cursor, through the same
+                                // helper the rename overlay uses. AltGr is the
+                                // exception to the CONTROL guard: Windows reports
+                                // it as Ctrl+Alt, so `@` on a German layout
+                                // arrives as Ctrl+Alt+@ and is text. It used to
+                                // fail this guard and reach the AltGr arm below,
+                                // which hands the character to the PANE, so the
+                                // character never arrived in the prompt at all.
+                                // `-k` and `-1`: the prompt is answered by the
+                                // next key (its name) or the next character,
+                                // before any editing (status.c:1438 to :1470).
+                                // Both used to be dropped by the flag parser, so
+                                // the prompt waited for Enter and ran with
+                                // whatever had been typed.
+                                // `-N`: a digit is typed (status.c:1450); any
+                                // other key answers with the digits so far and
+                                // is then handled as the key it is, which tmux
+                                // does by returning 1 from status_prompt_key
+                                // (status.c:1456), so the key is re-dispatched.
+                                KeyCode::Char(c) if command_input && command_numeric
+                                    && c.is_ascii_digit()
+                                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                                    && !key.modifiers.contains(KeyModifiers::ALT) => {
+                                    command_buf.push(c);
+                                    command_back = 0;
+                                }
+                                _ if command_input && (command_key_answer || command_single || command_numeric) => {
+                                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                                    let answer: Option<String> = if command_key_answer {
+                                        Some(prompt_key_answer_name(key.code, key.modifiers))
+                                    } else if command_numeric {
+                                        redispatch_evt = Some(Event::Key(key));
+                                        Some(command_buf.clone())
+                                    } else {
+                                        match key.code {
+                                            KeyCode::Char(c) if !ctrl || is_altgr_char(c, key.modifiers) => Some(c.to_string()),
+                                            KeyCode::Enter => Some(String::new()),
+                                            _ => None,
+                                        }
+                                    };
+                                    let cancel = command_single
+                                        && (key.code == KeyCode::Esc
+                                            || (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('g'))));
+                                    if let Some(answer) = answer.as_ref() {
+                                        let final_cmd = match command_template {
+                                            Some(ref tmpl) => {
+                                                let mut answers = std::mem::take(&mut command_answers);
+                                                answers.push(answer.clone());
+                                                crate::copy_prompt::final_command_tmux(Some(tmpl), &answers)
+                                            }
+                                            None => answer.clone(),
+                                        };
+                                        let sub_cmds = crate::config::split_chained_commands_pub(&final_cmd);
+                                        cmd_batch.extend(binding_wire_lines(&sub_cmds));
                                     }
+                                    if answer.is_some() || cancel {
+                                        command_input = false;
+                                        command_back = 0;
+                                        command_template = None;
+                                        command_prompt_label = None;
+                                        command_key_answer = false;
+                                        command_single = false;
+                                        command_numeric = false;
+                                        command_prompt_queue.clear();
+                                        command_answers.clear();
+                                        selection_changed = true;
+                                    }
+                                }
+                                // Alt with a character is not text either: it
+                                // goes on to the editor below, where M-f and M-b
+                                // move by word and the rest are dropped, as
+                                // tmux's prompt drops them (status.c:1710 to
+                                // :1718).
+                                KeyCode::Char(c) if command_input
+                                    && (!key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                                        || is_altgr_char(c, key.modifiers))
+                                    && !paste_burst_active => {
+                                    let mut buf = [0u8; 4];
+                                    crate::copy_mode::prompt_insert(&mut command_buf, command_back, c.encode_utf8(&mut buf));
+                                    paste_gesture.record_char(c);
+                                }
+                                // A character inside the paste suppress window is
+                                // the host's duplicate of a paste the prompt has
+                                // already taken (#290), so it is dropped here. The
+                                // catch all arm below would hand it to the prompt
+                                // editor, which types a Space as a space: pasting
+                                // "a b c d" left "a b c d   " in the line.
+                                KeyCode::Char(c) if command_input
+                                    && paste_burst_active
+                                    && (!key.modifiers.contains(KeyModifiers::CONTROL)
+                                        || is_altgr_char(c, key.modifiers)) => {}
+                                // The copy-mode prompt editor, as it stands,
+                                // reused here: tmux reaches this overlay
+                                // through `command-prompt`, which has the full
+                                // editor, so the keys a user tries are the
+                                // same ones. `prompt_edit` is not changed by
+                                // this, only called.
+                                KeyCode::Backspace if renaming => {
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, "backspace", || None);
+                                }
+                                KeyCode::Delete if renaming => {
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, "delete", || None);
+                                }
+                                // With Ctrl, Left and Right move by word, as
+                                // M-b and M-f do (status.c:1598, :1620).
+                                KeyCode::Left if renaming => {
+                                    let name = if key.modifiers.contains(KeyModifiers::CONTROL) { "c-left" } else { "left" };
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, name, || None);
+                                }
+                                KeyCode::Right if renaming => {
+                                    let name = if key.modifiers.contains(KeyModifiers::CONTROL) { "c-right" } else { "right" };
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, name, || None);
+                                }
+                                KeyCode::Home if renaming => {
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, "home", || None);
+                                }
+                                KeyCode::End if renaming => {
+                                    let _ = crate::copy_mode::prompt_edit(&mut rename_buf, &mut rename_back, &mut prompt_saved, &word_separators, "end", || None);
                                 }
                                 KeyCode::Enter if renaming => {
                                     if session_renaming {
                                         cmd_batch.push(format!("rename-session {}\n", quote_arg(&rename_buf)));
+                                        // Take the new name now rather than wait
+                                        // for the frame that carries it. The
+                                        // rename moves the port file, so the
+                                        // next frame is a second or two away
+                                        // across the reconnect, and a `prefix $`
+                                        // in between would open on the old name
+                                        // again. The frame still has the last
+                                        // word, so a name the server refuses
+                                        // corrects itself. `current_session`
+                                        // waits for that frame: a refused name
+                                        // can be another live session's, and
+                                        // taking it here would make that row
+                                        // this client's own in the choosers,
+                                        // where `x` kills it as if it were.
+                                        session_label = rename_buf.clone();
                                         session_renaming = false;
                                     } else {
                                         cmd_batch.push(format!("rename-window {}\n", quote_arg(&rename_buf)));
                                     }
                                     renaming = false;
                                 }
-                                KeyCode::Enter if pane_renaming => { cmd_batch.push(format!("set-pane-title {}\n", quote_arg(&pane_title_buf))); pane_renaming = false; }
-                                KeyCode::Enter if window_idx_input => {
-                                    if !window_idx_buf.is_empty() {
-                                        cmd_batch.push(format!("select-window -t :{}\n", window_idx_buf));
+                                // `-p a,b`: Enter answers this prompt and asks
+                                // the next one (cmd_command_prompt_callback,
+                                // cmd-command-prompt.c:180 to :205); the
+                                // command runs after the last.
+                                KeyCode::Enter if command_input && !command_prompt_queue.is_empty() => {
+                                    let typed = command_buf.trim().to_string();
+                                    if !typed.is_empty() {
+                                        let hist = if command_search { &mut search_history } else { &mut command_history };
+                                        hist.push(typed.clone());
                                     }
-                                    window_idx_input = false;
+                                    command_answers.push(typed);
+                                    let (label, initial) = command_prompt_queue.remove(0);
+                                    command_prompt_label = label;
+                                    command_buf = initial;
+                                    command_back = 0;
+                                    command_history_idx = if command_search { search_history.len() } else { command_history.len() };
+                                    selection_changed = true;
                                 }
                                 KeyCode::Enter if command_input => {
                                     let trimmed = command_buf.trim().to_string();
                                     if !trimmed.is_empty() || command_template.is_some() {
                                         if !trimmed.is_empty() {
-                                            command_history.push(trimmed.clone());
-                                            command_history_idx = command_history.len();
+                                            // tmux keeps one history per prompt
+                                            // type (status.c:1666).
+                                            let hist = if command_search { &mut search_history } else { &mut command_history };
+                                            hist.push(trimmed.clone());
+                                            command_history_idx = hist.len();
                                         }
                                         // If we have a template (from command-prompt -I ... 'cmd "%%"'),
-                                        // substitute %% with user input and send that command instead.
+                                        // put every answer in, the way tmux does: %% and %1
+                                        // for the first, %2 for the second, %%% and %1% the
+                                        // double quoted spellings (cmd_template_replace).
                                         let final_cmd = if let Some(ref tmpl) = command_template {
-                                            tmpl.replace("%%", &trimmed)
+                                            let mut answers = std::mem::take(&mut command_answers);
+                                            answers.push(trimmed.clone());
+                                            crate::copy_prompt::final_command_tmux(Some(tmpl), &answers)
                                         } else {
                                             trimmed.clone()
                                         };
@@ -5331,49 +6947,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         let first_word = final_cmd.split_whitespace().next().unwrap_or("");
                                         if first_word == "choose-buffer" || first_word == "chooseb" {
                                             // Open interactive buffer chooser instead of sending to server
-                                            buffer_chooser = true;
-                                            buffer_entries.clear();
-                                            buffer_selected = 0;
-                                            buffer_scroll = 0;
-                                            buffer_num_buffer.clear();
-                                            let port_file = crate::paths::port_file(&current_session);
-                                            if let Ok(port_str) = std::fs::read_to_string(&port_file) {
-                                                if let Ok(p) = port_str.trim().parse::<u16>() {
-                                                    let sess_key = read_session_key(&current_session).unwrap_or_default();
-                                                    let addr = format!("127.0.0.1:{}", p);
-                                                    if let Some(buf_line) = crate::session::fetch_authed_response_multi(
-                                                        &addr,
-                                                        &sess_key,
-                                                        b"choose-buffer\n",
-                                                        Duration::from_millis(100),
-                                                        Duration::from_millis(200),
-                                                    ) {
-                                                        {
-                                                            for line in buf_line.trim().split('\n') {
-                                                                let line = line.trim();
-                                                                if line.is_empty() { continue; }
-                                                                if let Some(rest) = line.strip_prefix("buffer") {
-                                                                    if let Some(colon_pos) = rest.find(':') {
-                                                                        if let Ok(idx) = rest[..colon_pos].parse::<usize>() {
-                                                                            let after_colon = &rest[colon_pos+1..].trim_start();
-                                                                            let byte_len = after_colon.split_whitespace().next()
-                                                                                .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                                                                            let preview = if let Some(bp) = after_colon.find('"') {
-                                                                                let p = &after_colon[bp+1..];
-                                                                                p.trim_end_matches('"').to_string()
-                                                                            } else {
-                                                                                after_colon.to_string()
-                                                                            };
-                                                                            buffer_entries.push((idx, byte_len, preview));
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if buffer_entries.is_empty() { buffer_chooser = false; }
+                                            open_buffer_chooser!();
                                         } else {
                                             // Split on \; or ; to support command chaining (issue #192)
                                             let sub_cmds = crate::config::split_chained_commands_pub(&final_cmd);
@@ -5392,72 +6966,88 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                                         quit_on_detach = true;
                                                     }
                                                 }
-                                                cmd_batch.push(format!("{}\n", sub));
                                             }
+                                            cmd_batch.extend(binding_wire_lines(&sub_cmds));
                                             if quit_on_detach {
                                                 quit = true;
                                             }
                                         }
                                     }
                                     command_input = false;
-                                    command_cursor = 0;
+                                    command_back = 0;
                                     command_template = None;
                                     command_prompt_label = None;
                                 }
                                 KeyCode::Esc if renaming => { renaming = false; session_renaming = false; }
-                                KeyCode::Esc if pane_renaming => { pane_renaming = false; }
-                                KeyCode::Esc if window_idx_input => { window_idx_input = false; }
-                                KeyCode::Esc if command_input => { command_input = false; command_cursor = 0; command_template = None; command_prompt_label = None; }
+                                KeyCode::Esc if command_input => { command_input = false; command_back = 0; command_template = None; command_prompt_label = None; }
 
-                                // Command prompt: cursor movement, history, and editing keys
-                                KeyCode::Left if command_input => {
-                                    if command_cursor > 0 {
-                                        let prev_len = command_buf[..command_cursor].chars().next_back().map(|c| c.len_utf8()).unwrap_or(1);
-                                        command_cursor -= prev_len;
+                                // Every key the rename overlay has no use for
+                                // stops here. Up, Down, Tab, PageUp, F keys and
+                                // the rest used to fall through to the arms
+                                // below and reach the pane's shell while the
+                                // overlay sat on top of it, the way C-c did
+                                // before the overlay had an editor. tmux's
+                                // prompt keeps every key it is given.
+                                _ if renaming => {}
+
+                                // Every other key at the command prompt goes to
+                                // the shared prompt editor, the one the rename
+                                // overlay and the copy mode prompts already use,
+                                // and stops here whether the editor had a use for
+                                // it or not. tmux's prompt does the same: its own
+                                // `default` case appends the key to the buffer
+                                // (`status.c:1704`), so no key pressed at a prompt
+                                // reaches a pane. These used to fall through to
+                                // the arms below, where a Ctrl plus letter becomes
+                                // `send-key C-<letter>` for the focused pane:
+                                // `C-l` cleared the shell's screen behind the
+                                // prompt and `C-p` recalled the shell's own
+                                // history (discussion #782).
+                                _ if command_input => {
+                                    match command_prompt_key(
+                                        &mut command_buf,
+                                        &mut command_back,
+                                        &mut prompt_saved,
+                                        &word_separators,
+                                        effective_code,
+                                        key.modifiers,
+                                        || top_paste_buffer(port, &session_key),
+                                    ) {
+                                        PromptKeyAction::Close => {
+                                            command_input = false;
+                                            command_back = 0;
+                                            command_template = None;
+                                            command_prompt_label = None;
+                                            // Nothing else asks for a repaint
+                                            // here: on an idle pane no frame
+                                            // comes, and the closed overlay
+                                            // stayed drawn. Escape's branch and
+                                            // the rename overlay's cancel do the
+                                            // same.
+                                            selection_changed = true;
+                                        }
+                                        PromptKeyAction::HistoryUp => {
+                                            let hist = if command_search { &search_history } else { &command_history };
+                                            if command_history_idx > 0 {
+                                                command_history_idx -= 1;
+                                                command_buf = hist[command_history_idx].clone();
+                                                command_back = 0;
+                                            }
+                                        }
+                                        PromptKeyAction::HistoryDown => {
+                                            let hist = if command_search { &search_history } else { &command_history };
+                                            if command_history_idx < hist.len() {
+                                                command_history_idx += 1;
+                                                command_buf = if command_history_idx < hist.len() {
+                                                    hist[command_history_idx].clone()
+                                                } else {
+                                                    String::new()
+                                                };
+                                                command_back = 0;
+                                            }
+                                        }
+                                        PromptKeyAction::Edited => {}
                                     }
-                                }
-                                KeyCode::Right if command_input => {
-                                    if command_cursor < command_buf.len() {
-                                        let next_len = command_buf[command_cursor..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                                        command_cursor += next_len;
-                                    }
-                                }
-                                KeyCode::Home if command_input => { command_cursor = 0; }
-                                KeyCode::End if command_input => { command_cursor = command_buf.len(); }
-                                KeyCode::Delete if command_input => { if command_cursor < command_buf.len() { command_buf.remove(command_cursor); } }
-                                KeyCode::Up if command_input => {
-                                    if command_history_idx > 0 {
-                                        command_history_idx -= 1;
-                                        command_buf = command_history[command_history_idx].clone();
-                                        command_cursor = command_buf.len();
-                                    }
-                                }
-                                KeyCode::Down if command_input => {
-                                    if command_history_idx < command_history.len() {
-                                        command_history_idx += 1;
-                                        command_buf = if command_history_idx < command_history.len() {
-                                            command_history[command_history_idx].clone()
-                                        } else {
-                                            String::new()
-                                        };
-                                        command_cursor = command_buf.len();
-                                    }
-                                }
-                                KeyCode::Char('a') if command_input && key.modifiers.contains(KeyModifiers::CONTROL) => { command_cursor = 0; }
-                                KeyCode::Char('e') if command_input && key.modifiers.contains(KeyModifiers::CONTROL) => { command_cursor = command_buf.len(); }
-                                KeyCode::Char('u') if command_input && key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                    command_buf.drain(..command_cursor);
-                                    command_cursor = 0;
-                                }
-                                KeyCode::Char('k') if command_input && key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                    command_buf.truncate(command_cursor);
-                                }
-                                KeyCode::Char('w') if command_input && key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                    let mut pos = command_cursor;
-                                    while pos > 0 && command_buf.as_bytes().get(pos - 1) == Some(&b' ') { pos -= 1; }
-                                    while pos > 0 && command_buf.as_bytes().get(pos - 1) != Some(&b' ') { pos -= 1; }
-                                    command_buf.drain(pos..command_cursor);
-                                    command_cursor = pos;
                                 }
 
                                 // The CONTROL guard is load bearing (issue #623).
@@ -5471,8 +7061,22 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // `vk=0x20 ch=0x0020 ctrl=0x0000`.  That also
                                 // contradicted the fold's own promise of NUL, which is
                                 // what tmux sends (input-keys.c `standard_map`).
+                                // `paste_burst_active` is load bearing too, for the
+                                // same reason the arms above carry it. Without it a
+                                // space was the one character that neither asked
+                                // whether an overlay had it nor whether the paste
+                                // suppress window was open: the generic Char arm
+                                // below checks the window and drops the character,
+                                // and this arm pushed it to the pane regardless.
+                                // Measured by pasting " abcdef" into the command
+                                // prompt several times a second: the letters went to
+                                // the prompt and a few of the spaces landed on the
+                                // shell's command line behind it (#744). With the
+                                // guard a space falls through to the generic arm and
+                                // is treated like every other character.
                                 KeyCode::Char(' ')
-                                    if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                        && !paste_burst_active => {
                                     #[cfg(windows)]
                                     {
                                         paste_pend.push(' ');
@@ -5510,10 +7114,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     }
                                 }
                                 KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::ALT) => {
-                                    cmd_batch.push(format!("send-key C-M-{}\n", c.to_ascii_lowercase()));
+                                    cmd_batch.push(send_key_line(&format!("C-M-{}", c.to_ascii_lowercase())));
                                 }
                                 KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
-                                    cmd_batch.push(format!("send-key M-{}\n", c));
+                                    cmd_batch.push(send_key_line(&format!("M-{}", c)));
                                 }
                                 // pwsh-mouse-selection: Ctrl+Shift+C / Ctrl+Shift+V
                                 // explicit copy/paste regardless of selection state.
@@ -5553,7 +7157,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     && key.modifiers.contains(KeyModifiers::CONTROL)
                                     && key.modifiers.contains(KeyModifiers::SHIFT) =>
                                 {
-                                    if let Some(text) = read_from_system_clipboard() {
+                                    if let Some(text) = read_from_system_clipboard_waiting(PASTE_GESTURE_TIMEOUT) {
                                         if !text.is_empty() {
                                             paste_gesture.record(&text);
                                             let encoded = base64_encode(&text);
@@ -5606,6 +7210,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     // paste belongs to one gesture; a new Press
                                     // starts a fresh one.
                                     paste_gesture.start();
+                                    // Nothing is bound to it, so unless a paste
+                                    // follows, this is the pane's C-v (issue
+                                    // #858: nvim's visual block key never
+                                    // arrived).  It is held, not sent, until
+                                    // the release, the gesture window or the
+                                    // next key shows that no paste is coming.
+                                    ctrlv_press.defer();
                                 }
                                 #[cfg(windows)]
                                 KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL && !paste_detection_enabled => {
@@ -5625,9 +7236,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         // onto it) goes by name instead.
                                         cmd_batch.push("send-key C-Space\n".to_string());
                                     } else if key.modifiers.contains(KeyModifiers::SHIFT) {
-                                        cmd_batch.push(format!("send-key C-S-{}\n", c.to_ascii_lowercase()));
+                                        cmd_batch.push(send_key_line(&format!("C-S-{}", c.to_ascii_lowercase())));
                                     } else {
-                                        cmd_batch.push(format!("send-key C-{}\n", c.to_ascii_lowercase()));
+                                        cmd_batch.push(send_key_line(&format!("C-{}", c.to_ascii_lowercase())));
                                     }
                                 }
                                 KeyCode::Char(c) if (c as u32) >= 0x01 && (c as u32) <= 0x1A => {
@@ -5718,7 +7329,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // exactly as before.
                                 KeyCode::Backspace => { cmd_batch.push(format!("send-key {}\n", modified_key_name("Backspace", key.modifiers))); }
                                 KeyCode::Delete => { cmd_batch.push(format!("send-key {}\n", modified_key_name("Delete", key.modifiers))); }
-                                KeyCode::Esc => { cmd_batch.push("send-key esc\n".into()); }
+                                KeyCode::Esc => { cmd_batch.push(format!("send-key {}\n", escape_key_name(key.modifiers))); }
                                 KeyCode::Left => { cmd_batch.push(format!("send-key {}\n", modified_key_name("Left", key.modifiers))); }
                                 KeyCode::Right => { cmd_batch.push(format!("send-key {}\n", modified_key_name("Right", key.modifiers))); }
                                 KeyCode::Up => { cmd_batch.push(format!("send-key {}\n", modified_key_name("Up", key.modifiers))); }
@@ -5734,15 +7345,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         }
                     }
                     Event::Paste(data) => {
+                        // A paste event behind a Ctrl+V press is the host
+                        // pasting, so the press was the gesture (issue #858).
+                        #[cfg(windows)]
+                        ctrlv_press.note_paste_input();
                         // Route paste into the active client-side text overlay
                         // (issue #290) so it does not leak past the command
                         // prompt / rename prompts into the underlying pane.
                         let consumed = route_paste_to_overlay(
                             &data,
-                            command_input, &mut command_buf, &mut command_cursor,
+                            command_input, &mut command_buf, command_back,
                             renaming, &mut rename_buf,
-                            pane_renaming, &mut pane_title_buf,
-                            window_idx_input, &mut window_idx_buf,
                         );
                         let duplicate = !consumed && paste_event_is_duplicate(&paste_gesture, &data);
                         if duplicate {
@@ -5782,6 +7395,18 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     }
                     Event::Mouse(me) => {
                         use crossterm::event::{MouseEventKind, MouseButton};
+                        // Ctrl+Wheel zooms the terminal font, not the pane.
+                        // Windows Terminal hands it to us because mouse
+                        // reporting is on; give it back as its zoom key.
+                        // Anything else, or no foreground Windows Terminal,
+                        // falls through unchanged.
+                        if ctrl_wheel_zoom
+                            && crate::platform::terminal_zoom::wheel_zoom_direction(&me)
+                            .map_or(false, crate::platform::terminal_zoom::request)
+                        {
+                            _pending_evt = input.try_read()?;
+                            continue;
+                        }
                         // Intercept mouse events while a draggable picker is open
                         // so the user can move the popup by dragging its border
                         // and so clicks behind the popup don't leak through to
@@ -5847,14 +7472,57 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             break;
                                         }
                                     }
-                                    if let Some(idx) = clicked_tab {
-                                        // client_tab_positions stores the true display
-                                        // index (honors gaps from renumber-windows off).
-                                        // A range naming a window that does not exist
-                                        // is ignored, matching tmux.
-                                        if client_window_indices.contains(&idx) {
-                                            cmd_batch.push(format!("select-window -t :{}\n", idx));
+                                    // tmux MouseDown1Status: built in, select the
+                                    // window clicked; a user binding runs with that
+                                    // window as `-t =`; unbound, nothing.
+                                    // Status line multi clicks, when one is bound
+                                    // (tmux server_client_check_mouse).
+                                    if mouse_overrides.keys().any(|k| k.ends_with("Click1Status")) {
+                                        let target = clicked_tab
+                                            .filter(|i| client_window_indices.contains(i))
+                                            .map(|i| format!(":{}", i))
+                                            .unwrap_or_else(|| ":".to_string());
+                                        let now = Instant::now();
+                                        let window = Duration::from_millis(crate::mouse_keys::CLICK_TIMEOUT_MS);
+                                        let send = |name: &str, batch: &mut Vec<String>| {
+                                            if mouse_route(&mouse_overrides, name, client_copy_mode) == 'U' {
+                                                batch.push(format!("mouse-key {} {} {} {} 0\n", name, target, me.column, me.row));
+                                            }
+                                        };
+                                        status_clicks = match status_clicks.take() {
+                                            Some((1, end, ..)) if now < end => {
+                                                send("SecondClick1Status", &mut cmd_batch);
+                                                Some((2, now + window, target.clone(), me.column, me.row))
+                                            }
+                                            Some((2, end, ..)) if now < end => {
+                                                send("TripleClick1Status", &mut cmd_batch);
+                                                None
+                                            }
+                                            _ => Some((1, now + window, target.clone(), me.column, me.row)),
+                                        };
+                                    }
+                                    let status_name = routed_name(&mouse_overrides, "MouseDown1Status", me.modifiers);
+                                    match mouse_route(&mouse_overrides, &status_name, client_copy_mode) {
+                                        'B' => {
+                                            if let Some(idx) = clicked_tab {
+                                                // client_tab_positions stores the true display
+                                                // index (honors gaps from renumber-windows off).
+                                                // A range naming a window that does not exist
+                                                // is ignored, matching tmux.
+                                                if client_window_indices.contains(&idx) {
+                                                    cmd_batch.push(format!("select-window -t :{}\n", idx));
+                                                }
+                                            }
                                         }
+                                        'U' => {
+                                            let target = clicked_tab
+                                                .filter(|i| client_window_indices.contains(i))
+                                                .map(|i| format!(":{}", i))
+                                                .unwrap_or_else(|| ":".to_string());
+                                            cmd_batch.push(format!("mouse-key {} {} {} {} 0\n",
+                                                status_name, target, me.column, me.row));
+                                        }
+                                        _ => {}
                                     }
                                 } else {
                                     // Border detection
@@ -5870,15 +7538,23 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                                 && me.column >= barea.x && me.column < barea.x + barea.width
                                             };
                                             if hit {
-                                                client_drag = Some(ClientDragState {
-                                                    path: bpath.clone(),
-                                                    kind: bkind.clone(),
-                                                    index: *bidx,
-                                                    start_pos: if bkind == "Horizontal" { me.column } else { me.row },
-                                                    initial_sizes: bsizes.clone(),
-                                                    total_pixels: *btotal,
-                                                });
-                                                border_drag = true;
+                                                // tmux MouseDrag1Border: built in, drag
+                                                // the separator; otherwise the table
+                                                // decides on each drag motion.
+                                                let route = mouse_route(&mouse_overrides, "MouseDrag1Border", client_copy_mode);
+                                                if route == 'B' {
+                                                    client_drag = Some(ClientDragState {
+                                                        path: bpath.clone(),
+                                                        kind: bkind.clone(),
+                                                        index: *bidx,
+                                                        start_pos: if bkind == "Horizontal" { me.column } else { me.row },
+                                                        initial_sizes: bsizes.clone(),
+                                                        total_pixels: *btotal,
+                                                    });
+                                                    border_drag = true;
+                                                } else {
+                                                    border_drag_route = Some(route);
+                                                }
                                                 on_border = true;
                                                 rsel_start = None;
                                                 rsel_end = None;
@@ -5892,8 +7568,42 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         let clicked_pane = client_pane_rects.iter().find(|(_, rect)| {
                                             rect.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                         });
+                                        // tmux MouseDown1Pane / MouseDrag1Pane: with both at
+                                        // their built-in default the code below runs as it
+                                        // always has; otherwise the gesture is routed.
+                                        let down_name = routed_name(&mouse_overrides, "MouseDown1Pane", me.modifiers);
+                                        let drag_name = routed_name(&mouse_overrides, "MouseDrag1Pane", me.modifiers);
+                                        let down_route = mouse_route(&mouse_overrides, &down_name, client_copy_mode);
+                                        let drag_route = mouse_route(&mouse_overrides, &drag_name, client_copy_mode);
+                                        let routed = (down_route != 'B' || drag_route != 'B')
+                                            .then_some(clicked_pane).flatten();
 
-                                        if let Some(&(pane_id, pane_rect)) = clicked_pane {
+                                        if let Some(&(pane_id, pane_rect)) = routed {
+                                            let rel_col = me.column as i16 - pane_rect.x as i16;
+                                            let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                            match down_route {
+                                                // The built-in press: focus, then the copy
+                                                // cursor (copy mode) or the program (if it
+                                                // wants the mouse), as the server decides.
+                                                'B' => {
+                                                    cmd_batch.push(format!("select-pane -t %{}\n", pane_id));
+                                                    cmd_batch.push(format!("pane-mouse {} 0 {} {} M\n", pane_id, rel_col, rel_row));
+                                                }
+                                                'U' => cmd_batch.push(format!("mouse-key {} %{} {} {} 0\n", down_name, pane_id, rel_col, rel_row)),
+                                                'F' => cmd_batch.push(format!("mouse-forward {} 0 {} {} M\n", pane_id, rel_col, rel_row)),
+                                                _ => {}
+                                            }
+                                            pane_gesture = Some((pane_id, pane_rect, down_route, drag_route, (rel_col, rel_row), false));
+                                            deferred_left_click = None;
+                                            copy_mode_drag_pending = None;
+                                            rsel_start = None;
+                                            rsel_end = None;
+                                            rsel_pane_rect = None;
+                                            rsel_pane_id = None;
+                                            rsel_block = false;
+                                            rsel_dragged = false;
+                                            selection_changed = true;
+                                        } else if let Some(&(pane_id, pane_rect)) = clicked_pane {
                                             cmd_batch.push(format!("select-pane -t %{}\n", pane_id));
                                             let rel_col = me.column as i16 - pane_rect.x as i16;
                                             let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
@@ -6063,7 +7773,24 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         .unwrap_or(false)
                                 } else { false };
 
-                                if tui_active {
+                                // tmux MouseDown3Pane: psmux's built-in right
+                                // click below while the default is in place;
+                                // otherwise the table decides.
+                                let name3 = routed_name(&mouse_overrides, "MouseDown3Pane", me.modifiers);
+                                let route3 = mouse_route(&mouse_overrides, &name3, client_copy_mode);
+                                if route3 != 'B' {
+                                    if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                        r.contains(ratatui::layout::Position { x: me.column, y: me.row })
+                                    }) {
+                                        let rel_col = me.column as i16 - pane_rect.x as i16;
+                                        let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                        match route3 {
+                                            'U' => cmd_batch.push(format!("mouse-key {} %{} {} {} 2\n", name3, pane_id, rel_col, rel_row)),
+                                            'F' => cmd_batch.push(format!("mouse-forward {} 2 {} {} M\n", pane_id, rel_col, rel_row)),
+                                            _ => {}
+                                        }
+                                    }
+                                } else if tui_active {
                                     // Forward right-click as pane-relative mouse event
                                     if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                         r.contains(ratatui::layout::Position { x: me.column, y: me.row })
@@ -6109,7 +7836,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     rsel_start = None;
                                     rsel_end = None;
                                     selection_changed = true;
-                                    if let Some(text) = read_from_system_clipboard() {
+                                    if let Some(text) = read_from_system_clipboard_waiting(PASTE_GESTURE_TIMEOUT) {
                                         if !text.is_empty() {
                                             paste_gesture.record(&text);
                                             let encoded = base64_encode(&text);
@@ -6131,21 +7858,40 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if border_drag {
+                                if let Some((pane_id, pane_rect, _down, drag_route, anchor, in_copy_drag)) = pane_gesture.as_mut() {
+                                    let inner = pane_content_inner(*pane_rect, &client_border_status, &client_border_format);
+                                    let rel_col = me.column as i16 - pane_rect.x as i16;
+                                    let rel_row = me.row as i16 - inner.y as i16;
+                                    match *drag_route {
+                                        // The built-in drag: a copy-mode selection
+                                        // (tmux MouseDrag1Pane -> copy-mode -M, or
+                                        // begin-selection in copy mode).
+                                        'B' => {
+                                            if !client_copy_mode && !*in_copy_drag {
+                                                cmd_batch.push(format!("copy-drag-begin {} {} {} {} {}\n",
+                                                    pane_id, anchor.0, anchor.1, rel_col, rel_row));
+                                                client_copy_mode = true;
+                                            }
+                                            *in_copy_drag = true;
+                                            cmd_batch.push(format!("pane-mouse {} 32 {} {} M\n", pane_id, rel_col, rel_row));
+                                        }
+                                        'U' => cmd_batch.push(format!("mouse-key {} %{} {} {} 32\n",
+                                            routed_name(&mouse_overrides, "MouseDrag1Pane", me.modifiers), pane_id, rel_col, rel_row)),
+                                        'F' => cmd_batch.push(format!("mouse-forward {} 32 {} {} M\n", pane_id, rel_col, rel_row)),
+                                        _ => {}
+                                    }
+                                } else if let Some(route) = border_drag_route {
+                                    if route == 'U' {
+                                        cmd_batch.push(format!("mouse-key MouseDrag1Border : {} {} 32\n", me.column, me.row));
+                                    }
+                                } else if border_drag {
                                     if let Some(ref d) = client_drag {
                                         let current_pos = if d.kind == "Horizontal" { me.column } else { me.row };
                                         let pixel_delta = current_pos as i32 - d.start_pos as i32;
-                                        let total_pct: i32 = d.initial_sizes.iter().map(|&s| s as i32).sum();
-                                        let total_px = d.total_pixels.max(1) as i32;
-                                        let pct_delta = (pixel_delta * total_pct) / total_px;
-                                        let min_pct = 5i32;
-
                                         let mut new_sizes = d.initial_sizes.clone();
-                                        let left = (d.initial_sizes[d.index] as i32 + pct_delta)
-                                            .clamp(min_pct, d.initial_sizes[d.index] as i32 + d.initial_sizes[d.index + 1] as i32 - min_pct) as u16;
-                                        let right = d.initial_sizes[d.index] + d.initial_sizes[d.index + 1] - left;
-                                        new_sizes[d.index] = left;
-                                        new_sizes[d.index + 1] = right;
+                                        crate::tree::drag_split_sizes(
+                                            &mut new_sizes, d.index, d.initial_sizes[d.index], pixel_delta, d.total_pixels, d.kind == "Horizontal",
+                                        );
 
                                         let path_str = if d.path.is_empty() { "_".to_string() } else { d.path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".") };
                                         let sizes_str = new_sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
@@ -6276,11 +8022,59 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             }
                             MouseEventKind::Drag(MouseButton::Right) => {}
                             MouseEventKind::Up(MouseButton::Left) => {
-                                if border_drag {
+                                if let Some((pane_id, pane_rect, down_route, drag_route, _, in_copy_drag)) = pane_gesture.take() {
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let rel_col = me.column as i16 - pane_rect.x as i16;
+                                    let rel_row = me.row as i16 - inner.y as i16;
+                                    deferred_left_click = None;
+                                    if in_copy_drag || (client_copy_mode && down_route == 'B') {
+                                        // The end of a copy-mode drag: the server looks
+                                        // up MouseDragEnd1Pane.
+                                        cmd_batch.push(format!("pane-mouse {} 0 {} {} m\n", pane_id, rel_col, rel_row));
+                                    } else if down_route == 'F' || drag_route == 'F' || down_route == 'B' {
+                                        // Unbound (or the built-in press): the release
+                                        // goes to the program if it wants the mouse.
+                                        cmd_batch.push(format!("mouse-forward {} 0 {} {} m\n", pane_id, rel_col.max(0), rel_row.max(0)));
+                                    }
+                                } else if border_drag_route.take().is_some() {
+                                    deferred_left_click = None;
+                                } else if border_drag {
                                     deferred_left_click = None;
                                     cmd_batch.push(format!("split-resize-done\n"));
                                     border_drag = false;
                                     client_drag = None;
+                                } else if rsel_dragged && !drag_end_default
+                                    && rsel_start.is_some() && rsel_pane_rect.is_some() && rsel_pane_id.is_some()
+                                {
+                                    // MouseDragEnd1Pane is not the built-in copy and
+                                    // leave (unbound or rebound in the copy-mode
+                                    // table). In tmux this drag is a copy-mode
+                                    // selection (MouseDrag1Pane -> copy-mode -M), so
+                                    // hand it to server copy mode and report the
+                                    // release there: the binding decides, and
+                                    // unbound the selection stays.
+                                    let start = rsel_start.unwrap();
+                                    let pane_rect = rsel_pane_rect.unwrap();
+                                    let pane_id = rsel_pane_id.unwrap();
+                                    let end = if client_pwsh_selection {
+                                        rsel_end.unwrap_or((me.column, me.row))
+                                    } else {
+                                        (me.column, me.row)
+                                    };
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let (a_col, a_row) = (start.0 as i16 - pane_rect.x as i16, start.1 as i16 - inner.y as i16);
+                                    let (e_col, e_row) = (end.0 as i16 - pane_rect.x as i16, end.1 as i16 - inner.y as i16);
+                                    cmd_batch.push(format!("copy-drag-begin {} {} {} {} {}{}\n",
+                                        pane_id, a_col, a_row, e_col, e_row, if rsel_block { " b" } else { "" }));
+                                    cmd_batch.push(format!("pane-mouse {} 0 {} {} m\n", pane_id, e_col, e_row));
+                                    rsel_start = None;
+                                    rsel_end = None;
+                                    rsel_pane_rect = None;
+                                    rsel_pane_id = None;
+                                    rsel_block = false;
+                                    rsel_dragged = false;
+                                    selection_changed = true;
+                                    deferred_left_click = None;
                                 } else if rsel_dragged {
                                     if client_pwsh_selection {
                                         // tmux-like copy-on-release for
@@ -6379,8 +8173,14 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             }).map(|&(id, r)| (id, r))
                                         });
                                         if let Some((pane_id, pane_rect)) = target {
+                                            let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
                                             let rel_col = me.column as i16 - pane_rect.x as i16;
-                                            let rel_row = me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16;
+                                            let rel_row = me.row as i16 - inner.y as i16;
+                                            // The gutter this pane is painted
+                                            // with, from the same three inputs
+                                            // the renderer uses.
+                                            let gutter = crate::copy_line_numbers::gutter_width(
+                                                client_copy_ln.0, client_copy_ln.1, inner.height as usize) as u16;
                                             // The final motion may have been applied by the
                                             // server (and written into a frame) without ever
                                             // being drawn: re-report the endpoint that is
@@ -6395,6 +8195,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             }
                                             for cmd in copy_release_commands(
                                                 pane_id, copy_drag_last.is_some(), client_drawn_sel, (rel_col, rel_row),
+                                                gutter, pane_rect.width,
                                             ) {
                                                 cmd_batch.push(cmd);
                                             }
@@ -6409,7 +8210,20 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 copy_drag_last = None;
                                 copy_drag_repeat_at = None;
                             }
-                            MouseEventKind::Up(MouseButton::Right) => {}
+                            MouseEventKind::Up(MouseButton::Right) => {
+                                // With MouseDown3Pane unbound the press went to the
+                                // program (tmux forward_key); so does the release
+                                // (MouseUp3Pane, unbound by default in tmux too).
+                                if mouse_route(&mouse_overrides, &routed_name(&mouse_overrides, "MouseDown3Pane", me.modifiers), client_copy_mode) == 'F' {
+                                    if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                        r.contains(ratatui::layout::Position { x: me.column, y: me.row })
+                                    }) {
+                                        let rel_col = me.column as i16 - pane_rect.x as i16;
+                                        let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                        cmd_batch.push(format!("mouse-forward {} 2 {} {} m\n", pane_id, rel_col, rel_row));
+                                    }
+                                }
+                            }
                             MouseEventKind::Up(MouseButton::Middle) => {}
                             MouseEventKind::Moved => {
                                 // A bare motion event means the left button is no longer
@@ -6419,11 +8233,16 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // the selection yanks, and stop the auto-scroll repeat.
                                 if copy_drag_pane.is_some() {
                                     if client_copy_mode {
-                                        if let (Some((pane_id, _)), Some((rc, rr))) = (copy_drag_pane, copy_drag_last) {
+                                        if let (Some((pane_id, pane_rect)), Some((rc, rr))) = (copy_drag_pane, copy_drag_last) {
                                             // Same re-pin as the normal release: the
                                             // synthetic release must not finalize a cell
                                             // that was never painted either.
-                                            for cmd in copy_release_commands(pane_id, true, client_drawn_sel, (rc, rr)) {
+                                            let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                            let gutter = crate::copy_line_numbers::gutter_width(
+                                                client_copy_ln.0, client_copy_ln.1, inner.height as usize) as u16;
+                                            for cmd in copy_release_commands(
+                                                pane_id, true, client_drawn_sel, (rc, rr), gutter, pane_rect.width,
+                                            ) {
                                                 cmd_batch.push(cmd);
                                             }
                                         }
@@ -6477,9 +8296,19 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
                                     let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
-                                    cmd_batch.push(format!("pane-scroll {} up {} {}\n", pane_id, rel_col, rel_row));
+                                    // The held modifiers travel as tmux's mouse mask so the server
+                                    // can look up C-WheelUpPane and friends.
+                                    cmd_batch.push(format!("pane-scroll {} up {} {} {}\n", pane_id, rel_col, rel_row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers)));
                                 } else {
-                                    cmd_batch.push(format!("scroll-up {} {}\n", me.column, me.row));
+                                    // Over the status line the server looks up
+                                    // WheelUpStatus; the trailing mask and `S` are
+                                    // ignored by an older server.
+                                    let on_status = client_status_rows > 0
+                                        && me.row >= client_status_row
+                                        && me.row < client_status_row.saturating_add(client_status_rows);
+                                    cmd_batch.push(format!("scroll-up {} {} {}{}\n", me.column, me.row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers), if on_status { " S" } else { "" }));
                                 }
                             }
                             MouseEventKind::ScrollDown => {
@@ -6492,9 +8321,14 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
                                     let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
-                                    cmd_batch.push(format!("pane-scroll {} down {} {}\n", pane_id, rel_col, rel_row));
+                                    cmd_batch.push(format!("pane-scroll {} down {} {} {}\n", pane_id, rel_col, rel_row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers)));
                                 } else {
-                                    cmd_batch.push(format!("scroll-down {} {}\n", me.column, me.row));
+                                    let on_status = client_status_rows > 0
+                                        && me.row >= client_status_row
+                                        && me.row < client_status_row.saturating_add(client_status_rows);
+                                    cmd_batch.push(format!("scroll-down {} {} {}{}\n", me.column, me.row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers), if on_status { " S" } else { "" }));
                                 }
                             }
                             _ => {}
@@ -6512,7 +8346,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     _ => {}
                 }
                 if quit { break; }
-                _pending_evt = input.try_read()?;
+                _pending_evt = match redispatch_evt.take() {
+                    Some(evt) => Some(evt),
+                    None => input.try_read()?,
+                };
             }
         }
         if quit { break; }
@@ -6547,6 +8384,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     gesture_open: paste_gesture.is_open(),
                     clip_head: paste_clip_head.get(),
                     held_for: paste_pend_start.map(|s| s.elapsed()).unwrap_or_default(),
+                    shifted_head: paste_head_shifted,
+                    head_released: paste_head_released || !key_releases_seen || !release_shape_is_evidence,
                 }
             } else {
                 PasteHeadEvidence::default()
@@ -6595,8 +8434,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     // with two falses after it read as a contradiction (#684).
                     let gesture = evidence.gesture_open;
                     let prefix = evidence.clipboard_starts_with(&paste_pend);
-                    let why = if gesture || prefix {
-                        format!("head of a paste (ctrl-v gesture={}, clipboard prefix={})", gesture, prefix)
+                    let shifted = evidence.shifted_head && paste_pend.chars().count() == 1;
+                    let why = if gesture || prefix || shifted {
+                        format!("head of a paste (ctrl-v gesture={}, clipboard prefix={}, shifted head={})", gesture, prefix, shifted)
                     } else {
                         "newline or tab never takes the zero latency path".to_string()
                     };
@@ -6620,8 +8460,19 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         paste_pend.len(), &paste_pend.chars().take(200).collect::<String>()));
                 }
                 paste_gesture.record(&paste_pend);
-                let encoded = base64_encode(&paste_pend);
-                cmd_batch.push(format!("send-paste {}\n", encoded));
+                // A prompt the client draws itself keeps the paste, the way an
+                // Event::Paste already does (#290). Sending it to the pane as
+                // well is #744: the text showed up on the shell's command line
+                // behind the prompt.
+                let consumed = route_paste_to_overlay(
+                    &paste_pend,
+                    command_input, &mut command_buf, command_back,
+                    renaming, &mut rename_buf,
+                );
+                if !consumed {
+                    let encoded = base64_encode(&paste_pend);
+                    cmd_batch.push(format!("send-paste {}\n", encoded));
+                }
                 paste_pend.clear();
                 paste_pend_start = None;
                 paste_stage2 = false;
@@ -6635,10 +8486,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 // already sent via stage2 timeout or Event::Paste, the
                 // suppress window prevents a redundant clipboard read.
                 let suppressed = paste_suppress_until
-                    .map_or(false, |t| Instant::now() < t);
+                    .map_or(false, |t| Instant::now() < t)
+                    || paste_fallback_suppress_until.map_or(false, |t| Instant::now() < t);
                 if !suppressed {
-                    // No recent paste — read clipboard as fallback
-                    if let Some(text) = read_from_system_clipboard() {
+                    // No recent paste — read clipboard as fallback.  Waits
+                    // for a clipboard another window holds open: the plain
+                    // read's ~10 ms of retries dropped this paste whole.
+                    if let Some(text) = read_from_system_clipboard_waiting(PASTE_GESTURE_TIMEOUT) {
                         if paste_gesture.blocks(&text) {
                             // The same text already went out as a burst of
                             // characters for this very Ctrl+V; reading the
@@ -6655,8 +8509,20 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             if input_log_enabled() {
                                 input_log("paste", &format!("paste CONFIRMED (no buffer), clipboard read len={}", text.len()));
                             }
-                            let encoded = base64_encode(&text);
-                            cmd_batch.push(format!("send-paste {}\n", encoded));
+                            // Same rule as the branch above: an open prompt
+                            // keeps it, and only a pane gets send-paste
+                            // (#744). This is the path that reaches a prompt
+                            // when the characters never arrived as key events
+                            // at all.
+                            let consumed = route_paste_to_overlay(
+                                &text,
+                                command_input, &mut command_buf, command_back,
+                                renaming, &mut rename_buf,
+                            );
+                            if !consumed {
+                                let encoded = base64_encode(&text);
+                                cmd_batch.push(format!("send-paste {}\n", encoded));
+                            }
                             // Suppress subsequent char accumulation — the
                             // clipboard chars may arrive later (async inject)
                             // and would cause a duplicate paste via stage2.
@@ -6711,6 +8577,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             cmd_batch.push("prefix-end\n".into());
         }
 
+        // tmux's click timer ran out after a second status line press:
+        // DoubleClick1Status.
+        if let Some((count, end, ref target, col, row)) = status_clicks {
+            if Instant::now() >= end {
+                if count == 2 && mouse_route(&mouse_overrides, "DoubleClick1Status", client_copy_mode) == 'U' {
+                    cmd_batch.push(format!("mouse-key DoubleClick1Status {} {} {} 0\n", target, col, row));
+                }
+                status_clicks = None;
+            }
+        }
+
         // ── Copy-mode drag auto-scroll repeat ──────────────────────────
         // While the left button is held with the pointer dwelling at/past
         // the top or bottom row of the copy-mode pane, re-send the last drag
@@ -6730,6 +8607,18 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             }
         }
 
+        // A prompt the server asked for has closed (answered or cancelled,
+        // whichever arm closed it): say so after the command it ran, so a
+        // waiting `psmux command-prompt` returns once that command has run
+        // (#789 follow up).
+        if !command_input {
+            if let Some(id) = command_request_id.take() {
+                prompt_done_pending.push(id);
+            }
+        }
+        for id in prompt_done_pending.drain(..) {
+            cmd_batch.push(format!("prompt-done {}\n", id));
+        }
         // Send all batched commands immediately — keys reach the server
         // without waiting for a dump-state round-trip
         let sent_keys_this_iter = !cmd_batch.is_empty();
@@ -6774,7 +8663,15 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // Rate-limit dump-state requests to avoid flooding the server.
         // dump_in_flight prevents >1 concurrent request; the interval check
         // ensures we don't re-request faster than ~100fps when typing.
-        let overlays_active = command_input || renaming || pane_renaming || tree_chooser || buffer_chooser || session_chooser || keys_viewer || confirm_cmd.is_some() || srv_popup_active || srv_confirm_active || srv_menu_active || srv_display_panes || clock_active;
+        let overlays_active = command_input || renaming || tree_chooser || buffer_chooser || session_chooser || keys_viewer || confirm_cmd.is_some() || srv_popup_active || srv_confirm_active || srv_menu_active || srv_display_panes || clock_active;
+        // An overlay that closes without the server changing anything (n at
+        // `kill-pane? (y/n)`, Escape out of a prompt) leaves no new frame to
+        // draw, and the skip checks below used to `continue` on exactly that
+        // pass, so the closed box stayed painted on screen and read as a
+        // question still waiting for an answer (#767). The pass that sees the
+        // overlay go away renders once more to wipe it.
+        let overlay_closed = prev_overlays_active && !overlays_active;
+        prev_overlays_active = overlays_active;
         let should_dump = should_request_dump(force_dump, size_changed, typing_active, since_dump);
         // A failed request here is NOT the end of the client (issue #675).
         // The reader thread may have just noticed the same drop and started a
@@ -6810,13 +8707,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // ── STEP 3: Render if we have a frame ────────────────────────────
         // Also render if selection changed (for highlight overlay) even without new frame
         // Always render when overlays are active (command prompt, rename, choosers)
-        if !got_frame && !selection_changed && !overlays_active {
+        if !got_frame && !selection_changed && !overlays_active && !overlay_closed {
             continue;
         }
 
         // Skip parse + render when the raw JSON is identical to the previous
         // frame AND selection hasn't changed AND no overlays are active.
-        if dump_buf == prev_dump_buf && !selection_changed && !overlays_active {
+        if dump_buf == prev_dump_buf && !selection_changed && !overlays_active && !overlay_closed {
             last_dump_time = Instant::now();
             continue;
         }
@@ -6845,6 +8742,28 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         if let Some(aw) = windows.iter().find(|w| w.active) {
             active_window_name = aw.name.clone();
         }
+        // Same reason as the window name above: the rename overlay and `#S`
+        // open on it, so it has to be the name the session has now.
+        if let Some(sn) = state.session_name {
+            // The base follows the name here and nowhere earlier. The server
+            // writes the new .port before it changes the name it sends, so a
+            // frame with the new name never arrives before the file moved,
+            // and a rename it refuses (`duplicate session`) never changes the
+            // name it sends at all.
+            let base = session_base_after_rename(own_namespace.as_deref(), &current_session, &sn);
+            if base != current_session {
+                current_session = base;
+                activity_name = if crate::session::is_warm_session(&current_session) {
+                    None
+                } else {
+                    Some(current_session.clone())
+                };
+                // The switch loop in main.rs reads this as the session being
+                // left, for `switch-client -l` (issue #566).
+                env::set_var("PSMUX_SESSION_NAME", &current_session);
+            }
+            session_label = sn;
+        }
         last_tree = state.tree;
         let base_index = state.base_index;
         client_copy_mode = active_pane_in_copy_mode(&root);
@@ -6863,10 +8782,16 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         clock_active = state.clock_mode;
         clock_colour_str = state.clock_colour;
         let state_cursor_style_code = state.cursor_style_code;
+        let state_cursor_blink_mode = state.cursor_blink_mode;
         // Server-side overlay state (update persistent variables)
         srv_floats = state.floats;
         srv_popup_active = state.popup_active;
-        srv_popup_command = state.popup_command.unwrap_or_default();
+        srv_popup_frame = crate::popup::PopupFrame::new(
+            &state.popup_title,
+            state.popup_border_lines.as_deref().unwrap_or("single"),
+            state.popup_border_style.as_deref().unwrap_or(crate::popup::DEFAULT_POPUP_BORDER_STYLE),
+            &state.popup_style,
+        );
         srv_popup_width = state.popup_width.unwrap_or(80);
         srv_popup_height = state.popup_height.unwrap_or(24);
         srv_popup_lines = state.popup_lines;
@@ -6886,6 +8811,29 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         };
         srv_confirm_active = state.confirm_active;
         srv_confirm_prompt = state.confirm_prompt.unwrap_or_default();
+        srv_confirm_key = state.confirm_key.as_deref().and_then(|k| k.chars().next()).unwrap_or('y');
+        srv_confirm_default_yes = state.confirm_default_yes;
+        // A prompt the server asked THIS client to open (by process id; 0 is
+        // any client). Each id opens once, though it rides in every frame
+        // until the prompt closes. A client that already has a prompt or an
+        // overlay up drops it, as tmux drops a prompt for a client that has
+        // one (cmd-command-prompt.c:93), and says so at once so a waiting
+        // command line is not left hanging.
+        srv_prompt_open = state.status_cursor.is_some();
+        if let Some(req) = state.prompt_request {
+            if req.id > last_prompt_request_id && (req.pid == 0 || req.pid == std::process::id()) {
+                last_prompt_request_id = req.id;
+                let busy = command_input || renaming
+                    || tree_chooser || buffer_chooser || session_chooser || keys_viewer
+                    || confirm_cmd.is_some();
+                if busy {
+                    prompt_done_pending.push(req.id);
+                } else {
+                    open_command_prompt!(req.prompts, req.template, req.key, req.single, req.numeric, req.search);
+                    command_request_id = Some(req.id);
+                }
+            }
+        }
         srv_menu_active = state.menu_active;
         srv_menu_title = state.menu_title.unwrap_or_default();
         srv_menu_selected = state.menu_selected;
@@ -6918,6 +8866,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // which causes rapid cursor flicker during high-frequency
         // output (e.g. opencode streaming).
         let mut post_draw_cursor: Option<(u16, u16)> = None; // pane-local (col, row)
+        let mut post_draw_park: Option<(u16, u16)> = None; // hidden cursor, pane-local (col, row)
         {
             fn active_cursor_info(node: &LayoutJson) -> Option<(bool, u16, u16, bool)> {
                 match node {
@@ -6932,27 +8881,15 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             if let Some((hide, cr, cc, copy)) = active_cursor_info(&root) {
                 if !hide && !clock_active && !copy {
                     post_draw_cursor = Some((cc, cr));
+                } else if hide && !clock_active && !copy {
+                    post_draw_park = Some((cc, cr));
                 }
             }
         }
 
-        // ── OSC 52: propagate server-side clipboard to local terminal ────
-        // When the server copies text (yank_selection / copy mode),
-        // it includes a one-shot clipboard_osc52 field in the dump.
-        // Buffer for emission after terminal.draw() to avoid corrupting
-        // ratatui's output.
-        if let Some(ref clip_b64) = state.clipboard_osc52 {
-            if let Some(clip_text) = crate::util::base64_decode(clip_b64) {
-                // Also set the local Win32 clipboard for non-SSH scenarios
-                copy_to_system_clipboard(&clip_text);
-                pending_osc52 = Some(clip_text);
-            }
-        }
-
-        // ── Audible bell: forward BEL to host terminal ──────────────
-        if state.bell {
-            pending_bell = true;
-        }
+        // The server's one-shot clipboard_osc52 and bell were taken off the
+        // frame and written when it arrived (see the drain above), so
+        // `state` never carries them.
 
         // ── set-titles: capture host title for post-draw OSC 0 emit ──
         // The server has already expanded set-titles-string, so we
@@ -6965,9 +8902,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
 
         // Update prefix key from server config (if provided)
         if let Some(ref prefix_str) = state.prefix {
-            if let Some((kc, km)) = parse_key_string(prefix_str) {
-                if (kc, km) != prefix_key {
-                    prefix_key = (kc, km);
+            if prefix_str.eq_ignore_ascii_case("none") {
+                prefix_key = None;
+                prefix_raw_char = None;
+            } else if let Some((kc, km)) = parse_key_string(prefix_str) {
+                if Some((kc, km)) != prefix_key {
+                    prefix_key = Some((kc, km));
                     // Compute raw control character for Ctrl+<letter> prefix
                     prefix_raw_char = if km.contains(KeyModifiers::CONTROL) {
                         if let KeyCode::Char(c) = kc {
@@ -7013,14 +8953,41 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             synced_bindings = state.bindings;
         }
         defaults_suppressed = state.defaults_suppressed;
+        // A table the server set without this client (CLI, command prompt,
+        // run-shell, hook) becomes the client's latch for the next key.
+        key_table_sync.set_default(state.default_key_table.as_deref());
+        if let Some(adopt) = key_table_sync.on_server_table(state.key_table.as_deref()) {
+            key_table_latch = adopt;
+        }
         scroll_enter_copy_mode = state.scroll_enter_copy_mode;
         mouse_drag_enter_copy_mode = state.mouse_drag_enter_copy_mode;
+        ctrl_wheel_zoom = state.ctrl_wheel_zoom;
+        drag_end_default = state.drag_end_default;
+        if mouse_overrides != state.mouse_overrides { mouse_overrides.clone_from(&state.mouse_overrides); }
+        client_copy_ln = (
+            crate::copy_line_numbers::CopyLnMode::parse(
+                state.copy_mode_line_numbers.as_deref()
+                    .unwrap_or(crate::copy_line_numbers::DEFAULT)),
+            state.copy_hsize,
+        );
         // Sync repeat-time from server
         repeat_time_ms = state.repeat_time;
+        crate::ssh_input::set_escape_time(state.escape_time);
         // Sync bold-is-bright (issue #425) into the console writer's atomic.
         // The writer lives in this client process, so the server-side option
         // value must be pushed here for the rewrite toggle to take effect.
         crate::platform::set_bold_is_bright(state.bold_is_bright);
+        // ── Sixel model update (#431, M5) ───────────────────────────
+        // Refresh the option gate and accumulate any newly-shipped image
+        // blobs into the session-lifetime cache. Blobs arrive once per id
+        // (empty {} on steady frames). M6 consumes both. A frame from the
+        // drain above has had its blobs taken already.
+        sixel_mode = crate::sixel::host::frame_sixel_mode(state.sixel_mode.as_deref(), state.sixel);
+        for id in merge_image_blobs(&mut image_blob_cache, &state.image_blobs) {
+            sixel_draw_cache.forget(id);
+        }
+        // `image_blob_cache` and `sixel_mode` are consumed by the post-draw
+        // sixel emit block (M6) below.
         // Sync codepoint-widths into this process's width table, for the same
         // reason as bold-is-bright above: the status line, tab bar, pane
         // labels and float titles are measured and drawn HERE, so the client
@@ -7044,6 +9011,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             terminal.backend_mut(),
             state.client_render_options.terminal_overrides.as_deref().unwrap_or(&[]),
         );
+        if let Some(seps) = state.client_render_options.word_separators.as_ref() {
+            word_separators.clone_from(seps);
+        }
         // Update status-left / status-right from server (already format-expanded)
         if let Some(sl) = state.status_left {
             // Pass full string — visual truncation is handled by ratatui
@@ -7061,11 +9031,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // If server's status_lines changed, re-send client-size with the
         // correct content-area height so the server's pane rects match the
         // client's render area exactly.
-        let new_sl = (status_lines as u16).max(1);
+        let new_sl = status_rows_reserved(state.status_visible, state.status_lines);
         if new_sl != last_status_lines {
             last_status_lines = new_sl;
             // Force a client-size re-send on the next iteration
-            last_sent_size = (0, 0);
+            last_sent_size = SIZE_NOT_REPORTED;
         }
         let status_format = state.status_format;
         let pane_border_style = parse_pane_border_colors(
@@ -7117,13 +9087,23 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         }
         // Reset OSC 8 hyperlink runs collected during this frame's render (#361).
         frame_hyperlinks_clear();
+        // Reset sixel image emits collected during this frame's render (#431).
+        frame_sixels_clear();
+        crate::sixel::draw::frame_sixel_hid_take();
         // What this draw is about to put on screen.  No input is handled until
         // this closure returns, so once it has run this is exactly what the
         // user saw — the value a release must re-report.
         let drawn_copy_sel = active_copy_sel_end(&root);
+        crate::startup_trace::mark("cli.draw");
         // Hold the frame's output until the cursor is settled (#697).
         terminal.backend_mut().begin_frame();
-        terminal.draw(|f| {
+        // Where an open prompt put its cursor during the draw (#741), so the
+        // post draw settle and the Win32 caret can follow it.
+        let mut prompt_cursor_pos: Option<(u16, u16)> = None;
+        // Whether that prompt was a copy-mode one on the status line, which
+        // the cursor settle has to treat like the client's own prompts.
+        let mut status_prompt_open = false;
+        let completed = terminal.draw(|f| {
             client_drawn_sel = drawn_copy_sel;
             let area = f.area();
             let constraints = if status_at_top {
@@ -7179,12 +9159,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                      state.copy_mode_current_line_number_style.as_deref()
                         .map(crate::style::parse_tmux_style).unwrap_or_else(|| Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)))
                 } else { (Style::default(), Style::default()) };
+                let mut hl = CopyHighlightStyles::default();
+                if let Some(s) = state.copy_mode_match_style.as_deref() { hl.match_style = crate::style::parse_tmux_style(s); }
+                if let Some(s) = state.copy_mode_current_match_style.as_deref() { hl.current_match_style = crate::style::parse_tmux_style(s); }
+                if let Some(s) = state.copy_mode_mark_style.as_deref() { hl.mark_style = crate::style::parse_tmux_style(s); }
                 Some(CopyLnRender {
                     mode,
                     hsize: state.copy_hsize,
                     hide_position: state.copy_hide_position,
                     num_style,
                     cur_style,
+                    hl,
                 })
             };
             let window_styles = WindowContentStyles {
@@ -7324,6 +9309,25 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             } // !active_pane_in_copy_mode
             } // if let sel_s, sel_e
 
+            // Floating panes (tmux new-pane) are part of the window: they draw
+            // above the tiled layout and BELOW every chooser, prompt and
+            // overlay. They used to be drawn after the client's own overlays
+            // (choose-tree, rename, command prompt, confirm), so a float
+            // covering the middle of the window painted over the centred
+            // `kill-pane? (y/n)` box: prefix x drew nothing while the question
+            // still waited for the next key (#767). tmux draws its prompts and
+            // overlays on top of panes, floating ones included.
+            if !srv_floats.is_empty() {
+                render_float_overlays(
+                    f,
+                    content_chunk,
+                    &srv_floats,
+                    window_styles,
+                    pane_border_style,
+                    pane_active_border_style,
+                    border_indicators,
+                );
+            }
             if session_chooser {
                 let sel_style = crate::style::parse_tmux_style(&mode_style_str);
                 let filtered_indices = session_filtered_indices(&session_entries, &session_filter);
@@ -7394,6 +9398,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 // Reserve rows for the active jump and filter indicators.
                 let reserved = buffer_rows as usize;
                 let visible_h = (list_area.height as usize).saturating_sub(reserved);
+                session_page_h = visible_h;
                 if visible_h > 0 && session_selected >= session_scroll + visible_h {
                     session_scroll = session_selected.saturating_sub(visible_h - 1);
                 }
@@ -7604,6 +9609,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 } else { None };
 
                 let visible_h = (list_area.height as usize).saturating_sub(buffer_rows as usize);
+                tree_page_h = visible_h;
                 if visible_h > 0 && tree_selected >= tree_scroll + visible_h {
                     tree_scroll = tree_selected.saturating_sub(visible_h - 1);
                 }
@@ -7754,6 +9760,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 f.render_widget(&overlay, oa);
                 let inner = overlay.inner(oa);
                 let visible_h = (inner.height as usize).saturating_sub(buffer_rows as usize);
+                buffer_page_h = visible_h;
                 if visible_h > 0 && buffer_selected >= buffer_scroll + visible_h {
                     buffer_scroll = buffer_selected.saturating_sub(visible_h - 1);
                 }
@@ -7762,11 +9769,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 }
                 let num_width = buffer_entries.len().to_string().len();
                 let mut lines: Vec<Line> = Vec::new();
-                for (i, (idx, byte_len, preview)) in buffer_entries.iter().enumerate().skip(buffer_scroll).take(visible_h) {
+                for (i, (name, byte_len, preview)) in buffer_entries.iter().enumerate().skip(buffer_scroll).take(visible_h) {
                     // 1-based jump-row number on the left, then the existing
-                    // tmux-style "bufferN: M bytes: ..." label.
-                    let label = format!("{:>w$}. buffer{}: {} bytes: \"{}\"",
-                        i + 1, idx, byte_len, preview, w = num_width);
+                    // tmux-style "name: M bytes: ..." label, the name list-buffers shows.
+                    let label = format!("{:>w$}. {}: {} bytes: \"{}\"",
+                        i + 1, name, byte_len, preview, w = num_width);
                     let line = if i == buffer_selected {
                         Line::from(Span::styled(label, sel_style))
                     } else {
@@ -7868,7 +9875,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             // Left portion: custom status_left or default [session] prefix
             let left_prefix = match custom_status_left {
                 Some(ref sl) => sl.clone(),
-                None => format!("[{}] ", name),
+                None => format!("[{}] ", session_label),
             };
             if client_log_enabled() {
                 client_log("status", &format!("parsing left_prefix ({} chars): [{}]",
@@ -8086,11 +10093,63 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         _ => "bg=yellow,fg=black",
                     }
                 );
-                let padded = if msg.len() < status_chunk.width as usize {
-                    format!("{}{}", msg, " ".repeat(status_chunk.width as usize - msg.len()))
-                } else {
-                    msg.chars().take(status_chunk.width as usize).collect()
+                // The line is measured in display columns. The padding used
+                // msg.len(), a BYTE count, so a message holding any multi
+                // byte character was never padded and message-style stopped
+                // where the text did instead of filling the line; the
+                // truncation took `width` CHARACTERS, which is twice that
+                // many columns when they are wide. Same class as #741.
+                let cols = status_chunk.width as usize;
+                // An open copy-mode prompt sends where its cursor sits, and
+                // the input scrolls with it so a long search term keeps what
+                // is being typed on screen. The label does not scroll: tmux
+                // draws it at `ax` and then the input from `ax + start` with
+                // its own offset (status.c:922 to :948), so which prompt is
+                // open stays readable however long the term gets.
+                let (padded, prompt_col) = match (state.status_cursor, state.status_label) {
+                    (Some(at), Some(label_len)) if label_len <= msg.len() => {
+                        let (label, input) = msg.split_at(label_len.min(msg.len()));
+                        let label_cols = unicode_width::UnicodeWidthStr::width(label);
+                        let avail = cols.saturating_sub(label_cols);
+                        let (shown, cur_col) = crate::util::prompt_window(
+                            input,
+                            at.saturating_sub(label_len),
+                            avail,
+                        );
+                        let used =
+                            label_cols + unicode_width::UnicodeWidthStr::width(shown);
+                        (
+                            format!("{}{}{}", label, shown, " ".repeat(cols.saturating_sub(used))),
+                            Some(label_cols + cur_col),
+                        )
+                    }
+                    _ => {
+                        // A display-message has no cursor: it starts at the
+                        // left and is cut on the right, which is what a
+                        // cursor of 0 gives.
+                        let (shown, _) = crate::util::prompt_window(msg, 0, cols);
+                        let used = unicode_width::UnicodeWidthStr::width(shown);
+                        (
+                            format!("{}{}", shown, " ".repeat(cols.saturating_sub(used))),
+                            None,
+                        )
+                    }
                 };
+                // `status off` leaves the status chunk no rows, so the
+                // prompt is not on screen and there is nowhere to put its
+                // cursor. tmux is the same: with no status line there is no
+                // prompt area to draw into.
+                if let (Some(col), true) = (prompt_col, status_chunk.height > 0) {
+                    // The prompt owns the cursor while it is open, the way
+                    // tmux settles c->prompt_cursor before the pane's
+                    // position (server-client.c:1797 to :1808). Without this
+                    // the cursor stayed in the pane, so the line editor the
+                    // prompt gained moved something invisible.
+                    let cx = status_chunk.x + col as u16;
+                    f.set_cursor_position((cx, status_chunk.y));
+                    prompt_cursor_pos = Some((cx, status_chunk.y));
+                    status_prompt_open = true;
+                }
                 Paragraph::new(Line::from(Span::styled(padded, msg_style))).style(msg_style)
             } else {
                 Paragraph::new(Line::from(status_spans)).style(sb_base)
@@ -8154,16 +10213,24 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 let oa = centered_rect(60, 3, content_chunk);
                 f.render_widget(Clear, oa);
                 f.render_widget(&overlay, oa);
-                let para = Paragraph::new(format!("name: {}", rename_buf));
-                f.render_widget(para, overlay.inner(oa));
-            }
-            if pane_renaming {
-                let overlay = Block::default().borders(Borders::ALL).title("set pane title");
-                let oa = centered_rect(60, 3, content_chunk);
-                f.render_widget(Clear, oa);
-                f.render_widget(&overlay, oa);
-                let para = Paragraph::new(format!("title: {}", pane_title_buf));
-                f.render_widget(para, overlay.inner(oa));
+                let inner = overlay.inner(oa);
+                // `rename_back` counts characters from the end; the window
+                // needs the byte offset, and the same walk the copy-mode
+                // prompts do turns one into the other.
+                let mut at = rename_buf.len();
+                for ch in rename_buf.chars().rev().take(rename_back.min(rename_buf.chars().count())) {
+                    at -= ch.len_utf8();
+                }
+                let avail = inner.width.saturating_sub(6) as usize; // after "name: "
+                let (shown, cur_col) = crate::util::prompt_window(&rename_buf, at, avail);
+                let para = Paragraph::new(format!("name: {}", shown));
+                f.render_widget(para, inner);
+                // An open prompt owns the cursor, as the command prompt has
+                // since #741 and #746. Without it the
+                // overlay gave no sign of where the next character would land.
+                let cx = inner.x + 6 + cur_col as u16;
+                f.set_cursor_position((cx, inner.y));
+                prompt_cursor_pos = Some((cx, inner.y));
             }
             if command_input {
                 let title = command_prompt_label.as_deref().unwrap_or("command");
@@ -8172,55 +10239,56 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 f.render_widget(Clear, oa);
                 f.render_widget(&overlay, oa);
                 let inner = overlay.inner(oa);
-                let para = Paragraph::new(format!(": {}", command_buf));
+                // `command_back` counts characters from the end, the way the
+                // shared prompt editor does; the window wants a byte offset, and
+                // the same walk the rename overlay does turns one into the other.
+                let mut at = command_buf.len();
+                for ch in command_buf.chars().rev().take(command_back.min(command_buf.chars().count())) {
+                    at -= ch.len_utf8();
+                }
+                // The cursor column is the display WIDTH of the text before
+                // it, not its byte offset: eight box drawing characters are
+                // 24 bytes over 8 columns, so adding the offset to a column
+                // drew the cursor 16 past the text and eventually outside the
+                // border (#741). The window scrolls with the cursor as tmux's
+                // does (status.c:937 to :944), so a long input keeps what is
+                // being typed on screen instead of clipping it.
+                let avail = inner.width.saturating_sub(2) as usize; // after ": "
+                let (shown, cur_col) =
+                    crate::util::prompt_window(&command_buf, at, avail);
+                let para = Paragraph::new(format!(": {}", shown));
                 f.render_widget(para, inner);
-                // Show cursor at the correct position within the prompt
-                let cx = inner.x + 2 + command_cursor as u16; // +2 for ": "
+                let cx = inner.x + 2 + cur_col as u16;
                 f.set_cursor_position((cx, inner.y));
+                prompt_cursor_pos = Some((cx, inner.y));
             }
-            if window_idx_input {
-                let overlay = Block::default().borders(Borders::ALL).title("select window");
-                let oa = centered_rect(50, 3, content_chunk);
-                f.render_widget(Clear, oa);
-                f.render_widget(&overlay, oa);
-                let inner = overlay.inner(oa);
-                let para = Paragraph::new(format!("index: {}", window_idx_buf));
-                f.render_widget(para, inner);
-                let cx = inner.x + 7 + window_idx_buf.len() as u16;
-                f.set_cursor_position((cx, inner.y));
-            }
-            if let Some(ref cmd) = confirm_cmd {
+            // `confirm_cmd` is the prompt a binding put up, `chooser_kill` the
+            // one a chooser's `x` put up over its own list. They share the
+            // box so the question reads the same wherever it came from, and
+            // only one of the two can be up: the prefix table is out of reach
+            // while a chooser is open.
+            // A binding's box shows its own prompt (tmux's default when it
+            // had no -p); the chooser's question gets the `? (y/n)` here.
+            if let Some(text) = confirm_cmd
+                .as_ref()
+                .map(|c| c.prompt.clone())
+                .or(chooser_kill.as_ref().map(|k| format!("{}? (y/n)", k.prompt)))
+            {
                 let overlay = Block::default().borders(Borders::ALL).title("confirm");
                 let oa = centered_rect(50, 3, content_chunk);
                 f.render_widget(Clear, oa);
                 f.render_widget(&overlay, oa);
-                let para = Paragraph::new(format!("{}? (y/n)", cmd));
+                let para = Paragraph::new(text);
                 f.render_widget(para, overlay.inner(oa));
             }
 
             // ── Server-side overlay rendering ────────────────────────
-            // Floating panes (tmux new-pane) draw above the tiled layout but
-            // below modal popups so a popup still stacks on top.
-            if !srv_floats.is_empty() {
-                render_float_overlays(
-                    f,
-                    content_chunk,
-                    &srv_floats,
-                    window_styles,
-                    pane_border_style,
-                    pane_active_border_style,
-                    border_indicators,
-                );
-            }
             if srv_popup_active {
+                // One frame implementation for every renderer (#792): the
+                // server resolved title, border lines and styles; draw_popup
+                // draws them exactly as render_popup_overlay does.
                 let popup_area = popup_overlay_rect(content_chunk, srv_popup_width, srv_popup_height);
-                let w = popup_area.width;
-                let title = if srv_popup_command.is_empty() { "Popup".to_string() } else { let max_title = (w as usize).saturating_sub(4); if srv_popup_command.len() > max_title { format!("{}...", &srv_popup_command[..max_title.saturating_sub(3)]) } else { srv_popup_command.clone() } };
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow))
-                    .title(title);
-                let inner_w = w.saturating_sub(2);
+                let inner_w = crate::popup::popup_inner_rect(popup_area, srv_popup_frame.has_border()).width;
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 if !srv_popup_rows.is_empty() {
                     // Render with full color/style data from popup_rows (#154)
@@ -8233,9 +10301,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         lines.push(Line::from(line_str.clone()));
                     }
                 }
-                let para = Paragraph::new(Text::from(lines)).block(block).scroll((srv_popup_scroll, 0));
-                f.render_widget(Clear, popup_area);
-                f.render_widget(para, popup_area);
+                crate::popup::draw_popup(f.buffer_mut(), popup_area, &srv_popup_frame, Text::from(lines), srv_popup_scroll);
             }
             if srv_confirm_active {
                 let overlay = Block::default().borders(Borders::ALL).title("confirm");
@@ -8422,7 +10488,67 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 }
             }
 
+            crate::rendering::style_wide_trailing_cells(f.buffer_mut());
+            redraw_hyperlink_rows(f.buffer_mut(), &previous_hyperlink_rows_get());
         })?;
+        // ── Sixel images (#431) ──────────────────────────────────────
+        // Only images whose blob has arrived can be drawn; the cells under
+        // the last frame's images come from the frame just drawn.
+        let (sixel_now, sixel_collected): (Vec<SixelEmit>, usize) = {
+            let emits = frame_sixels_take();
+            let collected = emits.len();
+            let now = if crate::sixel::host::sixel_draws(sixel_mode) {
+                emits.into_iter().filter(|e| image_blob_cache.contains_key(&e.id)).collect()
+            } else {
+                Vec::new()
+            };
+            (now, collected)
+        };
+        let frame_area = completed.area;
+        let sixel_hid = crate::sixel::draw::frame_sixel_hid_take();
+        let sixel_plan =
+            plan_sixel_frame(&last_sixel_drawn, last_sixel_area, &sixel_now, frame_area, &sixel_hid);
+        let sixel_repaint: Vec<(u16, u16, ratatui::buffer::Cell)> = sixel_plan
+            .iter()
+            .flat_map(|plan| plan.repaint.iter())
+            .flat_map(|r| r.positions())
+            .filter_map(|p| completed.buffer.cell(p).map(|c| (p.x, p.y, c.clone())))
+            .collect();
+        if let Some(plan) = sixel_plan {
+            // Part of the frame, like the OSC 8 overlay below: queued behind
+            // the cells and written in the frame's single write.
+            let _ = ratatui::backend::Backend::draw(
+                terminal.backend_mut(),
+                sixel_repaint.iter().map(|(x, y, c)| (*x, *y, c)),
+            );
+            let overlay = build_sixel_overlay(
+                &plan.draw,
+                &image_blob_cache,
+                &mut sixel_draw_cache,
+                crate::sixel::host::draw_cell_px(),
+            );
+            if !overlay.is_empty() {
+                let _ = terminal.backend_mut().queue_drawing(&overlay);
+            }
+            if client_log_enabled() {
+                // One line per frame that writes sixel: why it draws, at what
+                // cell, which parts of which images and how many bytes.
+                let parts: Vec<String> = plan.draw.iter().map(|e| format!(
+                    "{}@{},{} cells {},{} {}x{} of {}x{}",
+                    e.id, e.x, e.y, e.i, e.j, e.rx, e.ry, e.cw, e.ch,
+                )).collect();
+                client_log("sixel", &format!(
+                    "mode={} host={:?} cell={:?} collected={} repaint={} draw=[{}] bytes={}",
+                    sixel_mode.as_str(), crate::sixel::host::host_sixel(),
+                    crate::sixel::host::draw_cell_px(), sixel_collected,
+                    plan.repaint.len(), parts.join("; "), overlay.len(),
+                ));
+            }
+            // What is on the terminal now: every current part, drawn this
+            // frame or left in place.
+            last_sixel_drawn = sixel_now;
+            last_sixel_area = frame_area;
+        }
         if client_log_enabled() {
             client_log("draw", &format!("draw OK, render={}us overlays: popup={} confirm={} menu={} display_panes={}",
                 _t_parse.elapsed().as_micros().saturating_sub(_parse_us as u128),
@@ -8437,6 +10563,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // for the common case (no links), so it does not touch the hot path.
         {
             let runs = frame_hyperlinks_take();
+            previous_hyperlink_rows_set(hyperlink_rows(&runs));
             if !runs.is_empty() {
                 // Part of the frame (#697): queued behind the cells, with the
                 // cursor hidden, and written in the frame's single write.
@@ -8487,8 +10614,41 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             // like it had no cursor at all (#507).
             let cursor_visible = if srv_popup_active && srv_popup_has_pty {
                 srv_popup_cursor.and_then(|c| {
-                    popup_cursor_screen_pos(content_chunk, srv_popup_width, srv_popup_height, srv_popup_scroll, c)
+                    popup_cursor_screen_pos_framed(content_chunk, srv_popup_width, srv_popup_height, srv_popup_scroll, c, srv_popup_frame.has_border())
                 })
+            } else if command_input || status_prompt_open || renaming {
+                // An open prompt owns the cursor, and the pane only gets it
+                // when no prompt is up: tmux settles the cursor on
+                // `c->prompt_cursor` first and takes the pane in the else
+                // branch (`server_client_reset_state`, server-client.c:1797
+                // to :1808). The position is the one the overlay asked for
+                // during the draw, passed explicitly so the Win32 caret
+                // follows the prompt as well. The pane's position used
+                // to win instead, so in a pane that was not in copy mode the
+                // prompt had no cursor at all and there was no way to see
+                // where typing would land (#741). A pane IN copy mode sets
+                // neither of the post draw positions, which is why the prompt
+                // had a cursor there and not here.
+                //
+                // A copy-mode prompt on the status line (search, goto line,
+                // or a command prompt opened from the copy-mode table) is the
+                // same case: it lives in the server, so it reaches the client
+                // as the status message plus the offset of its cursor, and
+                // the draw above turned that into a position.
+                prompt_cursor_pos
+            } else if tree_chooser || session_chooser || buffer_chooser {
+                // A chooser is a mode over the pane, and tmux turns the
+                // cursor off for every mode tree mode when it starts
+                // (`(*s)->mode &= ~MODE_CURSOR;`, mode-tree.c:536 in 3.7b).
+                // The pane's cursor used to stay lit under the list
+                // (discussion #776).
+                None
+            } else if let Some(float_cursor) = focused_float_cursor(content_chunk, &srv_floats) {
+                // A focused floating pane is the active pane, so the cursor
+                // goes inside it (#767). It used to fall through to the tiled
+                // pane's cursor, leaving it blinking at the prompt behind the
+                // float while every keystroke went into the float.
+                float_cursor
             } else if let (Some((cc, cr)), Some(outer)) = (post_draw_cursor, active_pane_area) {
                 // Content lives inside the border-label reservation; use the render's inner rect.
                 let inner = pane_content_inner(outer, &client_border_status, &client_border_format);
@@ -8503,11 +10663,40 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             // once it is back where it belongs.  An unchanged frame writes
             // nothing, so the host never sees a ?25l/?25h pair it did not need.
             terminal.backend_mut().request_cursor(cursor_visible);
+            // Parking is for a cursor the pane has hidden. With a prompt up the
+            // cursor is shown, in the prompt, so there is nothing to park.
+            if cursor_visible.is_none()
+                && !(srv_popup_active && srv_popup_has_pty)
+                && !command_input
+                && !status_prompt_open
+                && !renaming
+                && !srv_floats.iter().any(|fl| fl.focused)
+            {
+                if let (Some((cc, cr)), Some(outer)) = (post_draw_park, active_pane_area) {
+                    let inner = pane_content_inner(outer, &client_border_status, &client_border_format);
+                    let cy = inner.y + cr.min(inner.height.saturating_sub(1));
+                    let cx = inner.x + cc.min(inner.width.saturating_sub(1));
+                    terminal.backend_mut().park_cursor((cx, cy));
+                }
+            }
             // DECSCUSR only when style actually changes (avoids blink
             // timer resets in WT).
             if effective != last_cursor_style {
                 last_cursor_style = effective;
+                crate::rendering::note_cursor_code(effective);
                 let _ = terminal.backend_mut().queue_raw(format!("\x1b[{} q", effective).as_bytes());
+            }
+            // A shape carries its own blink, so mode 12 is only for the blink
+            // on its own: `cursor-blink` set while `cursor-style` names no
+            // shape. Written when it changes, so `set -g cursor-blink` takes
+            // effect in a running session, and never written for a blink
+            // nobody asked for.
+            let want_blink = if effective == 0 { state_cursor_blink_mode } else { None };
+            if want_blink.is_some() && want_blink != last_blink_mode {
+                last_blink_mode = want_blink;
+                crate::rendering::note_blink_asserted(want_blink == Some(true));
+                let _ = terminal.backend_mut().queue_raw(
+                    if want_blink == Some(true) { b"\x1b[?12h" } else { b"\x1b[?12l" });
             }
             let _ = terminal.backend_mut().end_frame();
 
@@ -8526,13 +10715,6 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // ratatui's VT output buffer.
         if let Some(clip_text) = pending_osc52.take() {
             crate::copy_mode::emit_osc52(&mut std::io::stdout(), &clip_text);
-        }
-
-        // ── Post-draw: emit audible bell ─────────────────────────────
-        if pending_bell {
-            pending_bell = false;
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x07");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
         // ── Post-draw: forward host terminal title (set-titles) ──────
@@ -8797,6 +10979,30 @@ struct PasteHeadEvidence<'a> {
     clip_head: Option<&'a str>,
     /// How long the pending buffer has been held so far.
     held_for: Duration,
+    /// The first pending character came with Shift and nothing else.
+    ///
+    /// The console host turns VT text written to its input into key records,
+    /// and a character that needs Shift (a capital, `(`, `"`) is handed over
+    /// as Shift down, key, Shift up in a write of its own, ahead of the rest
+    /// of the text. When that character opens a paste the client drains it
+    /// alone, and the rest arrives about a millisecond later (issue #766:
+    /// `Y` reached the pane in front of `ESC[200~`, 6 of 6 runs for a shifted
+    /// first character, 0 of 6 for an unshifted one).
+    shifted_head: bool,
+    /// The release of the lone pending character was read in the same drain
+    /// as its press.
+    ///
+    /// A host that writes text into the console input buffer (a paste on every
+    /// host measured, the 19045 drip, tests/paste_host_injector.cs) writes each
+    /// character as a press and release pair in one write, so the pair is read
+    /// together. A key typed on a keyboard arrives as a press alone and its
+    /// release follows when the finger lifts, tens of milliseconds later. So a
+    /// lone character whose release has not been read is a keystroke, and the
+    /// short holds below (clipboard prefix, shifted head) only cost it latency:
+    /// before this, typing the clipboard's first character waited out
+    /// PASTE_HEAD_PREFIX_HOLD on top of the 1 ms poll that ends it, 3.4 to
+    /// 12 ms in the keystroke gate, and was its whole p99 tail.
+    head_released: bool,
 }
 
 /// How long a lone character that matches the clipboard's first character is
@@ -8820,6 +11026,44 @@ struct PasteHeadEvidence<'a> {
 #[cfg(windows)]
 const PASTE_HEAD_PREFIX_HOLD: Duration = Duration::from_millis(3);
 
+/// How long a held paste must go without a new character, counted from its
+/// LAST character, before stage 2 sends it.
+///
+/// The old rule extended the 300 ms hold by 20 ms whenever the buffer had
+/// grown since the previous loop pass, so whether a gap ended the paste
+/// depended on where the client's wake ups happened to fall, not on the gap.
+/// sshd's ConPTY hands a fragmented paste over in pieces 20 to 60 ms apart
+/// (measured with tests/test_issue598_ssh_paste_unix_client.ps1), so once a
+/// paste outlasted 300 ms the first wake inside such a gap cut it in two: two
+/// bracketed pastes, the second starting mid word.
+/// 100 ms is above every inter fragment gap measured there and is paid once,
+/// at the end of a paste that has already been held for 300 ms.
+#[cfg(windows)]
+const PASTE_STAGE2_QUIET: Duration = Duration::from_millis(100);
+
+/// Stage 2 is over once the paste has been held past the 300 ms window AND
+/// nothing has arrived for [`PASTE_STAGE2_QUIET`].
+#[cfg(windows)]
+fn stage2_paste_is_over(held_for: Duration, since_last_char: Duration) -> bool {
+    held_for > Duration::from_millis(300) && since_last_char >= PASTE_STAGE2_QUIET
+}
+
+/// A key arriving while stage 2 holds a paste ends that paste when the paste
+/// had already gone quiet for [`PASTE_STAGE2_QUIET`] (issue #766).
+///
+/// The quiet rule is the one [`stage2_paste_is_over`] uses, applied when the
+/// next key arrives instead of only when the 300 ms window runs out: a gap
+/// that long means the paste was complete, so the key is new input and goes
+/// to the pane AFTER the paste's closing `ESC[201~`. tmux gets this for free,
+/// because its host brackets the paste in the byte stream and the key after
+/// `ESC[201~` is parsed as a key (tty-keys.c `tty_keys_paste`). Fragments
+/// of one paste that sshd's ConPTY hands over 20 to 60 ms apart (#598) stay
+/// below the threshold and keep accumulating as before.
+#[cfg(windows)]
+fn stage2_paste_ended_by_new_key(paste_stage2: bool, pend_non_empty: bool, since_last_char: Duration) -> bool {
+    paste_stage2 && pend_non_empty && since_last_char >= PASTE_STAGE2_QUIET
+}
+
 #[cfg(windows)]
 impl<'a> PasteHeadEvidence<'a> {
     /// True when `pend` could be the start of the clipboard's text.
@@ -8838,13 +11082,25 @@ impl<'a> PasteHeadEvidence<'a> {
         if self.gesture_open {
             return true;
         }
+        // A lone shifted character is held for the same short window as a
+        // clipboard prefix: the rest of a paste follows it inside a
+        // millisecond, a typed character has no follow up that fast.
+        let lone = pend.chars().count() == 1;
+        // A lone character still waiting for its release was typed, not
+        // written by a host (see head_released).
+        if lone && !self.head_released {
+            return false;
+        }
+        if self.shifted_head && lone && self.held_for < PASTE_HEAD_PREFIX_HOLD {
+            return true;
+        }
         if !self.clipboard_starts_with(pend) {
             return false;
         }
         // One character on prefix evidence alone: hold it for
         // PASTE_HEAD_PREFIX_HOLD and no longer. Two characters is a burst
         // shape and keeps the full window.
-        pend.chars().count() >= 2 || self.held_for < PASTE_HEAD_PREFIX_HOLD
+        !lone || self.held_for < PASTE_HEAD_PREFIX_HOLD
     }
 }
 
@@ -8895,11 +11151,37 @@ impl ClipboardHeadCache {
     const HEAD_CHARS: usize = 64;
 
     fn get(&mut self) -> Option<&str> {
-        let seq = crate::clipboard::clipboard_sequence_number();
+        self.get_with(
+            crate::clipboard::clipboard_sequence_number(),
+            crate::clipboard::try_read_from_system_clipboard,
+        )
+    }
+
+    /// A read that could not open the clipboard is not cached: another
+    /// window (a clipboard history listener, a paste in flight) holding it
+    /// open for a moment would otherwise blank the head until the clipboard
+    /// next changed, and every later paste of the same text would be flushed
+    /// as typing, one character at a time (issue #684).
+    fn get_with(
+        &mut self,
+        seq: u32,
+        read: impl FnOnce() -> Result<Option<String>, crate::clipboard::ClipboardBusy>,
+    ) -> Option<&str> {
         if self.seq != Some(seq) {
-            self.seq = Some(seq);
-            self.head = read_from_system_clipboard()
-                .map(|t| t.chars().take(Self::HEAD_CHARS).collect::<String>());
+            match read() {
+                Ok(text) => {
+                    self.seq = Some(seq);
+                    self.head = text.map(|t| t.chars().take(Self::HEAD_CHARS).collect::<String>());
+                }
+                Err(_) => {
+                    if input_log_enabled() {
+                        input_log("paste", &format!(
+                            "clipboard busy (seq {}), head not cached", seq));
+                    }
+                    self.seq = None;
+                    self.head = None;
+                }
+            }
         }
         self.head.as_deref()
     }
@@ -9002,6 +11284,21 @@ impl PasteGesture {
         }
     }
 
+    /// Remember one character handed to a client overlay (the command prompt,
+    /// the rename prompts).
+    ///
+    /// The pane path records whole bursts, because that is how it forwards
+    /// them. An overlay consumes the characters one at a time, so nothing was
+    /// recorded for it at all, and the clipboard read-back of the same Ctrl+V
+    /// did not recognise the text as already delivered: it read the clipboard
+    /// and sent it to the pane, which is #744. Recording them here is what
+    /// lets `blocks` answer the same question for an overlay that it already
+    /// answered for a pane.
+    fn record_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.record(c.encode_utf8(&mut buf));
+    }
+
     /// True when a bracketed paste event carrying `text` repeats characters
     /// this client has just forwarded: the host delivered the same paste as
     /// key events first, so sending the event too would paste it twice.
@@ -9058,6 +11355,137 @@ impl PasteGesture {
     }
 }
 
+/// A Ctrl+V PRESS that reached the client, and what came after it (issue #858).
+///
+/// Windows Terminal's own Ctrl+V paste binding swallows the press, so a press
+/// that does reach the client means one of two things: the host pastes by
+/// delivering the clipboard as key records right behind it (the shape
+/// [`PASTE_GESTURE_WINDOW`] exists for), or the host does not paste on Ctrl+V
+/// at all, in which case the key is the user's and belongs to a binding or to
+/// the pane as C-v (0x16), exactly as tmux has it.  Before #858 the release of
+/// that press read the clipboard and pasted it, so `bind -n C-v split-window`
+/// split AND pasted, and nvim never got its visual block key.
+///
+/// The rule: when the press reached the client and nothing paste shaped
+/// followed it before the release, the terminal did not paste, so the release
+/// reads nothing.  An unbound press is held back (`deferred`) instead of being
+/// sent at once, because a pasting host's characters are still on their way;
+/// it goes to the pane as C-v when the release comes with nothing in between,
+/// when the window runs out, or right before an unrelated key.  A release with
+/// no press before it (the route Windows Terminal's binding leaves) is not
+/// this struct's business and keeps reading the clipboard.
+#[derive(Default)]
+struct CtrlVPress {
+    /// When the press arrived; `None` once it was released.
+    at: Option<Instant>,
+    /// Paste shaped input (characters, a paste event) came after the press.
+    followed: bool,
+    /// An unbound C-v still owed to the pane.
+    deferred: bool,
+}
+
+/// What the release of a Ctrl+V press means.
+#[derive(Debug, PartialEq, Eq)]
+enum CtrlVRelease {
+    /// The host pasted after the press: confirm the paste as before.
+    Pasted,
+    /// Nothing followed the press, so the terminal did not paste.  `send_cv`
+    /// is true when the press was held back and is now owed to the pane.
+    NoPaste { send_cv: bool },
+}
+
+/// A press older than this is forgotten: a host that forwards presses but not
+/// releases must not leave one behind that blocks a later release-only paste.
+const CTRLV_PRESS_STALE: Duration = Duration::from_secs(5);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl CtrlVPress {
+    /// A Ctrl+V press arrived.  Returns true when an earlier held back C-v
+    /// (key repeat, or a second tap) must go out first.
+    fn press(&mut self) -> bool {
+        let owed = self.deferred && !self.followed;
+        self.at = Some(Instant::now());
+        self.followed = false;
+        self.deferred = false;
+        owed
+    }
+
+    /// Nothing is bound to the press just seen, so it is the pane's C-v once
+    /// it is clear that no paste follows it.
+    fn defer(&mut self) {
+        if self.pending() {
+            self.deferred = true;
+        }
+    }
+
+    /// True while a press is waiting for its release.
+    fn pending(&self) -> bool {
+        self.at.map_or(false, |t| t.elapsed() < CTRLV_PRESS_STALE)
+    }
+
+    /// Paste shaped input arrived: if a press is pending, the host is pasting,
+    /// and the held back C-v was the paste gesture, not a key for the pane.
+    fn note_paste_input(&mut self) {
+        if self.pending() {
+            self.followed = true;
+            self.deferred = false;
+        }
+    }
+
+    /// A key that is not part of a paste arrived: the held back C-v goes out
+    /// before it, in the order the two were typed.
+    fn take_before_key(&mut self) -> bool {
+        let owed = self.deferred && !self.followed;
+        self.deferred = false;
+        owed
+    }
+
+    /// The held back C-v has waited `window` with nothing behind it: no paste
+    /// is coming, so it is the pane's now, whether or not the key is still down.
+    fn take_due(&mut self, window: Duration) -> bool {
+        let due = self.deferred
+            && !self.followed
+            && self.at.map_or(false, |t| t.elapsed() >= window);
+        if due {
+            self.deferred = false;
+        }
+        due
+    }
+
+    /// The V key came up.  `None` when no press is pending (release only, the
+    /// Windows Terminal binding's route), which keeps the clipboard read.
+    fn release(&mut self) -> Option<CtrlVRelease> {
+        if !self.pending() {
+            *self = CtrlVPress::default();
+            return None;
+        }
+        let verdict = if self.followed {
+            CtrlVRelease::Pasted
+        } else {
+            CtrlVRelease::NoPaste { send_cv: self.deferred }
+        };
+        *self = CtrlVPress::default();
+        Some(verdict)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardCtrlVRoute {
+    Text,
+    ForwardImage,
+    SuppressImageDuplicate,
+}
+
+fn clipboard_ctrl_v_route(has_image: bool, suppressed: bool) -> ClipboardCtrlVRoute {
+    if !has_image {
+        ClipboardCtrlVRoute::Text
+    } else if suppressed {
+        ClipboardCtrlVRoute::SuppressImageDuplicate
+    } else {
+        ClipboardCtrlVRoute::ForwardImage
+    }
+}
+
 /// How long after a burst was forwarded a clipboard read-back of the same text
 /// is treated as a duplicate of it.  The read-back fires from the Ctrl+V Release
 /// of the same gesture, so a few hundred milliseconds is generous, and keeping
@@ -9079,23 +11507,6 @@ fn duplicates_recent_paste(text: &str, recent: Option<(&str, Duration)>) -> bool
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClipboardCtrlVRoute {
-    Text,
-    ForwardImage,
-    SuppressImageDuplicate,
-}
-
-fn clipboard_ctrl_v_route(has_image: bool, suppressed: bool) -> ClipboardCtrlVRoute {
-    if !has_image {
-        ClipboardCtrlVRoute::Text
-    } else if suppressed {
-        ClipboardCtrlVRoute::SuppressImageDuplicate
-    } else {
-        ClipboardCtrlVRoute::ForwardImage
-    }
-}
-
 /// Returns true if the buffer contains any non-ASCII characters (IME / CJK input).
 /// Used by the paste detection heuristic to skip Stage 2 for IME input (fixes #91).
 #[cfg(windows)]
@@ -9103,8 +11514,169 @@ fn paste_buffer_has_non_ascii(buf: &str) -> bool {
     buf.chars().any(|c| !c.is_ascii())
 }
 
+/// True for a character AltGr produced. Windows reports AltGr as Ctrl+Alt, so
+/// `@ { } [ ] \ | ~` on German, Czech and similar layouts arrive as Char with
+/// CONTROL and ALT both set; a genuine Ctrl+Alt chord carries a lowercase
+/// letter instead. Same rule as `normalize_key_for_binding` and the pane arms.
+pub(crate) fn is_altgr_char(c: char, mods: KeyModifiers) -> bool {
+    mods.contains(KeyModifiers::CONTROL)
+        && mods.contains(KeyModifiers::ALT)
+        && !c.is_ascii_lowercase()
+}
+
+/// What a key typed at the client's command prompt asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptKeyAction {
+    /// C-c, C-g or C-[: cancel the prompt, as Escape does.
+    Close,
+    /// Up or C-p: the caller recalls an older entry from the history.
+    HistoryUp,
+    /// Down or C-n: a newer one.
+    HistoryDown,
+    /// The editor took the key, or had no use for it. Either way it stops at
+    /// the prompt.
+    Edited,
+}
+
+/// One key at the client's command prompt, other than text, Enter and Escape.
+///
+/// The editing itself is `copy_mode::prompt_edit`, the editor the copy mode
+/// prompts and the rename overlay already share, reached by the tmux name of
+/// the key. C-c and C-g cancel tmux's prompt the way Escape does
+/// (`status.c:1671` to `:1674`) and C-[ IS Escape.
+pub(crate) fn command_prompt_key(
+    buf: &mut String,
+    back: &mut usize,
+    saved: &mut Option<String>,
+    separators: &str,
+    code: KeyCode,
+    mods: KeyModifiers,
+    top_buffer: impl FnOnce() -> Option<String>,
+) -> PromptKeyAction {
+    if let KeyCode::Char(c) = code {
+        if mods.contains(KeyModifiers::CONTROL)
+            && matches!(c.to_ascii_lowercase(), 'c' | 'g' | '[')
+        {
+            return PromptKeyAction::Close;
+        }
+    }
+    let name = crate::config::format_key_binding(&(code, mods));
+    match crate::copy_mode::prompt_edit(buf, back, saved, separators, &name, top_buffer) {
+        crate::copy_mode::PromptEdit::HistoryUp => PromptKeyAction::HistoryUp,
+        crate::copy_mode::PromptEdit::HistoryDown => PromptKeyAction::HistoryDown,
+        _ => PromptKeyAction::Edited,
+    }
+}
+
+/// A Ctrl+letter typed into the rename overlay. Returns true when the key
+/// closes the overlay: C-c and C-g cancel tmux's prompt (prompt.c, beside
+/// Escape) and C-[ is Escape itself. Anything else goes to the copy-mode prompt
+/// editor, which ignores what it has no meaning for; none of them may reach
+/// the pane behind the overlay.
+pub(crate) fn rename_overlay_ctrl_key(
+    buf: &mut String,
+    back: &mut usize,
+    saved: &mut Option<String>,
+    separators: &str,
+    c: char,
+    top_buffer: impl FnOnce() -> Option<String>,
+) -> bool {
+    match c.to_ascii_lowercase() {
+        'c' | 'g' | '[' => true,
+        lc => {
+            let _ = crate::copy_mode::prompt_edit(buf, back, saved, separators, &format!("c-{}", lc), top_buffer);
+            false
+        }
+    }
+}
+
+/// The top paste buffer, for C-y at a prompt the client draws. The buffers
+/// live in the server, so the client asks with `show-buffer`, over a
+/// connection of its own with the port and key it attached with, the way the
+/// rename overlay asks for the name it opens on. Only the first line is used
+/// (`copy_mode::prompt_paste_line`), so only the first line is read, and it is
+/// read as sent: the usual reply helpers trim it, and a buffer can start or
+/// end with spaces. None when the server does not answer in time.
+/// One line of the server's `choose-buffer` reply, `name: size bytes:
+/// "sample"`, as (name, size, sample). The chooser acts on a buffer by its
+/// name, which stays the same while other buffers come and go (#818).
+pub(crate) fn parse_buffer_line(line: &str) -> Option<(String, usize, String)> {
+    let line = line.trim();
+    let at = line.find(" bytes: ")?;
+    let head = &line[..at];
+    let colon = head.rfind(": ")?;
+    let name = head[..colon].to_string();
+    let size = head[colon + 2..].trim().parse::<usize>().ok()?;
+    let rest = &line[at + " bytes: ".len()..];
+    let sample = rest.strip_prefix('"').unwrap_or(rest);
+    let sample = sample.strip_suffix('"').unwrap_or(sample).to_string();
+    if name.is_empty() { return None; }
+    Some((name, size, sample))
+}
+
+/// The buffer chooser's rows, asked of the server this client is attached to.
+/// Like top_paste_buffer and overlay_initial_name it goes to the port and key
+/// the client attached with: a lookup by the session's name went to the
+/// pre-rename base after a rename-session, found no .port file and left the
+/// chooser closed although the session had buffers. Empty when the server has
+/// no buffers or does not answer in time.
+fn fetch_buffer_entries(port: u16, session_key: &str) -> Vec<(String, usize, String)> {
+    crate::session::fetch_authed_response_multi(
+        &format!("127.0.0.1:{}", port),
+        session_key,
+        b"choose-buffer\n",
+        Duration::from_millis(100),
+        Duration::from_millis(200),
+    )
+    // One "name: 17 bytes: "content"" per buffer.
+    .map(|reply| reply.trim().split('\n').filter_map(parse_buffer_line).collect())
+    .unwrap_or_default()
+}
+
+fn top_paste_buffer(port: u16, session_key: &str) -> Option<String> {
+    crate::session::fetch_authed_first_line_raw(
+        &format!("127.0.0.1:{}", port),
+        session_key,
+        b"show-buffer\n",
+        Duration::from_millis(100),
+        Duration::from_millis(200),
+    )
+}
+
+/// The name a rename overlay opens on, asked for as it opens.
+///
+/// `session_label` and `active_window_name` are what the last parsed frame
+/// said. That is fine for the status line, which re-reads them on every
+/// repaint and so catches up on its own, and wrong for an overlay, which keeps
+/// whatever it copied: a name typed over a stale value renames the wrong thing
+/// back. The overlay therefore asks, the way `choose-tree`, `choose-session`
+/// and `choose-buffer` ask for their lists.
+///
+/// The port and the key are the ones this client attached with, not a fresh
+/// lookup. A `rename-session` moves the `.port` file and writes the same port
+/// number into the new one, so these survive the very rename this exists for,
+/// while a lookup by the client's own session name would go to the pre rename
+/// base and find nothing.
+///
+/// Falls back to the frame's value when the server does not answer inside the
+/// budget, the same one the choosers use, so the overlay is never worse off
+/// than before. `fetch_authed_response` trims the reply and treats an empty
+/// one, an "OK" and an "ERROR:" as no answer, so each of those falls back too.
+fn overlay_initial_name(port: u16, session_key: &str, fmt: &str, fallback: &str) -> String {
+    let addr = format!("127.0.0.1:{}", port);
+    let cmd = format!("display-message -p {}\n", fmt);
+    crate::session::fetch_authed_response(
+        &addr,
+        session_key,
+        cmd.as_bytes(),
+        Duration::from_millis(100),
+        Duration::from_millis(200),
+    )
+    .unwrap_or_else(|| fallback.to_string())
+}
+
 /// Route a clipboard paste into the active client-side text overlay
-/// (command prompt, rename prompt, pane title, window-index prompt).
+/// (command prompt, rename prompt).
 /// Returns `true` when an overlay consumed the paste — callers must skip
 /// the `send-paste` forwarding in that case so the text does not also leak
 /// into the underlying pane (fixes issue #290).
@@ -9112,28 +11684,15 @@ fn route_paste_to_overlay(
     data: &str,
     command_input: bool,
     command_buf: &mut String,
-    command_cursor: &mut usize,
+    command_back: usize,
     renaming: bool,
     rename_buf: &mut String,
-    pane_renaming: bool,
-    pane_title_buf: &mut String,
-    window_idx_input: bool,
-    window_idx_buf: &mut String,
 ) -> bool {
     if command_input {
-        command_buf.insert_str(*command_cursor, data);
-        *command_cursor += data.len();
+        crate::copy_mode::prompt_insert(command_buf, command_back, data);
         true
     } else if renaming {
         rename_buf.push_str(data);
-        true
-    } else if pane_renaming {
-        pane_title_buf.push_str(data);
-        true
-    } else if window_idx_input {
-        for c in data.chars() {
-            if c.is_ascii_digit() { window_idx_buf.push(c); }
-        }
         true
     } else {
         false
@@ -9147,6 +11706,30 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests-rs/test_zoom_bleed.rs"]
 mod test_zoom_bleed;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_chooser_kill_confirm.rs"]
+mod test_chooser_kill_confirm;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue744_paste_overlay_routing.rs"]
+mod test_issue744_paste_overlay_routing;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_issue684_clipboard_head_cache.rs"]
+mod test_issue684_clipboard_head_cache;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_issue766_paste_then_key.rs"]
+mod test_issue766_paste_then_key;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue858_ctrlv_press.rs"]
+mod test_issue858_ctrlv_press;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue888_send_key_wire_quoting.rs"]
+mod test_issue888_send_key_wire_quoting;
 
 /// How long the client keeps polling console input at 1ms after sending a key,
 /// waiting for that key's echo to come back and be drawn.
@@ -9287,6 +11870,14 @@ mod test_issue345_command_prompt_utf8;
 mod test_issue361_osc8_overlay;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_sixel_client_model.rs"]
+mod test_sixel_client_model;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_osc8_stale_link.rs"]
+mod test_osc8_stale_link;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_pane_wants_mouse_selection.rs"]
 mod test_pane_wants_mouse_selection;
 
@@ -9297,6 +11888,10 @@ mod test_issue507_popup_cursor;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue605_stale_port_attach.rs"]
 mod test_issue605_stale_port_attach;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue763_client_report.rs"]
+mod tests_issue763_client_report;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_window_content_styles.rs"]
@@ -9335,9 +11930,29 @@ mod test_switch_client_target_routing;
 mod test_prefix_dot_move_window;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue821_window_index_prompt.rs"]
+mod test_issue821_window_index_prompt;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue789_followup_client_prompt.rs"]
+mod test_issue789_followup_client_prompt;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue658_idle_dump_floor.rs"]
 mod test_issue658_idle_dump_floor;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue675_stale_writer.rs"]
 mod test_issue675_stale_writer;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_keytable_switch_client.rs"]
+mod test_keytable_switch_client;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue783_prompt_edit_unify.rs"]
+mod test_issue783_prompt_edit_unify;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue839_rename_session_identity.rs"]
+mod test_issue839_rename_session_identity;

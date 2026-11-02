@@ -56,9 +56,7 @@ fn fast_tracer(counter: &std::path::Path) -> String {
 }
 
 fn line_count(p: &std::path::Path) -> usize {
-    std::fs::read_to_string(p)
-        .map(|s| s.lines().count())
-        .unwrap_or(0)
+    std::fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0)
 }
 
 fn cleanup(p: &std::path::Path) {
@@ -155,10 +153,7 @@ fn status_left_is_guarded_too() {
 
     let t0 = Instant::now();
     let _ = expand_status_formats(&app, "");
-    assert!(
-        t0.elapsed() < NONBLOCKING,
-        "status-left blocked the render path"
-    );
+    assert!(t0.elapsed() < NONBLOCKING, "status-left blocked the render path");
 
     wait_for_spawns(&counter, 1, Duration::from_secs(5));
     cleanup(&counter);
@@ -184,10 +179,7 @@ fn set_titles_string_is_guarded() {
         "set-titles-string blocked the render path for {:?}",
         elapsed
     );
-    assert!(
-        out.host_title.is_some(),
-        "set-titles on should produce a host_title"
-    );
+    assert!(out.host_title.is_some(), "set-titles on should produce a host_title");
 
     wait_for_spawns(&counter, 1, Duration::from_secs(5));
     cleanup(&counter);

@@ -117,10 +117,9 @@ function Send-TcpCommand {
                 $line = $rd.ReadLine()
                 if ($null -eq $line) { break }
                 $lines += $line
-                if ($st.DataAvailable -eq $false) {
-                    Start-Sleep -Milliseconds 120
-                    if ($st.DataAvailable -eq $false) { break }
-                }
+                # Read to EOF: a one-shot reply ends when the server closes the
+                # connection (ReadLine returns null), bounded by ReadTimeout. A quiet
+                # socket is not the end of a reply.
             }
         } catch {}
         $tcp.Close()
@@ -334,7 +333,10 @@ if ($pa.out -match '(?m)^remain-on-exit\* on$') {
 Invoke-Psmux @('set-option', '-p', '-t', "${SESSION}:zero", 'remain-on-exit', 'failed') | Out-Null
 Start-Sleep -Milliseconds 300
 $pl = Invoke-Psmux @('show-options', '-pA', '-t', "${SESSION}:zero")
-if ($pl.out -match '(?m)^remain-on-exit failed$' -and $pl.out -notmatch '\*') {
+# remain-on-exit-format is a window and pane option too (#923, tmux
+# options-table.c), so -pA also lists it inherited; only remain-on-exit
+# itself must not appear twice.
+if ($pl.out -match '(?m)^remain-on-exit failed$' -and $pl.out -notmatch '(?m)^remain-on-exit\* ') {
     Write-Pass "a pane LOCAL value is listed plain and not duplicated by -A"
 } else {
     Write-Fail "-pA with a pane local: [$($pl.out)]"

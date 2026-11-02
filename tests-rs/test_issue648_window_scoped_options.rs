@@ -49,15 +49,11 @@
 // the inherited values in with a `*`, `-wg` is the global window table.
 
 use super::*;
-use crate::types::{AppState, LayoutKind, Node};
+use crate::types::{AppState, LayoutKind, Node, RemainOnExit};
 
 fn make_window(name: &str, id: usize) -> crate::types::Window {
     crate::types::Window {
-        root: Node::Split {
-            kind: LayoutKind::Horizontal,
-            sizes: vec![],
-            children: vec![],
-        },
+        root: Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] },
         active_path: vec![],
         name: name.to_string(),
         id,
@@ -101,22 +97,11 @@ fn show_w(app: &AppState, window: usize, name: &str) -> String {
 fn set_w_with_a_window_target_writes_only_that_window() {
     let mut app = two_windows();
     let reply = apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
+        &mut app, "s:zero", "remain-on-exit", "on", false, false, false, false,
     );
     assert_eq!(reply, "", "targeted set must succeed, got {:?}", reply);
 
-    assert_eq!(
-        show_w(&app, 0, "remain-on-exit"),
-        "on",
-        "the targeted window"
-    );
+    assert_eq!(show_w(&app, 0, "remain-on-exit"), "on", "the targeted window");
     assert_eq!(
         show_w(&app, 1, "remain-on-exit"),
         "off",
@@ -127,8 +112,9 @@ fn set_w_with_a_window_target_writes_only_that_window() {
         "off",
         "BUG #648: a window targeted write changed the GLOBAL store",
     );
-    assert!(
-        !app.remain_on_exit,
+    assert_eq!(
+        app.remain_on_exit,
+        RemainOnExit::Off,
         "BUG #648: a window targeted write flipped the session-wide field",
     );
 }
@@ -141,20 +127,9 @@ fn a_window_target_resolves_by_name_not_by_position() {
     let mut app = two_windows();
     app.active_idx = 0;
     apply_set_window_option(
-        &mut app,
-        "s:one",
-        "monitor-activity",
-        "on",
-        false,
-        false,
-        false,
-        false,
+        &mut app, "s:one", "monitor-activity", "on", false, false, false, false,
     );
-    assert_eq!(
-        show_w(&app, 1, "monitor-activity"),
-        "on",
-        "named window got it"
-    );
+    assert_eq!(show_w(&app, 1, "monitor-activity"), "on", "named window got it");
     assert_eq!(
         show_w(&app, 0, "monitor-activity"),
         "off",
@@ -165,51 +140,20 @@ fn a_window_target_resolves_by_name_not_by_position() {
 #[test]
 fn a_window_target_resolves_by_index_and_by_id() {
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:1",
-        "monitor-silence",
-        "5",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:1", "monitor-silence", "5", false, false, false, false);
     assert_eq!(show_w(&app, 1, "monitor-silence"), "5");
     assert_eq!(show_w(&app, 0, "monitor-silence"), "0");
 
-    apply_set_window_option(
-        &mut app,
-        "@0",
-        "monitor-silence",
-        "7",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "@0", "monitor-silence", "7", false, false, false, false);
     assert_eq!(show_w(&app, 0, "monitor-silence"), "7");
-    assert_eq!(
-        show_w(&app, 1, "monitor-silence"),
-        "5",
-        "id form must not disturb the other"
-    );
+    assert_eq!(show_w(&app, 1, "monitor-silence"), "5", "id form must not disturb the other");
 }
 
 #[test]
 fn an_empty_target_means_the_active_window() {
     let mut app = two_windows();
     app.active_idx = 1;
-    apply_set_window_option(
-        &mut app,
-        "",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "", "remain-on-exit", "on", false, false, false, false);
     assert_eq!(show_w(&app, 1, "remain-on-exit"), "on");
     assert_eq!(show_w(&app, 0, "remain-on-exit"), "off");
 }
@@ -218,25 +162,14 @@ fn an_empty_target_means_the_active_window() {
 fn an_unresolvable_target_is_reported_not_swallowed() {
     let mut app = two_windows();
     let reply = apply_set_window_option(
-        &mut app,
-        "s:nosuchwindow",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
+        &mut app, "s:nosuchwindow", "remain-on-exit", "on", false, false, false, false,
     );
     assert!(
         reply.starts_with("ERROR: can't find window"),
         "a bad target must be reported, got {:?}",
         reply,
     );
-    assert_eq!(
-        show_w(&app, 0, "remain-on-exit"),
-        "off",
-        "nothing was written"
-    );
+    assert_eq!(show_w(&app, 0, "remain-on-exit"), "off", "nothing was written");
 }
 
 // ── 2. `-wg` writes the global window table ──────────────────────────────────
@@ -247,12 +180,8 @@ fn set_wg_writes_the_global_table_and_no_window() {
     // `-wg` never reaches apply_set_window_option: scope routing sends it down
     // the global path, which is the config parser's `is_global` branch.
     crate::config::parse_config_line(&mut app, "set -wg remain-on-exit on");
-    assert_eq!(
-        get_option_value(&app, "remain-on-exit"),
-        "on",
-        "global table took it"
-    );
-    assert!(app.remain_on_exit);
+    assert_eq!(get_option_value(&app, "remain-on-exit"), "on", "global table took it");
+    assert_eq!(app.remain_on_exit, RemainOnExit::On);
     assert!(
         window_local_option(&app, 0, "remain-on-exit").is_none(),
         "BUG: -wg wrote the WINDOW's own table",
@@ -268,63 +197,23 @@ fn a_window_without_its_own_value_follows_the_global() {
     crate::config::parse_config_line(&mut app, "set -g monitor-activity on");
     assert_eq!(show_w(&app, 0, "monitor-activity"), "on");
     assert_eq!(show_w(&app, 1, "monitor-activity"), "on");
-    assert!(window_flag(
-        &app,
-        1,
-        "monitor-activity",
-        app.monitor_activity
-    ));
+    assert!(window_flag(&app, 1, "monitor-activity", app.monitor_activity));
 
     // ... and a window that DOES have one keeps it when the global moves.
-    apply_set_window_option(
-        &mut app,
-        "s:one",
-        "monitor-activity",
-        "off",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:one", "monitor-activity", "off", false, false, false, false);
     crate::config::parse_config_line(&mut app, "set -g monitor-activity on");
-    assert_eq!(
-        show_w(&app, 0, "monitor-activity"),
-        "on",
-        "still inheriting"
-    );
-    assert_eq!(
-        show_w(&app, 1, "monitor-activity"),
-        "off",
-        "own value outranks the global"
-    );
+    assert_eq!(show_w(&app, 0, "monitor-activity"), "on", "still inheriting");
+    assert_eq!(show_w(&app, 1, "monitor-activity"), "off", "own value outranks the global");
 }
 
 #[test]
 fn window_number_and_window_flag_fall_back_to_the_global() {
     let mut app = two_windows();
     app.monitor_silence = 9;
-    assert_eq!(
-        window_number(&app, 0, "monitor-silence", app.monitor_silence),
-        9
-    );
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-silence",
-        "2",
-        false,
-        false,
-        false,
-        false,
-    );
-    assert_eq!(
-        window_number(&app, 0, "monitor-silence", app.monitor_silence),
-        2
-    );
-    assert_eq!(
-        window_number(&app, 1, "monitor-silence", app.monitor_silence),
-        9
-    );
+    assert_eq!(window_number(&app, 0, "monitor-silence", app.monitor_silence), 9);
+    apply_set_window_option(&mut app, "s:zero", "monitor-silence", "2", false, false, false, false);
+    assert_eq!(window_number(&app, 0, "monitor-silence", app.monitor_silence), 2);
+    assert_eq!(window_number(&app, 1, "monitor-silence", app.monitor_silence), 9);
 }
 
 // ── 4. `-u` removes only that window's value ─────────────────────────────────
@@ -333,87 +222,26 @@ fn window_number_and_window_flag_fall_back_to_the_global() {
 fn unset_on_a_window_restores_inheritance_and_leaves_the_global_alone() {
     let mut app = two_windows();
     crate::config::parse_config_line(&mut app, "set -g remain-on-exit on");
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "off",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:zero", "remain-on-exit", "off", false, false, false, false);
     assert_eq!(show_w(&app, 0, "remain-on-exit"), "off");
 
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "",
-        true,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:zero", "remain-on-exit", "", true, false, false, false);
     assert!(
         window_local_option(&app, 0, "remain-on-exit").is_none(),
         "-u must REMOVE the window entry, not write a default over it",
     );
-    assert_eq!(
-        show_w(&app, 0, "remain-on-exit"),
-        "on",
-        "the window inherits again"
-    );
-    assert_eq!(
-        get_option_value(&app, "remain-on-exit"),
-        "on",
-        "the global is untouched"
-    );
+    assert_eq!(show_w(&app, 0, "remain-on-exit"), "on", "the window inherits again");
+    assert_eq!(get_option_value(&app, "remain-on-exit"), "on", "the global is untouched");
 }
 
 #[test]
 fn unset_on_one_window_does_not_touch_another() {
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-activity",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
-    apply_set_window_option(
-        &mut app,
-        "s:one",
-        "monitor-activity",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-activity",
-        "",
-        true,
-        false,
-        false,
-        false,
-    );
-    assert_eq!(
-        show_w(&app, 0, "monitor-activity"),
-        "off",
-        "unset window inherits"
-    );
-    assert_eq!(
-        show_w(&app, 1, "monitor-activity"),
-        "on",
-        "sibling keeps its own value"
-    );
+    apply_set_window_option(&mut app, "s:zero", "monitor-activity", "on", false, false, false, false);
+    apply_set_window_option(&mut app, "s:one", "monitor-activity", "on", false, false, false, false);
+    apply_set_window_option(&mut app, "s:zero", "monitor-activity", "", true, false, false, false);
+    assert_eq!(show_w(&app, 0, "monitor-activity"), "off", "unset window inherits");
+    assert_eq!(show_w(&app, 1, "monitor-activity"), "on", "sibling keeps its own value");
 }
 
 // ── 5. `-p` still wins over `-w` ─────────────────────────────────────────────
@@ -424,25 +252,25 @@ fn a_pane_option_outranks_the_window_option() {
     // `-p on` on the one pane that should survive. tree::keep_dead_pane is the
     // single place reap_children resolves the chain.
     assert!(
-        crate::tree::keep_dead_pane(Some("on"), false, true),
+        crate::tree::keep_dead_pane(Some("on"), RemainOnExit::Off, true),
         "pane `on` must beat window `off`",
     );
     assert!(
-        !crate::tree::keep_dead_pane(Some("off"), true, true),
+        !crate::tree::keep_dead_pane(Some("off"), RemainOnExit::On, true),
         "pane `off` must beat window `on`",
     );
     assert!(
-        crate::tree::keep_dead_pane(Some("failed"), false, false),
+        crate::tree::keep_dead_pane(Some("failed"), RemainOnExit::Off, false),
         "pane `failed` keeps a nonzero exit even when the window says off",
     );
     assert!(
-        !crate::tree::keep_dead_pane(Some("failed"), true, true),
+        !crate::tree::keep_dead_pane(Some("failed"), RemainOnExit::On, true),
         "pane `failed` closes a clean exit even when the window says on",
     );
     // ... and with no pane entry the WINDOW decides, which is the #648 fix:
     // this argument used to be one session-wide flag for every window.
-    assert!(crate::tree::keep_dead_pane(None, true, true));
-    assert!(!crate::tree::keep_dead_pane(None, false, false));
+    assert!(crate::tree::keep_dead_pane(None, RemainOnExit::On, true));
+    assert!(!crate::tree::keep_dead_pane(None, RemainOnExit::Off, false));
 }
 
 #[test]
@@ -452,23 +280,11 @@ fn the_reporter_scenario_leaves_the_other_window_closing_panes() {
     // remained dead after `exit`." Window `zero` keeps its dead panes; a pane
     // in window `one` must still close.
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
-    let zero = window_flag(&app, 0, "remain-on-exit", app.remain_on_exit);
-    let one = window_flag(&app, 1, "remain-on-exit", app.remain_on_exit);
-    assert!(zero, "the targeted window keeps dead panes");
-    assert!(
-        !one,
-        "BUG #648: a later pane in ANOTHER window stopped closing"
-    );
+    apply_set_window_option(&mut app, "s:zero", "remain-on-exit", "on", false, false, false, false);
+    let zero = crate::server::options::win_remain_on_exit(&app.windows[0], app.remain_on_exit);
+    let one = crate::server::options::win_remain_on_exit(&app.windows[1], app.remain_on_exit);
+    assert_eq!(zero, RemainOnExit::On, "the targeted window keeps dead panes");
+    assert_eq!(one, RemainOnExit::Off, "BUG #648: a later pane in ANOTHER window stopped closing");
     assert!(crate::tree::keep_dead_pane(None, zero, true));
     assert!(!crate::tree::keep_dead_pane(None, one, true));
 }
@@ -478,16 +294,7 @@ fn the_reporter_scenario_leaves_the_other_window_closing_panes() {
 #[test]
 fn show_w_reports_the_targeted_windows_own_value() {
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:zero", "remain-on-exit", "on", false, false, false, false);
     let zero = render_window_options_for(&app, Some(0), WindowListing::Local);
     let one = render_window_options_for(&app, Some(1), WindowListing::Local);
     assert!(
@@ -513,16 +320,7 @@ fn show_w_reports_the_targeted_windows_own_value() {
 #[test]
 fn show_wa_marks_an_inherited_option_with_a_star() {
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:zero", "remain-on-exit", "on", false, false, false, false);
     let zero = render_window_options_for(&app, Some(0), WindowListing::LocalAndInherited);
     let one = render_window_options_for(&app, Some(1), WindowListing::LocalAndInherited);
     assert!(
@@ -536,31 +334,14 @@ fn show_wa_marks_an_inherited_option_with_a_star() {
         one,
     );
     // Every other option is inherited on both windows, so both listings mark it.
-    assert!(
-        zero.lines().any(|l| l.starts_with("monitor-activity* ")),
-        "{}",
-        zero
-    );
-    assert!(
-        one.lines().any(|l| l.starts_with("monitor-activity* ")),
-        "{}",
-        one
-    );
+    assert!(zero.lines().any(|l| l.starts_with("monitor-activity* ")), "{}", zero);
+    assert!(one.lines().any(|l| l.starts_with("monitor-activity* ")), "{}", one);
 }
 
 #[test]
 fn show_w_without_dash_a_never_marks_anything() {
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:zero", "remain-on-exit", "on", false, false, false, false);
     let listing = render_window_options_for(&app, Some(1), WindowListing::Local);
     assert!(
         !listing.contains('*'),
@@ -581,8 +362,10 @@ fn every_window_option_name_is_listed_for_a_window() {
     ] {
         for name in crate::server::option_catalog::WINDOW_OPTION_NAMES {
             assert!(
-                listing.lines().any(|l| l.starts_with(&format!("{} ", name))
-                    || l.starts_with(&format!("{}* ", name))),
+                listing
+                    .lines()
+                    .any(|l| l.starts_with(&format!("{} ", name))
+                        || l.starts_with(&format!("{}* ", name))),
                 "the listing dropped {}:\n{}",
                 name,
                 listing,
@@ -603,7 +386,7 @@ fn a_config_line_with_dash_w_and_a_target_writes_one_window() {
         "off",
         "BUG #648: a config `set -w -t` line still wrote every window",
     );
-    assert!(!app.remain_on_exit, "BUG #648: it also wrote the global");
+    assert_eq!(app.remain_on_exit, RemainOnExit::Off, "BUG #648: it also wrote the global");
 }
 
 #[test]
@@ -650,16 +433,8 @@ fn a_window_boolean_named_with_no_value_toggles_that_window_only() {
     let mut app = two_windows();
     app.active_idx = 0;
     crate::config::parse_config_line(&mut app, "setw monitor-activity");
-    assert_eq!(
-        show_w(&app, 0, "monitor-activity"),
-        "on",
-        "toggled off -> on"
-    );
-    assert_eq!(
-        show_w(&app, 1, "monitor-activity"),
-        "off",
-        "sibling untouched"
-    );
+    assert_eq!(show_w(&app, 0, "monitor-activity"), "on", "toggled off -> on");
+    assert_eq!(show_w(&app, 1, "monitor-activity"), "off", "sibling untouched");
     crate::config::parse_config_line(&mut app, "setw monitor-activity");
     assert_eq!(show_w(&app, 0, "monitor-activity"), "off", "toggled back");
 }
@@ -681,57 +456,22 @@ fn append_at_window_scope_appends_to_the_windows_own_value() {
 fn only_if_unset_at_window_scope_refuses_a_second_write_on_that_window() {
     let mut app = two_windows();
     let first = apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-activity",
-        "on",
-        false,
-        false,
-        true,
-        false,
+        &mut app, "s:zero", "monitor-activity", "on", false, false, true, false,
     );
     assert_eq!(first, "", "the first -o write applies");
     let second = apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-activity",
-        "off",
-        false,
-        false,
-        true,
-        false,
+        &mut app, "s:zero", "monitor-activity", "off", false, false, true, false,
     );
     assert_eq!(second, "ERROR: already set: monitor-activity");
-    assert_eq!(
-        show_w(&app, 0, "monitor-activity"),
-        "on",
-        "the value did not move"
-    );
+    assert_eq!(show_w(&app, 0, "monitor-activity"), "on", "the value did not move");
     // The sibling has nothing of its own, so -o applies there.
     let sibling = apply_set_window_option(
-        &mut app,
-        "s:one",
-        "monitor-activity",
-        "on",
-        false,
-        false,
-        true,
-        false,
+        &mut app, "s:one", "monitor-activity", "on", false, false, true, false,
     );
-    assert_eq!(
-        sibling, "",
-        "-o judges the WINDOW's own table, not the global"
-    );
+    assert_eq!(sibling, "", "-o judges the WINDOW's own table, not the global");
     // -q swallows the refusal, as it does at every other scope (#619).
     let quiet = apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-activity",
-        "off",
-        false,
-        false,
-        true,
-        true,
+        &mut app, "s:zero", "monitor-activity", "off", false, false, true, true,
     );
     assert_eq!(quiet, "");
 }
@@ -740,20 +480,9 @@ fn only_if_unset_at_window_scope_refuses_a_second_write_on_that_window() {
 fn an_invalid_window_value_is_refused_not_stored() {
     let mut app = two_windows();
     let reply = apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "monitor-silence",
-        "banana",
-        false,
-        false,
-        false,
-        false,
+        &mut app, "s:zero", "monitor-silence", "banana", false, false, false, false,
     );
-    assert!(
-        reply.starts_with("ERROR: "),
-        "expected a refusal, got {:?}",
-        reply
-    );
+    assert!(reply.starts_with("ERROR: "), "expected a refusal, got {:?}", reply);
     assert!(window_local_option(&app, 0, "monitor-silence").is_none());
 }
 
@@ -771,10 +500,7 @@ fn chained_window_writes_each_reach_their_own_window() {
     assert_eq!(show_w(&app, 1, "remain-on-exit"), "off");
     assert_eq!(show_w(&app, 1, "monitor-activity"), "on");
     assert_eq!(show_w(&app, 0, "monitor-activity"), "off");
-    assert!(
-        !app.remain_on_exit && !app.monitor_activity,
-        "globals untouched"
-    );
+    assert!(app.remain_on_exit == RemainOnExit::Off && !app.monitor_activity, "globals untouched");
 }
 
 // ── the options that were already per window keep working ────────────────────
@@ -797,20 +523,8 @@ fn automatic_rename_still_reports_off_for_an_explicitly_named_window() {
 fn setting_automatic_rename_on_for_a_window_clears_its_manual_rename() {
     let mut app = two_windows();
     app.windows[0].manual_rename = true;
-    apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "automatic-rename",
-        "on",
-        false,
-        false,
-        false,
-        false,
-    );
-    assert!(
-        !app.windows[0].manual_rename,
-        "the rename loop is re-armed for THIS window"
-    );
+    apply_set_window_option(&mut app, "s:zero", "automatic-rename", "on", false, false, false, false);
+    assert!(!app.windows[0].manual_rename, "the rename loop is re-armed for THIS window");
     assert!(app.windows[1].manual_rename == false);
     assert_eq!(show_w(&app, 0, "automatic-rename"), "on");
 }
@@ -820,29 +534,11 @@ fn window_size_at_window_scope_keeps_its_dedicated_field_in_step() {
     // resize-window and the layout code read Window::window_size directly, so a
     // `set -w window-size` write has to land in both places or they disagree.
     let mut app = two_windows();
-    apply_set_window_option(
-        &mut app,
-        "s:one",
-        "window-size",
-        "manual",
-        false,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:one", "window-size", "manual", false, false, false, false);
     assert_eq!(app.windows[1].window_size.as_deref(), Some("manual"));
     assert_eq!(show_w(&app, 1, "window-size"), "manual");
     assert_eq!(show_w(&app, 0, "window-size"), "latest", "sibling inherits");
-    apply_set_window_option(
-        &mut app,
-        "s:one",
-        "window-size",
-        "",
-        true,
-        false,
-        false,
-        false,
-    );
+    apply_set_window_option(&mut app, "s:one", "window-size", "", true, false, false, false);
     assert_eq!(app.windows[1].window_size, None, "-u clears the field too");
     assert_eq!(show_w(&app, 1, "window-size"), "latest");
 }
@@ -852,26 +548,12 @@ fn window_size_at_window_scope_keeps_its_dedicated_field_in_step() {
 #[test]
 fn only_catalog_window_names_are_window_scoped_writes() {
     for name in crate::server::option_catalog::WINDOW_OPTION_NAMES {
-        assert!(
-            is_window_scoped_write(name),
-            "{} is declared window scope",
-            name
-        );
+        assert!(is_window_scoped_write(name), "{} is declared window scope", name);
     }
-    for name in [
-        "status-left",
-        "prefix",
-        "escape-time",
-        "mouse",
-        "pane-border-style",
-    ] {
-        assert!(
-            !is_window_scoped_write(name),
-            "{} must stay where it was",
-            name
-        );
+    for name in ["status-left", "prefix", "escape-time", "mouse", "pane-border-style"] {
+        assert!(!is_window_scoped_write(name), "{} must stay where it was", name);
     }
-    // User options keep the one session-wide map every `@` READER uses; see the
-    // note on is_window_scoped_write.
-    assert!(!is_window_scoped_write("@mouse-force"));
+    // User options take the scope of the flags, as in tmux: `setw @k` is the
+    // window's own (#795 follow up); `#{@k}` resolves through the window.
+    assert!(is_window_scoped_write("@mouse-force"));
 }

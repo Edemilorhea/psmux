@@ -148,12 +148,17 @@ fn status_right_catalog_default_matches_runtime_default() {
 fn pane_border_indicators_is_listed_as_a_window_option_with_global_default() {
     let app = fresh_app();
     assert_eq!(
-        crate::server::options::get_window_option_value(&app, "pane-border-indicators",),
+        crate::server::options::get_window_option_value(
+            &app,
+            "pane-border-indicators",
+        ),
         "colour",
     );
-    assert!(crate::server::options::render_window_options(&app)
-        .lines()
-        .any(|line| line == "pane-border-indicators colour"),);
+    assert!(
+        crate::server::options::render_window_options(&app)
+            .lines()
+            .any(|line| line == "pane-border-indicators colour"),
+    );
 }
 
 /// The catalog is what customize-mode renders. An option missing a default there
@@ -192,6 +197,8 @@ fn window_option_listing_preserves_its_supported_surface() {
         "monitor-activity",
         "monitor-silence",
         "remain-on-exit",
+        // A window option in tmux (options-table.c:1694, #923).
+        "remain-on-exit-format",
         "window-status-format",
         "window-status-current-format",
         "window-status-separator",

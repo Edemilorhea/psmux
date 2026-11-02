@@ -58,10 +58,7 @@ fn first_and_second_f10_are_the_same_bytes() {
     let first = function_key_seq(10);
     let second = function_key_seq(10);
     assert_eq!(first.as_bytes(), b"\x1b[21~");
-    assert_eq!(
-        first, second,
-        "psmux must not encode a repeated F10 differently"
-    );
+    assert_eq!(first, second, "psmux must not encode a repeated F10 differently");
 }
 
 #[test]
@@ -70,14 +67,8 @@ fn f12_and_the_modified_f8_forms_are_pinned() {
     assert_eq!(function_key_seq(1).as_bytes(), b"\x1bOP");
     assert_eq!(function_key_seq(13), "");
     // tmux input-keys.c: modifier parameter 1 + (Shift 1 | Meta 2 | Ctrl 4).
-    assert_eq!(
-        parse_modified_special_key("M-F8").as_deref(),
-        Some("\x1b[19;3~")
-    );
-    assert_eq!(
-        parse_modified_special_key("C-M-F8").as_deref(),
-        Some("\x1b[19;7~")
-    );
+    assert_eq!(parse_modified_special_key("M-F8").as_deref(), Some("\x1b[19;3~"));
+    assert_eq!(parse_modified_special_key("C-M-F8").as_deref(), Some("\x1b[19;7~"));
 }
 
 #[test]
@@ -98,9 +89,7 @@ fn far_with_its_mouse_off_still_gets_ctrl_digit_as_a_record() {
     );
     assert!(mode_reads_key_records(YAZI));
     // The mouse gate this path used to share cannot see it, which is the bug.
-    assert!(!crate::window_ops::mode_is_deliberate_record_reader(
-        FAR_NO_MOUSE
-    ));
+    assert!(!crate::window_ops::mode_is_deliberate_record_reader(FAR_NO_MOUSE));
 }
 
 #[test]

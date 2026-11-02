@@ -1,4 +1,4 @@
-﻿# psmux Comprehensive Test Runner
+# psmux Comprehensive Test Runner
 # Runs ALL test suites sequentially with proper cleanup, captures results,
 # and produces a full report including performance metrics.
 #
@@ -338,6 +338,36 @@ function Test-UiAccess {
         $script:UiAccessState = $r
     }
     return $r
+}
+
+# ── Antivirus: harness binaries quarantined while a suite runs ───────────────
+#
+# Sweep 2026-10-01_01-53-14: Defender cloud protection issued a FastPath
+# verdict (Trojan:Win32/Bearfoos.A!ml) for three freshly compiled copies of
+# tests\injector.cs and quarantined each in the middle of its suite (588, 596,
+# 612). The suites read the untouched panes as psmux regressions, and the
+# -Only rerun passed because the verdict had moved on. Every Defender
+# detection (event 1116) inside a suite's window is now written to
+# av_detections.log and returned as "<threat> <file>" for the result line.
+$script:AvLog = Join-Path $script:RunDir "av_detections.log"
+function Get-AvDetections {
+    param([datetime]$Since, [string]$Suite)
+    $out = @()
+    try {
+        $ev = Get-WinEvent -ErrorAction Stop -FilterHashtable @{
+            LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1116; StartTime = $Since }
+    } catch { return @() }   # none found, or the log is not readable here
+    foreach ($e in ($ev | Sort-Object TimeCreated)) {
+        $name = ([regex]'Name:\s*(\S+)').Match($e.Message).Groups[1].Value
+        $path = ([regex]'(?m)^\s*Path:\s*(?:file:_)?(.+?)\s*$').Match($e.Message).Groups[1].Value
+        if (-not $path) { $path = '?' }
+        $line = "[{0}] {1}: {2} {3}" -f $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'), $Suite, $name, $path
+        try { [System.IO.File]::AppendAllText($script:AvLog, "$line`r`n") } catch { }
+        $out += ("{0} {1}" -f $name, (Split-Path $path -Leaf))
+    }
+    $out = @($out | Select-Object -Unique)
+    if ($out.Count) { $null = Write-Log "AV-DETECTION $Suite $($out -join ', ') (a harness file was quarantined; this suite's verdict is not about psmux)" }
+    return $out
 }
 
 # ── Desktop hygiene: console windows a suite leaves behind ───────────────────
@@ -743,7 +773,7 @@ function Invoke-LeftoverAudit {
 function Get-SuiteTimeout {
     param([string]$Name)
     # Perf/stress/latency suites legitimately run long; everything else gets the default.
-    if ($Name -match 'perf|stress|latency|benchmark|extreme|battle|install_speed|e2e|sustained|exhaustive|nsis|installer|realistic_typing|robust_|win32_tui_flag_parity|issue615_wsl_pane_path|issue684_paste_route|issue647_git_commit_in_version|issue693_targets') { return $LongTimeoutSec }
+    if ($Name -match 'perf|stress|latency|benchmark|extreme|battle|install_speed|e2e|sustained|exhaustive|nsis|installer|realistic_typing|robust_|win32_tui_flag_parity|issue615_wsl_pane_path|issue684_paste_route|issue647_git_commit_in_version|issue693_targets|stalled_server_target_routing|issue835_status_tab_click_drift|issue943_failing_kinds_tcp') { return $LongTimeoutSec }
     return $DefaultTimeoutSec
 }
 
@@ -764,7 +794,17 @@ if (-not $PSMUX) { $PSMUX = (Resolve-Path "$PSScriptRoot\..\target\debug\psmux.e
 if (-not $PSMUX) { $PSMUX = (Get-Command psmux -ErrorAction SilentlyContinue).Source }
 if (-not $PSMUX) { Write-Error "psmux binary not found"; exit 1 }
 
+# Every suite that calls bare `psmux` resolves it through PATH, which on the
+# owner's box finds the INSTALLED copy in ~\.cargo\bin first.  Put the binary
+# this run announces in front, so each suite tests that build: a run from a
+# worktree otherwise mixed its own build with whatever was installed (the
+# -Only runs of 2026-10-02 drove test_tui_exit_cleanup with the installed
+# psmux, whose pane shells then ignored PSMUX_PSREADLINE_HISTORY below).
+$env:PATH = (Split-Path $PSMUX) + ';' + $env:PATH
+$resolved = (Get-Command psmux -ErrorAction SilentlyContinue).Source
+
 Write-Log "Binary: $PSMUX"
+Write-Log "PATH resolves psmux to: $resolved"
 Write-Log "Params: SkipPerf=$SkipPerf IncludeWSL=$IncludeWSL IncludeInteractive=$IncludeInteractive DefaultTimeoutSec=$DefaultTimeoutSec LongTimeoutSec=$LongTimeoutSec Only='$Only' Resume=$Resume"
 
 Write-Host "Binary: $PSMUX" -ForegroundColor Cyan
@@ -867,6 +907,43 @@ if ($script:AuditProtectHwnd.Count -gt 0) {
 # SKIP when a human runs it by hand, so running it standalone never strands a
 # window on the desktop.
 $env:PSMUX_TEST_RUNNER = '1'
+
+# Every pane shell a suite starts loads PSReadLine, and by default PSReadLine
+# reads and writes the owner's ConsoleHost_history.txt: every line a suite types
+# landed in the owner's real history, and an Up arrow (or a stray ESC [ A) then
+# Enter in a test pane would recall and RUN whatever the owner typed last.
+# psmux honours PSMUX_PSREADLINE_HISTORY in its pane init, so the run gets a
+# throwaway history file of its own.
+$env:PSMUX_PSREADLINE_HISTORY = Join-Path $script:RunDir "psreadline_history.txt"
+
+# Discussion #748: a suite that starts a server without -f loads the machine's
+# own config (~/.psmux.conf, ~/.psmuxrc, ~/.tmux.conf or ~/.config/psmux/psmux.conf),
+# so `set -g base-index 1` on the machine made every suite that targets `:0`
+# fail. The sweep must run on the defaults, but it must NOT get there by
+# exporting PSMUX_CONFIG_FILE: a client with a custom config never claims a
+# warm standby (src/main.rs, has_custom_config), so every suite would quietly
+# test the cold path instead of the one users run. Sweep 2026-10-07_01-38-07
+# did exactly that: test_pane_startup_perf measured new-session at 879 ms with
+# a standby armed, and test_kill_server_reaps_warm saw its session cold spawned.
+# So the variable is cleared. ~/.psmux.conf and ~/.psmuxrc are the runner's to
+# remove (Clean-Server does it before every suite, since suites write them);
+# the other two are the developer's, and either one stops the run before
+# anything starts rather than being deleted.
+if ($env:PSMUX_CONFIG_FILE) {
+    Write-Log "PSMUX_CONFIG_FILE was $env:PSMUX_CONFIG_FILE in the launching shell; cleared so suites run on the defaults and the warm path"
+    Remove-Item Env:PSMUX_CONFIG_FILE -ErrorAction SilentlyContinue
+}
+$script:DefaultConfigs = @(
+    "$env:USERPROFILE\.tmux.conf", "$env:USERPROFILE\.config\psmux\psmux.conf"
+) | Where-Object { Test-Path -LiteralPath $_ }
+if ($script:DefaultConfigs) {
+    Write-Host "This machine has a psmux config at a default path, which every suite would inherit:" -ForegroundColor Red
+    $script:DefaultConfigs | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+    Write-Host "Move it aside for the sweep (discussion #748), then start the run again." -ForegroundColor Red
+    Write-Log "ABORT: default path config present: $($script:DefaultConfigs -join ', ')"
+    exit 2
+}
+$script:RunStartedAt = Get-Date
 
 $script:CurrentSuiteFile = Join-Path $script:RunDir "current_suite.txt"
 [System.IO.File]::WriteAllText($script:CurrentSuiteFile, '<starting>')
@@ -1010,15 +1087,132 @@ function Show-ProgressDashboard {
     }
 }
 
+# ── Orphaned pane trees ───────────────────────────────────────────────────────
+# A pane shell is a pwsh/powershell whose command line carries psmux's pane init
+# ("PredictionSource None").  An ORPHAN is one whose parent (its server) is gone:
+# the parent pid is not running, or it now belongs to a process created later
+# (pid reuse).  Its tree is every descendant by PID, each link checked by
+# creation time (parent created no later than child), so the walk never wanders
+# into an unrelated process that inherited a recycled pid.
+#
+# Never reaped, only logged as KEPT: a tree containing a psmux/tmux/pmux server
+# (a detached server started from a pane is a daemon by design), Windows
+# Terminal, Claude Code, an editor host, or any process of this runner's own
+# ancestry.  Everything is by PID with the start time re-checked at kill time.
+$script:OrphanKeepNames = '^(psmux|tmux|pmux|WindowsTerminal|OpenConsole|claude|node|Code|wezterm-gui|alacritty)\.exe$'
+
+# The three image names a psmux server can run under: the crate builds psmux,
+# pmux and tmux, and a server is spawned from `std::env::current_exe()`, so a
+# suite that calls bare `tmux` or `pmux` leaves a server and a warm standby of
+# that name. psmux itself counts all three (src/session.rs
+# `PSMUX_SERVER_IMAGE_NAMES`), and so does the orphan reaper above, but
+# Clean-Server asked for `psmux` alone: a lone tmux.exe standby made its guard
+# false, so the whole teardown, the graceful kill-server included, was skipped.
+$script:PsmuxServerNames = @('psmux', 'pmux', 'tmux')
+
+function Get-PsmuxServerProcess {
+    Get-Process -Name $script:PsmuxServerNames -ErrorAction SilentlyContinue
+}
+
+function Get-ProcSnapshot {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $byId = @{}; $kids = @{}
+    foreach ($p in $all) {
+        $byId[[int]$p.ProcessId] = $p
+        $pp = [int]$p.ParentProcessId
+        if (-not $kids.ContainsKey($pp)) { $kids[$pp] = New-Object System.Collections.Generic.List[object] }
+        $kids[$pp].Add($p)
+    }
+    $protect = @{}
+    $id = $PID
+    while ($byId.ContainsKey($id) -and -not $protect.ContainsKey($id)) {
+        $protect[$id] = $true
+        $par = [int]$byId[$id].ParentProcessId
+        if (-not $byId.ContainsKey($par) -or $byId[$par].CreationDate -gt $byId[$id].CreationDate) { break }
+        $id = $par
+    }
+    [pscustomobject]@{ All = $all; ById = $byId; Kids = $kids; Protect = $protect }
+}
+
+function New-ProcRec($p) {
+    [pscustomobject]@{ Pid = [int]$p.ProcessId; Name = $p.Name; Start = $p.CreationDate; ParentPid = [int]$p.ParentProcessId }
+}
+
+# The root and every descendant, as records.  Returns $null when the tree holds
+# a process that must never be touched (see OrphanKeepNames) or one of the
+# runner's own ancestry.
+function Get-ProcTreeRecs($snap, [int]$root) {
+    $r = $snap.ById[$root]; if (-not $r) { return @() }
+    $out = New-Object System.Collections.Generic.List[object]
+    $q = [System.Collections.Queue]::new(); $q.Enqueue($r)
+    while ($q.Count) {
+        $p = $q.Dequeue()
+        if ($snap.Protect.ContainsKey([int]$p.ProcessId) -or $p.Name -match $script:OrphanKeepNames) { return $null }
+        $out.Add((New-ProcRec $p))
+        if ($snap.Kids.ContainsKey([int]$p.ProcessId)) {
+            foreach ($c in $snap.Kids[[int]$p.ProcessId]) {
+                if ([int]$c.ProcessId -ne [int]$p.ProcessId -and $c.CreationDate -ge $p.CreationDate) { $q.Enqueue($c) }
+            }
+        }
+    }
+    , $out.ToArray()
+}
+
+function Get-OrphanPaneTrees {
+    param([datetime]$Since = [datetime]::MinValue)
+    $snap = Get-ProcSnapshot
+    $res = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $snap.All) {
+        if ($p.Name -notmatch '^(pwsh|powershell)\.exe$') { continue }
+        if (-not $p.CommandLine -or $p.CommandLine -notmatch 'PredictionSource None') { continue }
+        if ($p.CreationDate -lt $Since) { continue }
+        $par = $snap.ById[[int]$p.ParentProcessId]
+        if ($par -and $par.CreationDate -le $p.CreationDate) { continue }   # parent alive: not an orphan
+        $tree = Get-ProcTreeRecs $snap ([int]$p.ProcessId)
+        $res.Add([pscustomobject]@{ Shell = (New-ProcRec $p); Tree = $tree; Keep = ($null -eq $tree) })
+    }
+    $res.ToArray()
+}
+
+function Stop-ProcRecs($recs) {
+    $n = 0
+    foreach ($r in $recs) {
+        $g = Get-Process -Id $r.Pid -ErrorAction SilentlyContinue
+        if (-not $g) { continue }
+        $same = $false; try { $same = [Math]::Abs(($g.StartTime - $r.Start).TotalSeconds) -lt 2 } catch { }
+        if (-not $same) { continue }   # the pid was reused: never touch the newcomer
+        Stop-Process -Id $r.Pid -Force -ErrorAction SilentlyContinue; $n++
+    }
+    $n
+}
+
+# Log and reap orphaned pane trees.  $Since limits it to processes created at or
+# after that time (the per suite sweep uses the run start; the pre sweep audit
+# uses no limit).  PSMUX_RUN_KEEP_ORPHANS=1 logs without reaping.
+function Invoke-OrphanPaneReap {
+    param([string]$Phase, [datetime]$Since = [datetime]::MinValue)
+    $orph = @(Get-OrphanPaneTrees -Since $Since)
+    if (-not $orph.Count) { return 0 }
+    $reaped = 0
+    foreach ($o in $orph) {
+        $desc = if ($o.Keep) { "KEPT (tree holds a server, terminal, agent or runner process)" } else { ($o.Tree | ForEach-Object { "{0}:{1}" -f $_.Name, $_.Pid }) -join ' ' }
+        $line = "ORPHAN-PANE {0} shell pid={1} started={2} parent={3}(dead) tree: {4}" -f $Phase, $o.Shell.Pid, $o.Shell.Start.ToString('MM-dd HH:mm:ss'), $o.Shell.ParentPid, $desc
+        Write-Log $line; Write-KillNote $line
+        if (-not $o.Keep -and $env:PSMUX_RUN_KEEP_ORPHANS -ne '1') { $reaped += Stop-ProcRecs $o.Tree }
+    }
+    Write-KillNote ("ORPHAN-PANE {0} found {1} orphaned pane tree(s), stopped {2} process(es) by pid" -f $Phase, $orph.Count, $reaped)
+    $reaped
+}
+
 function Clean-Server {
     # If no psmux processes exist there is nothing to tear down; just clear files.
-    $alive = @(Get-Process psmux -ErrorAction SilentlyContinue)
+    $alive = @(Get-PsmuxServerProcess)
     if ($alive.Count -gt 0) {
-        # Image name kills, and only ever of psmux. Recorded so the ledger shows
-        # what the runner was doing in the seconds around a disappearance: run
-        # 2026-09-20_00-19-17 died inside this very function, between "Queuing
-        # test_newsession_flags" and "START test_newsession_flags".
-        Write-KillNote ("CLEAN-SERVER killing {0} psmux process(es) by image name: {1}" -f $alive.Count, (($alive | ForEach-Object { $_.Id }) -join ','))
+        # Image name kills, and only ever of a psmux server image. Recorded so
+        # the ledger shows what the runner was doing in the seconds around a
+        # disappearance: run 2026-09-20_00-19-17 died inside this very function,
+        # between "Queuing test_newsession_flags" and "START test_newsession_flags".
+        Write-KillNote ("CLEAN-SERVER killing {0} psmux process(es) by image name: {1}" -f $alive.Count, (($alive | ForEach-Object { "{0}:{1}" -f $_.ProcessName, $_.Id }) -join ','))
         # Gracefully ask all servers to exit, but BOUNDED: a wedged server must not
         # hang the runner (the old unbounded `& $PSMUX kill-server` could block forever).
         try {
@@ -1033,29 +1227,40 @@ function Clean-Server {
         # Record the children of every surviving server BY PID before the kill,
         # and stop them afterwards. Only direct children of a psmux server, and
         # only pwsh/cmd/conhost images, so nothing unrelated is ever touched.
+        # The DESCENDANTS of each pane shell are recorded too (sweep 2026-10-02
+        # ended with pwsh -> htop -> pstop trees whose pstop each burned half a
+        # core), each link checked by creation time.  A tree that holds a
+        # psmux server, a terminal or an agent process is left alone.
         $orphanCandidates = @()
-        foreach ($srv in @(Get-Process psmux -ErrorAction SilentlyContinue)) {
-            try {
-                $orphanCandidates += @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($srv.Id)" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -match '^(pwsh|powershell|cmd|conhost)\.exe$' } |
-                    ForEach-Object { $_.ProcessId })
-            } catch {}
+        $treeRecs = @()
+        $snap = Get-ProcSnapshot
+        foreach ($srv in @(Get-PsmuxServerProcess)) {
+            $srvP = $snap.ById[$srv.Id]
+            if (-not $srvP -or -not $snap.Kids.ContainsKey($srv.Id)) { continue }
+            foreach ($c in $snap.Kids[$srv.Id]) {
+                if ($c.Name -notmatch '^(pwsh|powershell|cmd|conhost)\.exe$') { continue }
+                if ($c.CreationDate -lt $srvP.CreationDate) { continue }
+                $orphanCandidates += [int]$c.ProcessId
+                $t = Get-ProcTreeRecs $snap ([int]$c.ProcessId)
+                if ($null -ne $t) { $treeRecs += $t }
+            }
         }
         # Force-kill any lingering processes, then poll (up to 3s) instead of fixed sleeps
-        Get-Process psmux -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-PsmuxServerProcess | Stop-Process -Force -ErrorAction SilentlyContinue
         foreach ($childPid in $orphanCandidates) {
             $c = Get-Process -Id $childPid -ErrorAction SilentlyContinue
             if ($c -and $c.ProcessName -match '^(pwsh|powershell|cmd|conhost)$') {
                 Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue
             }
         }
-        if ($orphanCandidates.Count -gt 0) { Write-KillNote ("CLEAN-SERVER reaped {0} pane shell(s) of the killed server(s) by pid: {1}" -f $orphanCandidates.Count, ($orphanCandidates -join ',')) }
+        $stoppedTree = Stop-ProcRecs $treeRecs
+        if ($orphanCandidates.Count -gt 0) { Write-KillNote ("CLEAN-SERVER reaped {0} pane shell(s) of the killed server(s) by pid: {1}; {2} process(es) of their trees were still alive and stopped: {3}" -f $orphanCandidates.Count, ($orphanCandidates -join ','), $stoppedTree, (($treeRecs | Where-Object { $orphanCandidates -notcontains $_.Pid } | ForEach-Object { "{0}:{1}" -f $_.Name, $_.Pid }) -join ',')) }
         $deadline = [DateTime]::Now.AddSeconds(3)
         while ([DateTime]::Now -lt $deadline) {
-            if (-not (Get-Process psmux -ErrorAction SilentlyContinue)) { break }
+            if (@(Get-PsmuxServerProcess).Count -eq 0) { break }
             Start-Sleep -Milliseconds 150
         }
-        Get-Process psmux -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-PsmuxServerProcess | Stop-Process -Force -ErrorAction SilentlyContinue
         # Brief settle so the OS releases TCP ports/file handles of killed servers
         Start-Sleep -Milliseconds 500
     }
@@ -1066,6 +1271,13 @@ function Clean-Server {
     Remove-Item "$env:USERPROFILE\.psmux.conf" -Force -ErrorAction SilentlyContinue
     Remove-Item "$env:USERPROFILE\.psmuxrc" -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $script:RunDir "ks_*.tmp") -Force -ErrorAction SilentlyContinue
+    # The reap above only sees the panes of servers still ALIVE when it runs.
+    # A pane whose server had already died (killed by the suite itself by pid,
+    # crashed, or ended in a namespace the by-name kill raced) was invisible to
+    # it: sweep 2026-10-02 ended with 51 idle pane shells nobody reaped.  So
+    # every orphaned pane tree created since this run started is reaped here,
+    # whether or not a psmux process was alive.
+    if ($script:RunStartedAt) { [void](Invoke-OrphanPaneReap -Phase "before-suite" -Since $script:RunStartedAt) }
 }
 
 function Run-TestFile {
@@ -1281,6 +1493,26 @@ function Run-TestFile {
         $uiAfter = Test-UiAccess "after $baseName"
         $uiNote = ''
         if ($uiBefore -or $uiAfter) { $uiNote = "  UI-ACCESS-DENIED(" + $(if ($uiBefore) { "before" } else { "after" }) + ")" }
+        # Same idea for antivirus: a harness exe quarantined mid suite (sweep
+        # 2026-10-01_01-53-14, three injectors) is stamped on the result line.
+        $avHits = @(Get-AvDetections -Since $auditStart -Suite $baseName)
+        if ($avHits.Count) { $uiNote += "  AV-QUARANTINED(" + ($avHits -join ', ') + ")" }
+
+        # Storage Sense (StorSvc) deletes empty directories (and stale files) in %TEMP%
+        # when the disk runs low, on its own schedule (about every 6 h 10 min on
+        # the dev box). In sweep 2026-10-01_01-53-14 it ran at 06:15:28, in the
+        # middle of test_issue600_bash_rehome, and took that suite's fixture
+        # directories, which read as three product failures. Stamp any run that
+        # overlaps a suite, so a fixture that vanished is never read as psmux.
+        try {
+            $suiteStart = (Get-Date).Add(-$sw.Elapsed).AddSeconds(-1)
+            $ss = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Storsvc/Diagnostic'; Id = 1003; StartTime = $suiteStart } -ErrorAction Stop)
+            if ($ss.Count -gt 0) {
+                $when = ($ss | ForEach-Object { $_.TimeCreated.ToString('HH:mm:ss.fff') }) -join ','
+                $uiNote += "  STORAGE-SENSE-RAN($when)"
+                [System.IO.File]::AppendAllText($suiteLog, "`r`n[RUNNER] Storage Sense (Storsvc event 1003) ran at $when while this suite ran; it deletes unheld files under %TEMP%, so a missing fixture here is external.`r`n")
+            }
+        } catch { }
 
         Write-Log ("{0,-7} {1,-45} {2}P/{3}F  exit={4}  {5}s{6}{7}" -f $status, $baseName, $passCount, $failCount, $exitCode, [math]::Round($sw.Elapsed.TotalSeconds,1), $(if ($leftovers -gt 0) { "  LEFTOVERS=$leftovers" } else { '' }), $uiNote)
 
@@ -1335,6 +1567,20 @@ Write-Host "  Categories: " -ForegroundColor DarkGray -NoNewline
 $catNames = ($catGroups.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "{0}({1})" -f $_.Key,$_.Value })
 Write-Host ($catNames -join "  ") -ForegroundColor DarkGray
 Write-Host ""
+
+# ── Pre sweep audit: orphaned pane trees left by EARLIER runs ──
+# Sweep 2026-10-02 failed five perf gates because 48 pstop processes left by
+# earlier standalone runs were spinning.  Before the first suite, every orphaned
+# pane tree on the machine (any age) is logged, and reaped by PID unless it holds
+# a server, a terminal, an agent or this runner (see Get-ProcTreeRecs).
+$preOrphans = @(Get-OrphanPaneTrees)
+if ($preOrphans.Count) {
+    Write-Host ("  Pre sweep audit: {0} orphaned pane tree(s) from earlier runs" -f $preOrphans.Count) -ForegroundColor Yellow
+    $preReaped = Invoke-OrphanPaneReap -Phase "pre-sweep"
+    Write-Log ("PRE-SWEEP orphaned pane trees: {0}, processes stopped: {1}" -f $preOrphans.Count, $preReaped)
+} else {
+    Write-Log "PRE-SWEEP orphaned pane trees: 0"
+}
 
 # ── Run each test ──
 $suiteIndex = 0

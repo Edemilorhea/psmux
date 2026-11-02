@@ -33,11 +33,7 @@ use crate::types::Window;
 
 fn make_window(name: &str) -> Window {
     Window {
-        root: Node::Split {
-            kind: LayoutKind::Horizontal,
-            sizes: vec![],
-            children: vec![],
-        },
+        root: Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] },
         active_path: vec![],
         name: name.to_string(),
         id: 0,
@@ -88,10 +84,7 @@ fn claim_line_carries_the_window_name_alongside_cwd_priority_and_env() {
         crate::util::quote_arg("my window"),
     );
     let parsed = wire(&line);
-    assert_eq!(
-        parsed.positionals,
-        vec!["my session", "C:\\Users\\My Name\\Documents"]
-    );
+    assert_eq!(parsed.positionals, vec!["my session", "C:\\Users\\My Name\\Documents"]);
     assert_eq!(parsed.priority.as_deref(), Some("normal"));
     assert_eq!(parsed.env_file.as_deref(), Some("C:\\tmp\\env file.txt"));
     assert_eq!(parsed.window_name.as_deref(), Some("my window"));

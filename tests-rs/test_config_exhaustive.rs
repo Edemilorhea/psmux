@@ -38,8 +38,10 @@ fn mock_app() -> AppState {
 
 #[test]
 fn default_escape_time() {
+    // tmux 3.5+ default; 500 (tmux 3.4) until the #841 follow up.
     let app = mock_app();
-    assert_eq!(app.escape_time_ms, 500);
+    assert_eq!(app.escape_time_ms, crate::types::DEFAULT_ESCAPE_TIME_MS);
+    assert_eq!(app.escape_time_ms, 10);
 }
 
 #[test]
@@ -153,7 +155,8 @@ fn default_mode_keys() {
 #[test]
 fn default_word_separators() {
     let app = mock_app();
-    assert_eq!(app.word_separators, " -_@");
+    // tmux's default (options-table.c): ASCII punctuation minus the underscore.
+    assert_eq!(app.word_separators, "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~");
 }
 
 #[test]
@@ -189,7 +192,7 @@ fn default_visual_activity() {
 #[test]
 fn default_remain_on_exit() {
     let app = mock_app();
-    assert!(!app.remain_on_exit);
+    assert_eq!(app.remain_on_exit, crate::types::RemainOnExit::Off);
 }
 
 #[test]
@@ -375,13 +378,13 @@ fn default_status_right_style() {
 #[test]
 fn default_main_pane_width() {
     let app = mock_app();
-    assert_eq!(app.main_pane_width, 0);
+    assert_eq!(app.main_pane_width, "80", "tmux options-table.c default");
 }
 
 #[test]
 fn default_main_pane_height() {
     let app = mock_app();
-    assert_eq!(app.main_pane_height, 0);
+    assert_eq!(app.main_pane_height, "24", "tmux options-table.c default");
 }
 
 #[test]
@@ -405,7 +408,9 @@ fn default_copy_command() {
 #[test]
 fn default_set_clipboard() {
     let app = mock_app();
-    assert_eq!(app.set_clipboard, "on");
+    // tmux's default (options-table.c, default_num = 1): the outer terminal's
+    // clipboard is set, and an application's OSC 52 does not make a buffer.
+    assert_eq!(app.set_clipboard, "external");
 }
 
 #[test]
@@ -731,7 +736,7 @@ fn config_file_visual_activity_on() {
 fn config_file_remain_on_exit_on() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g remain-on-exit on\n");
-    assert!(app.remain_on_exit);
+    assert_eq!(app.remain_on_exit, crate::types::RemainOnExit::On);
 }
 
 #[test]
@@ -935,14 +940,14 @@ fn config_file_mode_style() {
 fn config_file_main_pane_width() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g main-pane-width 80\n");
-    assert_eq!(app.main_pane_width, 80);
+    assert_eq!(app.main_pane_width, "80");
 }
 
 #[test]
 fn config_file_main_pane_height() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g main-pane-height 40\n");
-    assert_eq!(app.main_pane_height, 40);
+    assert_eq!(app.main_pane_height, "40");
 }
 
 #[test]
@@ -1084,22 +1089,23 @@ fn config_file_terminal_overrides_accepted() {
 fn config_file_command_alias() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g command-alias split-pane=split-window\n");
-    assert_eq!(app.command_aliases.get("split-pane").unwrap(), "split-window");
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("split-pane").as_deref(), Some("split-window"));
 }
 
 #[test]
 fn config_file_status_format_indexed() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g status-format[0] 'line zero'\n");
-    assert_eq!(app.status_format[0], "line zero");
+    assert_eq!(app.status_format.get_index(0), Some("line zero"));
 }
 
 #[test]
 fn config_file_status_format_indexed_1() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g status-format[1] 'line one'\n");
-    assert!(app.status_format.len() >= 2);
-    assert_eq!(app.status_format[1], "line one");
+    // Only [1] exists, as in tmux; no empty [0] is padded in below it (#947).
+    assert_eq!(app.status_format.get_index(0), None);
+    assert_eq!(app.status_format.get_index(1), Some("line one"));
 }
 
 #[test]
@@ -1298,13 +1304,13 @@ fn config_flag_u_unset_numeric_option() {
     // -u RESTORES THE TABLE DEFAULT (#619). This used to assert 100, pinning
     // the defect: the config parser applied an EMPTY value on -u, `"".parse()`
     // failed, and the number the user had set simply stayed. The same
-    // `set -gu escape-time` on the CLI route restored 500, so the two routes
+    // `set -gu escape-time` on the CLI route restored the default, so the two routes
     // disagreed about what an unset even means. tmux runs every unset through
     // options_remove_or_default (options.c), which writes the options-table
     // default at a global scope.
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g escape-time 100\nset -gu escape-time\n");
-    assert_eq!(app.escape_time_ms, 500);
+    assert_eq!(app.escape_time_ms, crate::types::DEFAULT_ESCAPE_TIME_MS);
 }
 
 #[test]
@@ -1345,11 +1351,12 @@ fn config_flag_a_append_user_option() {
 
 #[test]
 fn config_flag_q_quiet() {
-    // -q should silently accept unknown options
+    // -q silences an unknown option the way tmux's -q does: no warning, and,
+    // as in tmux, nothing is stored (#846).
     let mut app = mock_app();
     parse_config_content(&mut app, "set -gq nonexistent-unknown value\n");
-    // No crash, option stored in user_options because it has hyphens
-    assert!(app.user_options.contains_key("nonexistent-unknown"));
+    assert!(!app.user_options.contains_key("nonexistent-unknown"));
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
 }
 
 #[test]
@@ -1543,14 +1550,14 @@ fn cli_set_status_justify() {
 fn cli_set_main_pane_width() {
     let mut app = mock_app();
     execute_command_string(&mut app, "set-option -g main-pane-width 60").unwrap();
-    assert_eq!(app.main_pane_width, 60);
+    assert_eq!(app.main_pane_width, "60");
 }
 
 #[test]
 fn cli_set_main_pane_height() {
     let mut app = mock_app();
     execute_command_string(&mut app, "set-option -g main-pane-height 30").unwrap();
-    assert_eq!(app.main_pane_height, 30);
+    assert_eq!(app.main_pane_height, "30");
 }
 
 #[test]
@@ -1585,7 +1592,7 @@ fn cli_set_allow_passthrough() {
 fn cli_set_command_alias() {
     let mut app = mock_app();
     execute_command_string(&mut app, "set-option -g command-alias sp=split-window").unwrap();
-    assert_eq!(app.command_aliases.get("sp").unwrap(), "split-window");
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("sp").as_deref(), Some("split-window"));
 }
 
 #[test]
@@ -1807,7 +1814,7 @@ fn config_nested_if_outer_false() {
     let mut app = mock_app();
     parse_config_content(&mut app, "%if \"0\"\n%if \"1\"\nset -g escape-time 999\n%endif\n%endif\n");
     // Should remain default because outer %if is false
-    assert_eq!(app.escape_time_ms, 500);
+    assert_eq!(app.escape_time_ms, crate::types::DEFAULT_ESCAPE_TIME_MS);
 }
 
 #[test]
@@ -1847,7 +1854,11 @@ fn config_hidden_basic() {
 fn config_hidden_in_environment() {
     let mut app = mock_app();
     parse_config_content(&mut app, "%hidden THEME=dark\n");
-    assert_eq!(app.environment.get("THEME").unwrap(), "dark");
+    // tmux keeps %hidden in the global environment as a hidden entry: not
+    // in the session map, never passed to a child (#775).
+    assert_eq!(app.env_scopes.global_hidden.get("THEME").unwrap(), "dark");
+    assert!(!app.environment.contains_key("THEME"));
+    assert_eq!(app.env_scopes.child_removals(&app.environment), vec!["THEME".to_string()]);
 }
 
 #[test]
@@ -1878,20 +1889,21 @@ fn config_hidden_inside_if_false() {
     let mut app = mock_app();
     parse_config_content(&mut app, "%if \"0\"\n%hidden NOPE=yes\n%endif\n");
     assert!(!app.environment.contains_key("NOPE"));
+    assert!(app.env_scopes.hidden_value("NOPE").is_none());
 }
 
 #[test]
 fn config_hidden_inside_if_true() {
     let mut app = mock_app();
     parse_config_content(&mut app, "%if \"1\"\n%hidden YES=yep\n%endif\n");
-    assert_eq!(app.environment.get("YES").unwrap(), "yep");
+    assert_eq!(app.env_scopes.hidden_value("YES").as_deref(), Some("yep"));
 }
 
 #[test]
 fn config_hidden_quoted_value() {
     let mut app = mock_app();
     parse_config_content(&mut app, "%hidden GREETING=\"hello world\"\n");
-    assert_eq!(app.environment.get("GREETING").unwrap(), "hello world");
+    assert_eq!(app.env_scopes.hidden_value("GREETING").as_deref(), Some("hello world"));
 }
 
 // --- UTF-8 BOM handling ---
@@ -2066,9 +2078,25 @@ fn config_setenv_alias() {
 
 #[test]
 fn config_set_environment_with_flags() {
+    let _g = env_lock();
     let mut app = mock_app();
-    parse_config_content(&mut app, "set-environment -g GLOBAL_VAR gval\n");
-    assert_eq!(app.environment.get("GLOBAL_VAR").unwrap(), "gval");
+    parse_config_content(&mut app, "set-environment -g PSMUX_T775_CFG_GLOBAL gval\n");
+    // -g is the global environment (this server's process environment, what
+    // every child inherits), not the session map (#775).
+    assert!(!app.environment.contains_key("PSMUX_T775_CFG_GLOBAL"));
+    assert_eq!(std::env::var("PSMUX_T775_CFG_GLOBAL").as_deref(), Ok("gval"));
+    let shown = crate::environ::show(&app.environment, &app.env_scopes,
+        &crate::environ::parse_show_environment(&["-g", "PSMUX_T775_CFG_GLOBAL"]).unwrap()).unwrap();
+    assert_eq!(shown, "PSMUX_T775_CFG_GLOBAL=gval\n");
+    // -r in a config is a removal marker, -u drops it.
+    parse_config_content(&mut app, "set-environment -g -r PSMUX_T775_CFG_GLOBAL\n");
+    assert!(std::env::var("PSMUX_T775_CFG_GLOBAL").is_err());
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+    parse_config_content(&mut app, "set-environment -gu PSMUX_T775_CFG_GLOBAL\n");
+    // Unquoted multi word values keep working from a config.
+    parse_config_content(&mut app, "set-environment PSMUX_T775_CFG_WORDS hello big world\n");
+    assert_eq!(app.environment.get("PSMUX_T775_CFG_WORDS").unwrap(), "hello big world");
+    parse_config_content(&mut app, "set-environment -u PSMUX_T775_CFG_WORDS\n");
 }
 
 // --- source-file via config file ---
@@ -2157,8 +2185,8 @@ bind-key -r Down select-pane -D
 "#;
     parse_config_content(&mut app, config);
     assert!(app.mouse_enabled);
-    assert_eq!(app.prefix_key.0, crossterm::event::KeyCode::Char('a'));
-    assert!(app.prefix_key.1.contains(crossterm::event::KeyModifiers::CONTROL));
+    assert_eq!(app.prefix_key.unwrap().0, crossterm::event::KeyCode::Char('a'));
+    assert!(app.prefix_key.unwrap().1.contains(crossterm::event::KeyModifiers::CONTROL));
     let prefix = app.key_tables.get("prefix").unwrap();
     assert!(prefix.iter().any(|b| b.key.0 == crossterm::event::KeyCode::Char('|')));
     assert!(prefix.iter().any(|b| b.key.0 == crossterm::event::KeyCode::Char('-')));
@@ -2270,7 +2298,7 @@ fn config_invalid_numeric_ignored() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g escape-time notanumber\n");
     // Should remain default
-    assert_eq!(app.escape_time_ms, 500);
+    assert_eq!(app.escape_time_ms, crate::types::DEFAULT_ESCAPE_TIME_MS);
 }
 
 #[test]
@@ -2329,8 +2357,8 @@ fn config_unquoted_value() {
 fn config_prefix_c_a() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g prefix C-a\n");
-    assert_eq!(app.prefix_key.0, crossterm::event::KeyCode::Char('a'));
-    assert!(app.prefix_key.1.contains(crossterm::event::KeyModifiers::CONTROL));
+    assert_eq!(app.prefix_key.unwrap().0, crossterm::event::KeyCode::Char('a'));
+    assert!(app.prefix_key.unwrap().1.contains(crossterm::event::KeyModifiers::CONTROL));
 }
 
 #[test]
@@ -2354,16 +2382,23 @@ fn config_prefix2_none() {
 fn config_status_format_0_and_1() {
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g status-format[0] 'zero'\nset -g status-format[1] 'one'\n");
-    assert_eq!(app.status_format[0], "zero");
-    assert_eq!(app.status_format[1], "one");
+    assert_eq!(app.status_format.get_index(0), Some("zero"));
+    assert_eq!(app.status_format.get_index(1), Some("one"));
 }
 
 #[test]
 fn config_multiple_command_aliases() {
+    // command-alias is an array: a plain `set` replaces it, as in tmux, so
+    // several aliases take `-a` or an index each.
     let mut app = mock_app();
     parse_config_content(&mut app, "set -g command-alias sp=split-window\nset -g command-alias nw=new-window\n");
-    assert_eq!(app.command_aliases["sp"], "split-window");
-    assert_eq!(app.command_aliases["nw"], "new-window");
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("sp"), None);
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("nw").as_deref(), Some("new-window"));
+    let mut app = mock_app();
+    parse_config_content(&mut app, "set -g command-alias sp=split-window\nset -ga command-alias nw=new-window\nset -g command-alias[9] kp=kill-pane\n");
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("sp").as_deref(), Some("split-window"));
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("nw").as_deref(), Some("new-window"));
+    assert_eq!(crate::command_alias::read(&app.command_aliases).get("kp").as_deref(), Some("kill-pane"));
 }
 
 // ============================================================

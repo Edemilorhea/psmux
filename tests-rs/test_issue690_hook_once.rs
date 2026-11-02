@@ -51,11 +51,7 @@ fn issue690_index_target_emits_one_request() {
     // `select-window -t s:0`, the reporter's command.  The outer -t is gone by
     // the time the arm sees the args, so this is what it gets.
     let reqs = select_window_requests(&[], None, Some(0), false, None).0;
-    assert_eq!(
-        reqs.len(),
-        1,
-        "one select-window must emit one window request"
-    );
+    assert_eq!(reqs.len(), 1, "one select-window must emit one window request");
     assert!(
         matches!(reqs[0], CtrlReq::SelectWindow(0)),
         "a plain index target belongs to SelectWindow, which also fires before-select-window"
@@ -72,13 +68,7 @@ fn issue690_index_target_does_not_also_focus() {
         (&["-T"][..], Some(1), false, None),
     ] {
         let reqs = select_window_requests(args, None, win, is_id, name).0;
-        assert_eq!(
-            reqs.len(),
-            1,
-            "args {:?} emitted {} requests",
-            args,
-            reqs.len()
-        );
+        assert_eq!(reqs.len(), 1, "args {:?} emitted {} requests", args, reqs.len());
         assert!(
             !reqs.iter().any(|r| matches!(r, CtrlReq::FocusWindow(_))),
             "select-window must not send FocusWindow as well as SelectWindow (#690)"
@@ -127,7 +117,7 @@ fn issue690_relative_flags_are_the_whole_operation() {
 
     let last = select_window_requests(&["-l"], None, Some(0), false, None).0;
     assert_eq!(last.len(), 1);
-    assert!(matches!(last[0], CtrlReq::LastWindow));
+    assert!(matches!(last[0], CtrlReq::LastWindow { .. }));
 
     // ... and with a session-only -t, which is how the suites spell it.
     assert_eq!(count(&["-p"], None, false, Some("sess")), 1);
@@ -146,21 +136,17 @@ fn issue690_relative_beats_an_id_target_too() {
 #[test]
 fn issue690_no_target_emits_nothing() {
     assert_eq!(count(&[], None, false, None), 0);
-    assert_eq!(count(&["-T"], None, true, None), 0);
+    // `-T` with no target names the current window, which it toggles away
+    // from (cmd-select-window.c:131-138): one request, still at most one.
+    assert_eq!(count(&["-T"], None, true, None), 1);
 }
 
 #[test]
 fn issue690_every_form_emits_at_most_one() {
     // The invariant, over the whole shape space the arm can see.
     for args in [
-        &[][..],
-        &["-n"][..],
-        &["-p"][..],
-        &["-l"][..],
-        &["0"][..],
-        &["7"][..],
-        &["-T"][..],
-        &["-n", "3"][..],
+        &[][..], &["-n"][..], &["-p"][..], &["-l"][..], &["0"][..], &["7"][..],
+        &["-T"][..], &["-n", "3"][..],
     ] {
         for win in [None, Some(0usize), Some(5usize)] {
             for is_id in [false, true] {

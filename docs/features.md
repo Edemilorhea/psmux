@@ -85,7 +85,7 @@ See [keybindings.md](keybindings.md) for the full copy mode key reference.
 - `if-shell` and `run-shell` for conditional config logic
 - **30 event hooks** : `after-new-window`, `after-split-window`, `client-attached`, `pane-died`, `pane-focus-in`, `window-linked`, and more. Note that `set-hook` accepts any name without validating it, so a typo silently never fires
 - **Config file conditionals** : `%if`, `%elif`, `%else`, `%endif` blocks (they nest), plus `%hidden NAME=value`. The condition is a format string, so `%if "#{==:#{@theme},dark}"` works. See [configuration.md](configuration.md)
-- **User defined command aliases** : `set -g command-alias 'bigsplit=split-window -p 70'` creates your own command name. It resolves from key bindings and config lines. See [configuration.md](configuration.md)
+- **User defined command aliases** : `set -s command-alias[100] 'bigsplit=split-window -p 70'` creates your own command name, in tmux's array form. It resolves from the CLI, key bindings, the command prompt, hooks and control mode. See [configuration.md](configuration.md)
 - **Positional pane targets** : `select-pane -t '{top-right}'`, plus `{top-left}`, `{bottom-left}`, `{bottom-right}`, `{top}`, `{bottom}`, `{left}`, `{right}`. See [scripting.md](scripting.md)
 - **Prompt history** : `show-prompt-history` (`showphist`) and `clear-prompt-history` (`clearphist`) inspect and reset what the command prompt remembers. See [scripting.md](scripting.md)
 - **Session groups** : `set -g session-group <name>` or `psmux server -g <name>` links sessions, surfaced by `#{session_group}`, `#{session_group_size}`, and `#{session_grouped}`. See [scripting.md](scripting.md)
@@ -163,6 +163,10 @@ See [claude-code.md](claude-code.md) for detailed setup and troubleshooting.
 - Korean IME input correctly handled without bracketed paste sequence injection
 - CJK text pasting works reliably for any length
 - UTF-8 multi-byte characters (box-drawing, emoji, CJK) render correctly in ConPTY panes
+- Characters outside the Basic Multilingual Plane (emoji, JIS X 0213 kanji such as `𠮟`) arrive whole
+  whether pasted, committed by the IME or picked from the Win+. emoji panel, in panes and in psmux's
+  own prompts, on every host. The console hands such a character over as one key record per UTF-16
+  half; psmux pairs the halves itself because crossterm 0.29 drops them (#742)
 
 ## Interactive Choosers
 

@@ -130,7 +130,14 @@ function New-Pane($cmd) {
     return $id
 }
 
-$before = (& $PSMUX ls 2>&1 | Out-String)
+# The default namespace is judged on which sessions exist, not on the whole
+# `ls` line: a live session of the person running this may gain a window or
+# an attached client while the suite runs, and that is not this suite's doing.
+function Get-DefaultSessionNames {
+    $names = @(& $PSMUX ls -F '#{session_name}' 2>$null | Where-Object { $_ -and $_ -notmatch '^psmux:' } | Sort-Object)
+    return ($names -join ',')
+}
+$before = Get-DefaultSessionNames
 
 try {
     P new-session -d -s $SESS -x 120 -y 30 | Out-Null
@@ -308,7 +315,11 @@ try {
         P send-keys -t $tp -X cancel | Out-Null
         Start-Sleep -Milliseconds 500
         $live = Get-ClientScreen $cli.Id
-        if (($live -join "`n") -match 'TUI_RESPAWNED' -and ($live -join "`n") -notmatch 'MARKER_T') { Write-Pass "after leaving copy mode the client shows the new process, not the old screen" }
+        # The respawned `echo` exits at once and the pane's remain-on-exit
+        # keeps it, so its bottom line is remain-on-exit-format's text. Writing
+        # it scrolls the screen by one line, which puts TUI_RESPAWNED (the top
+        # row) into the history, as tmux 3.7c and 3.8 do (server-fn.c:406-408 at 3.8).
+        if (($live -join "`n") -match 'Pane is dead \(status 0' -and ($live -join "`n") -notmatch 'MARKER_T' -and (Cap $tp) -match 'TUI_RESPAWNED') { Write-Pass "after leaving copy mode the client shows the new process, not the old screen" }
         else { Write-Fail "client live view: $((($live | Where-Object { $_.Trim() }) | Select-Object -First 3) -join ' | ')" }
         if ((Run-P @('has-session', '-t', $tuiSess)).Code -eq 0) { Write-Pass "attached client session alive after the respawns" } else { Write-Fail "attached session died" }
     }
@@ -348,8 +359,8 @@ finally {
     Remove-Item $TMP -Recurse -Force -EA SilentlyContinue
 }
 
-$after = (& $PSMUX ls 2>&1 | Out-String)
-if ($before -eq $after) { Write-Pass "default namespace untouched" } else { Write-Fail "default namespace session list changed" }
+$after = Get-DefaultSessionNames
+if ($before -eq $after) { Write-Pass "default namespace untouched" } else { Write-Fail "default namespace session list changed: before=[$before] after=[$after]" }
 
 Write-Host ""
 Write-Host "Passed: $script:TestsPassed  Failed: $script:TestsFailed"

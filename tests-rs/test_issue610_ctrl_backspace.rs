@@ -40,67 +40,40 @@
 // encoding where tmux has none, which is the only value that makes a record
 // reading app such as PSReadLine run BackwardKillWord.
 
-use crate::client::modified_key_name;
-use crate::config::{normalize_key_for_binding, parse_key_string};
 use crate::input::parse_modified_special_key;
+use crate::client::modified_key_name;
+use crate::config::{parse_key_string, normalize_key_for_binding};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 // ── The output encoding ──────────────────────────────────────────────────────
 
 #[test]
 fn ctrl_backspace_is_the_single_byte_0x08() {
-    assert_eq!(
-        parse_modified_special_key("C-BSpace"),
-        Some("\u{8}".to_string())
-    );
-    assert_eq!(
-        parse_modified_special_key("C-Backspace"),
-        Some("\u{8}".to_string())
-    );
+    assert_eq!(parse_modified_special_key("C-BSpace"), Some("\u{8}".to_string()));
+    assert_eq!(parse_modified_special_key("C-Backspace"), Some("\u{8}".to_string()));
     // The name arrives lowercased on some routes.
-    assert_eq!(
-        parse_modified_special_key("c-bspace"),
-        Some("\u{8}".to_string())
-    );
+    assert_eq!(parse_modified_special_key("c-bspace"), Some("\u{8}".to_string()));
 }
 
 #[test]
 fn alt_backspace_is_esc_del_matching_tmux() {
-    assert_eq!(
-        parse_modified_special_key("M-BSpace"),
-        Some("\u{1b}\u{7f}".to_string())
-    );
-    assert_eq!(
-        parse_modified_special_key("M-Backspace"),
-        Some("\u{1b}\u{7f}".to_string())
-    );
+    assert_eq!(parse_modified_special_key("M-BSpace"), Some("\u{1b}\u{7f}".to_string()));
+    assert_eq!(parse_modified_special_key("M-Backspace"), Some("\u{1b}\u{7f}".to_string()));
 }
 
 #[test]
 fn shift_backspace_collapses_onto_del() {
     // conhost sends a plain 0x7f for Shift+Backspace: there is no distinct
     // encoding on either side, so S- must not invent one.
-    assert_eq!(
-        parse_modified_special_key("S-BSpace"),
-        Some("\u{7f}".to_string())
-    );
+    assert_eq!(parse_modified_special_key("S-BSpace"), Some("\u{7f}".to_string()));
 }
 
 #[test]
 fn ctrl_alt_backspace_is_esc_0x08() {
-    assert_eq!(
-        parse_modified_special_key("C-M-BSpace"),
-        Some("\u{1b}\u{8}".to_string())
-    );
+    assert_eq!(parse_modified_special_key("C-M-BSpace"), Some("\u{1b}\u{8}".to_string()));
     // Ctrl wins over Shift for the base byte, and Alt still prefixes.
-    assert_eq!(
-        parse_modified_special_key("C-S-BSpace"),
-        Some("\u{8}".to_string())
-    );
-    assert_eq!(
-        parse_modified_special_key("M-S-BSpace"),
-        Some("\u{1b}\u{7f}".to_string())
-    );
+    assert_eq!(parse_modified_special_key("C-S-BSpace"), Some("\u{8}".to_string()));
+    assert_eq!(parse_modified_special_key("M-S-BSpace"), Some("\u{1b}\u{7f}".to_string()));
 }
 
 #[test]
@@ -115,30 +88,15 @@ fn unmodified_backspace_is_not_claimed_by_this_function() {
 #[test]
 fn other_modified_special_keys_are_unchanged() {
     // Guard the neighbours: the Backspace arm must not disturb the CSI forms.
-    assert_eq!(
-        parse_modified_special_key("C-Left"),
-        Some("\u{1b}[1;5D".to_string())
-    );
-    assert_eq!(
-        parse_modified_special_key("S-Right"),
-        Some("\u{1b}[1;2C".to_string())
-    );
-    assert_eq!(
-        parse_modified_special_key("C-Delete"),
-        Some("\u{1b}[3;5~".to_string())
-    );
+    assert_eq!(parse_modified_special_key("C-Left"), Some("\u{1b}[1;5D".to_string()));
+    assert_eq!(parse_modified_special_key("S-Right"), Some("\u{1b}[1;2C".to_string()));
+    assert_eq!(parse_modified_special_key("C-Delete"), Some("\u{1b}[3;5~".to_string()));
     // Ctrl+Enter is LF on Windows (#409) and CSI 13;5~ elsewhere; either way
     // the Backspace arm must not touch it.
     #[cfg(windows)]
-    assert_eq!(
-        parse_modified_special_key("C-Enter"),
-        Some("\n".to_string())
-    );
+    assert_eq!(parse_modified_special_key("C-Enter"), Some("\n".to_string()));
     #[cfg(not(windows))]
-    assert_eq!(
-        parse_modified_special_key("C-Enter"),
-        Some("\u{1b}[13;5~".to_string())
-    );
+    assert_eq!(parse_modified_special_key("C-Enter"), Some("\u{1b}[13;5~".to_string()));
 }
 
 // ── The client side key NAME ─────────────────────────────────────────────────
@@ -146,22 +104,10 @@ fn other_modified_special_keys_are_unchanged() {
 #[test]
 fn client_names_backspace_with_its_modifiers() {
     // The regression: this used to be the constant "backspace" for every case.
-    assert_eq!(
-        modified_key_name("Backspace", KeyModifiers::NONE),
-        "backspace"
-    );
-    assert_eq!(
-        modified_key_name("Backspace", KeyModifiers::CONTROL),
-        "C-Backspace"
-    );
-    assert_eq!(
-        modified_key_name("Backspace", KeyModifiers::ALT),
-        "M-Backspace"
-    );
-    assert_eq!(
-        modified_key_name("Backspace", KeyModifiers::SHIFT),
-        "S-Backspace"
-    );
+    assert_eq!(modified_key_name("Backspace", KeyModifiers::NONE), "backspace");
+    assert_eq!(modified_key_name("Backspace", KeyModifiers::CONTROL), "C-Backspace");
+    assert_eq!(modified_key_name("Backspace", KeyModifiers::ALT), "M-Backspace");
+    assert_eq!(modified_key_name("Backspace", KeyModifiers::SHIFT), "S-Backspace");
     assert_eq!(
         modified_key_name("Backspace", KeyModifiers::CONTROL | KeyModifiers::ALT),
         "C-M-Backspace"
@@ -176,10 +122,7 @@ fn client_name_and_output_encoding_agree_end_to_end() {
     assert_eq!(parse_modified_special_key(&wire), Some("\u{8}".to_string()));
 
     let wire_alt = modified_key_name("Backspace", KeyModifiers::ALT);
-    assert_eq!(
-        parse_modified_special_key(&wire_alt),
-        Some("\u{1b}\u{7f}".to_string())
-    );
+    assert_eq!(parse_modified_special_key(&wire_alt), Some("\u{1b}\u{7f}".to_string()));
 
     // And the unmodified name still means plain Backspace, which this helper
     // declines so the dedicated 0x7f route keeps handling it.
@@ -220,19 +163,13 @@ fn bound_ctrl_backspace_matches_a_real_ctrl_backspace_event() {
     // tuple of the incoming key event, which is exactly what the client does.
     let bound = normalize_key_for_binding(parse_key_string("C-BSpace").unwrap());
     let pressed = normalize_key_for_binding((KeyCode::Backspace, KeyModifiers::CONTROL));
-    assert_eq!(
-        bound, pressed,
-        "bind-key C-BSpace must match a Ctrl+Backspace press"
-    );
+    assert_eq!(bound, pressed, "bind-key C-BSpace must match a Ctrl+Backspace press");
 
     // ... and must NOT swallow a plain Backspace, nor alias Ctrl+H.
     let plain = normalize_key_for_binding((KeyCode::Backspace, KeyModifiers::NONE));
     assert_ne!(bound, plain, "C-BSpace must not match a bare Backspace");
     let ctrl_h = normalize_key_for_binding((KeyCode::Char('h'), KeyModifiers::CONTROL));
-    assert_ne!(
-        bound, ctrl_h,
-        "C-BSpace and C-h are different keys on Windows"
-    );
+    assert_ne!(bound, ctrl_h, "C-BSpace and C-h are different keys on Windows");
 }
 
 // ── The VT input path: SSH, WezTerm and JetBrains clients ────────────────────
@@ -292,30 +229,12 @@ fn vt_input_0x08_no_longer_collapses_onto_bare_backspace() {
 #[test]
 fn vt_input_other_control_bytes_are_unchanged() {
     // Guard the neighbours of the arm that was removed.
-    assert_eq!(
-        decode_vt_byte(0x17),
-        Some((KeyCode::Char('w'), KeyModifiers::CONTROL))
-    );
-    assert_eq!(
-        decode_vt_byte(0x01),
-        Some((KeyCode::Char('a'), KeyModifiers::CONTROL))
-    );
-    assert_eq!(
-        decode_vt_byte(0x1a),
-        Some((KeyCode::Char('z'), KeyModifiers::CONTROL))
-    );
-    assert_eq!(
-        decode_vt_byte(0x00),
-        Some((KeyCode::Char(' '), KeyModifiers::CONTROL))
-    );
-    assert_eq!(
-        decode_vt_byte(0x09),
-        Some((KeyCode::Tab, KeyModifiers::NONE))
-    );
-    assert_eq!(
-        decode_vt_byte(0x0d),
-        Some((KeyCode::Enter, KeyModifiers::NONE))
-    );
+    assert_eq!(decode_vt_byte(0x17), Some((KeyCode::Char('w'), KeyModifiers::CONTROL)));
+    assert_eq!(decode_vt_byte(0x01), Some((KeyCode::Char('a'), KeyModifiers::CONTROL)));
+    assert_eq!(decode_vt_byte(0x1a), Some((KeyCode::Char('z'), KeyModifiers::CONTROL)));
+    assert_eq!(decode_vt_byte(0x00), Some((KeyCode::Char(' '), KeyModifiers::CONTROL)));
+    assert_eq!(decode_vt_byte(0x09), Some((KeyCode::Tab, KeyModifiers::NONE)));
+    assert_eq!(decode_vt_byte(0x0d), Some((KeyCode::Enter, KeyModifiers::NONE)));
 }
 
 #[test]

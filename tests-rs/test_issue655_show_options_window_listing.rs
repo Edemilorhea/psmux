@@ -34,11 +34,7 @@ use crate::types::{AppState, LayoutKind, Node};
 
 fn make_window(name: &str, id: usize) -> crate::types::Window {
     crate::types::Window {
-        root: Node::Split {
-            kind: LayoutKind::Horizontal,
-            sizes: vec![],
-            children: vec![],
-        },
+        root: Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] },
         active_path: vec![],
         name: name.to_string(),
         id,
@@ -75,14 +71,7 @@ fn two_windows() -> AppState {
 fn with_override() -> AppState {
     let mut app = two_windows();
     apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "on",
-        false,
-        false,
-        false,
-        false,
+        &mut app, "s:zero", "remain-on-exit", "on", false, false, false, false,
     );
     app
 }
@@ -102,9 +91,7 @@ fn show_w_lists_only_the_windows_own_values() {
     let app = with_override();
     let zero = render_window_options_for(&app, Some(0), WindowListing::Local);
     assert_eq!(
-        zero.lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>(),
+        zero.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
         vec!["remain-on-exit on"],
         "BUG #655: show -w -t s:zero listed inherited values too:\n{}",
         zero,
@@ -132,9 +119,7 @@ fn a_window_born_with_a_name_owns_automatic_rename() {
     app.windows[0].manual_rename = true;
     let zero = render_window_options_for(&app, Some(0), WindowListing::Local);
     assert_eq!(
-        zero.lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>(),
+        zero.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
         vec!["automatic-rename off"],
         "{}",
         zero,
@@ -152,9 +137,7 @@ fn a_window_size_override_is_a_local_too() {
     app.windows[1].window_size = Some("manual".to_string());
     let one = render_window_options_for(&app, Some(1), WindowListing::Local);
     assert_eq!(
-        one.lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>(),
+        one.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
         vec!["window-size manual"],
         "{}",
         one,
@@ -180,8 +163,7 @@ fn show_w_never_emits_the_marker() {
 fn show_wa_is_one_merged_window_scope_list() {
     let app = with_override();
     for index in [0, 1] {
-        let listing =
-            render_window_options_for(&app, Some(index), WindowListing::LocalAndInherited);
+        let listing = render_window_options_for(&app, Some(index), WindowListing::LocalAndInherited);
         let listed = names(&listing);
         assert_eq!(
             listed.len(),
@@ -208,17 +190,9 @@ fn show_wa_never_appends_the_session_listing() {
     // so names that are not window scoped at all showed up under `-wA`.
     let app = with_override();
     let listing = render_window_options_for(&app, Some(1), WindowListing::LocalAndInherited);
-    for leaked in [
-        "prefix",
-        "status-left",
-        "escape-time",
-        "default-shell",
-        "mouse",
-    ] {
+    for leaked in ["prefix", "status-left", "escape-time", "default-shell", "mouse"] {
         assert!(
-            !names(&listing)
-                .iter()
-                .any(|n| n.trim_end_matches('*') == leaked),
+            !names(&listing).iter().any(|n| n.trim_end_matches('*') == leaked),
             "BUG #655: the session option {} leaked into a -wA listing:\n{}",
             leaked,
             listing,
@@ -233,11 +207,7 @@ fn show_wa_marks_inherited_and_leaves_locals_plain() {
     let one = render_window_options_for(&app, Some(1), WindowListing::LocalAndInherited);
     assert!(zero.lines().any(|l| l == "remain-on-exit on"), "{}", zero);
     assert!(one.lines().any(|l| l == "remain-on-exit* off"), "{}", one);
-    assert!(
-        zero.lines().any(|l| l.starts_with("monitor-activity* ")),
-        "{}",
-        zero
-    );
+    assert!(zero.lines().any(|l| l.starts_with("monitor-activity* ")), "{}", zero);
 }
 
 // ── 3. `-wg` is the GLOBAL window table ──────────────────────────────────────
@@ -294,11 +264,7 @@ fn show_pa_adds_the_inherited_pane_option_with_a_marker() {
     // tmux 3.4: `show -pA` in a window with `remain-on-exit on` prints
     // `remain-on-exit* on`. 3.3.8 printed nothing at all.
     let inherited = |name: &str| {
-        if name == "remain-on-exit" {
-            Some("on".to_string())
-        } else {
-            None
-        }
+        if name == "remain-on-exit" { Some("on".to_string()) } else { None }
     };
     assert_eq!(
         render_pane_options("", true, inherited),
@@ -308,10 +274,16 @@ fn show_pa_adds_the_inherited_pane_option_with_a_marker() {
 
 #[test]
 fn show_pa_leaves_a_pane_local_unmarked_and_does_not_duplicate_it() {
-    let inherited = |_: &str| Some("off".to_string());
+    // remain-on-exit-format is a pane option too, so a pane that does not
+    // own it lists the inherited text with a marker.
+    let inherited = |name: &str| match name {
+        "remain-on-exit" => Some("off".to_string()),
+        "remain-on-exit-format" => Some("bye".to_string()),
+        _ => None,
+    };
     assert_eq!(
         render_pane_options("remain-on-exit failed", true, inherited),
-        "remain-on-exit failed\n",
+        "remain-on-exit failed\nremain-on-exit-format* bye\n",
     );
 }
 
@@ -344,14 +316,8 @@ fn the_named_query_still_resolves_through_the_parent() {
     // session wide, so `-v <name>` must keep answering with the resolved value
     // even though the LISTING no longer does.
     let app = with_override();
-    assert_eq!(
-        get_window_option_value_for(&app, "remain-on-exit", Some(0)),
-        "on"
-    );
-    assert_eq!(
-        get_window_option_value_for(&app, "remain-on-exit", Some(1)),
-        "off"
-    );
+    assert_eq!(get_window_option_value_for(&app, "remain-on-exit", Some(0)), "on");
+    assert_eq!(get_window_option_value_for(&app, "remain-on-exit", Some(1)), "off");
     assert_eq!(
         get_window_option_value_for(&app, "window-status-format", Some(1)),
         get_option_value(&app, "window-status-format"),
@@ -362,14 +328,7 @@ fn the_named_query_still_resolves_through_the_parent() {
 fn an_unset_then_reset_window_returns_to_an_empty_listing() {
     let mut app = with_override();
     apply_set_window_option(
-        &mut app,
-        "s:zero",
-        "remain-on-exit",
-        "",
-        true,
-        false,
-        false,
-        false,
+        &mut app, "s:zero", "remain-on-exit", "", true, false, false, false,
     );
     assert_eq!(
         render_window_options_for(&app, Some(0), WindowListing::Local),

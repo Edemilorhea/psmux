@@ -17,13 +17,58 @@ use winapi::shared::winerror::{HRESULT, S_OK};
 use winapi::um::handleapi::*;
 use winapi::um::processthreadsapi::*;
 use winapi::um::winbase::{
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW,
 };
 use winapi::um::wincon::COORD;
 use winapi::um::winnt::HANDLE;
 
 #[allow(clippy::upper_case_acronyms)]
 pub type HPCON = HANDLE;
+
+/// Images for which CreateProcessW refused a job list (see spawn_command).
+static JOBLIST_REFUSED: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
+
+fn joblist_refused(exe: &[u16]) -> bool {
+    // A Store packaged image (a WindowsApps path: the execution alias the
+    // Store pwsh is launched by, or the package's own copy) is known to refuse
+    // when the caller has no package identity, as the server never does: skip
+    // the failing CreateProcessW, which runs the whole package activation
+    // before it refuses, about 160 ms on the first spawn of every server.
+    let lower: Vec<u16> = exe.iter().map(|&c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c }).collect();
+    let needle: Vec<u16> = "\\windowsapps\\".encode_utf16().collect();
+    if lower.windows(needle.len()).any(|w| w == needle.as_slice()) {
+        return true;
+    }
+    JOBLIST_REFUSED.lock().map(|v| v.iter().any(|e| e.as_slice() == exe)).unwrap_or(false)
+}
+
+/// Test hook (#686): `PSMUX_TEST_SLOW_CREATE_MS=<n>` holds every successful
+/// CreateProcessW for n ms before the process is assigned to its job and
+/// resumed, which is where a CreateProcessW that Windows is slow to return
+/// leaves a spawner thread: the shell exists, suspended and outside its job,
+/// and nothing has its pid yet. Measured in a sweep, the Store pwsh's
+/// CreateProcessW had a median of 736 ms, so this window is real; the hook
+/// makes it reproducible. Unset (the default) costs one cached env read.
+fn slow_create_hook() {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("PSMUX_TEST_SLOW_CREATE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+fn remember_joblist_refused(exe: &[u16]) {
+    if let Ok(mut v) = JOBLIST_REFUSED.lock() {
+        if !v.iter().any(|e| e.as_slice() == exe) {
+            v.push(exe.to_vec());
+        }
+    }
+}
 
 /// Deliberately absent from base_flags() (see the doc comment there): only the
 /// regression test asserting that absence references it, hence test-gated.
@@ -79,6 +124,9 @@ pub struct ConPtyApi {
     /// Holds the kernel32 `DynamicLibrary` guard alive on the default path.
     _guard: Option<ConPtyFuncs>,
     pub source: ConPtySource,
+    /// The `PSMUX_CONPTY_DIR` value this process resolved with, whether or
+    /// not it loaded.  A warm standby compares it with a claiming client's.
+    pub requested_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ConPtyApi {
@@ -124,6 +172,7 @@ fn load_conpty_kernel32() -> ConPtyApi {
             ),
             _guard: Some(funcs),
             source: ConPtySource::Kernel32,
+            requested_dir: None,
         }
     }
 }
@@ -186,6 +235,7 @@ fn load_conpty_from_dir(dir: &Path) -> Result<ConPtyApi, String> {
             ClosePseudoConsole: mem::transmute::<*mut (), ClosePseudoConsoleFn>(close),
             _guard: None,
             source: ConPtySource::Directory,
+            requested_dir: None,
         }
     })
 }
@@ -195,6 +245,13 @@ fn load_conpty_from_dir(dir: &Path) -> Result<ConPtyApi, String> {
 /// directory that cannot be loaded logs the reason and falls back to kernel32
 /// rather than failing the pane.
 fn resolve_conpty(dir: Option<PathBuf>) -> ConPtyApi {
+    let requested_dir = dir.clone();
+    let mut api = resolve_conpty_inner(dir);
+    api.requested_dir = requested_dir;
+    api
+}
+
+fn resolve_conpty_inner(dir: Option<PathBuf>) -> ConPtyApi {
     if let Some(dir) = dir {
         match load_conpty_from_dir(&dir) {
             Ok(api) => {
@@ -235,6 +292,13 @@ lazy_static! {
 /// Which ConPTY implementation this process ended up with.  Diagnostics only.
 pub fn conpty_source() -> ConPtySource {
     CONPTY.source
+}
+
+/// The `PSMUX_CONPTY_DIR` this process chose its ConPTY with (`None` when it
+/// was unset or empty).  Fixed for the life of the process: every pane it
+/// ever opens uses that choice.
+pub fn conpty_requested_dir() -> Option<PathBuf> {
+    CONPTY.requested_dir.clone()
 }
 
 pub struct PsuedoCon {
@@ -415,13 +479,34 @@ impl PsuedoCon {
         // regardless of dwFlags.  bInheritHandles=FALSE prevents leaking
         // any other inheritable handles.
 
-        let mut attrs = ProcThreadAttributeList::with_capacity(1)?;
+        // The pane process is created INSIDE a job of its own (see PaneJob),
+        // atomically: no window exists in which it, or anything it starts,
+        // lives outside that job.
+        use super::spawn_trace as st;
+        let t_total = st::now_us();
+        let t = st::now_us();
+        let mut job = super::PaneJob::create();
+        st::step(t, || format!("spawn.job_create ok={}", job.is_some()));
+        let t = st::now_us();
+        let mut attrs = ProcThreadAttributeList::with_capacity(2)?;
         attrs.set_pty(self.con)?;
+        if let Some(j) = job.as_ref() {
+            if attrs.set_job(j.handle()).is_err() {
+                job = None;
+                attrs = ProcThreadAttributeList::with_capacity(1)?;
+                attrs.set_pty(self.con)?;
+            }
+        }
         si.lpAttributeList = attrs.as_mut_ptr();
+        st::step(t, || "spawn.attr_list");
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
+        let t = st::now_us();
         let (mut exe, mut cmdline) = cmd.cmdline()?;
+        if st::enabled() {
+            st::step(t, || format!("spawn.cmdline exe={}", String::from_utf16_lossy(&exe).trim_end_matches('\0')));
+        }
         let cmd_os = OsString::from_wide(&cmdline);
 
         let cwd = cmd.current_directory();
@@ -441,25 +526,103 @@ impl PsuedoCon {
         // identity change is exclusive.  Serialising spawns against each other
         // is what made a surge of spares cost one CreateProcessW after another
         // (issue #686).
+        let t = st::now_us();
         let _console_guard = crate::ConPtySpawnGuard::acquire();
+        st::step(t, || format!("spawn.console_guard_acquire shared_wait_us={}", crate::last_spawn_console_wait_us()));
 
-        let res = unsafe {
+        let exe_key = exe.clone();
+        let t = st::now_us();
+        let mut env_block = cmd.environment_block();
+        st::step(t, || "spawn.env_block");
+        // Every CreateProcessW is timed into `last_spawn_create_us`, so the
+        // time the OS spends creating the process can be told apart from the
+        // time psmux spends around it (see that function).
+        let mut create = |si: &mut STARTUPINFOEXW, pi: &mut PROCESS_INFORMATION, extra: DWORD| unsafe {
+            let _timed = crate::SpawnCreateTimer::start();
             CreateProcessW(
                 exe.as_mut_slice().as_mut_ptr(),
                 cmdline.as_mut_slice().as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                cmd.environment_block().as_mut_slice().as_mut_ptr() as *mut _,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | extra,
+                env_block.as_mut_slice().as_mut_ptr() as *mut _,
                 cwd.as_ref()
                     .map(|c| c.as_slice().as_ptr())
                     .unwrap_or(ptr::null()),
                 &mut si.StartupInfo,
-                &mut pi,
+                pi,
             )
         };
-        let create_err = IoError::last_os_error();
+        // Three ways in, best first:
+        //  1. the job list attribute: the process is born in its pane job.
+        //  2. Windows refuses a job list with ERROR_ACCESS_DENIED when an
+        //     UNPACKAGED caller, as the server is, creates a Store packaged
+        //     image: the pwsh execution alias and its real path under
+        //     Program Files\WindowsApps alike, measured from an unpackaged C#
+        //     probe with or without a console or an OS compatibility manifest.
+        //     The same probe hosted in the Store pwsh (a caller WITH package
+        //     identity) is accepted for both, which is why a pane's shell or a
+        //     run-shell child never sees the refusal.  cmd.exe is accepted.
+        //     Such an image is created suspended, assigned to the job that
+        //     already exists, then resumed, so the window outside the job is
+        //     the one assign call.  The refusal is remembered per image, so it
+        //     is paid once per process.  Measured, the suspended path costs
+        //     nothing the user sees: AssignProcessToJobObject ~30 us,
+        //     ResumeThread ~5 us, and launch to prompt of the shell is the same
+        //     as an unsuspended create.
+        //  3. Without a job, exactly as before.
+        let mut res = 0;
+        let mut create_err = IoError::from_raw_os_error(0);
+        let t = st::now_us();
+        let refused = joblist_refused(&exe_key);
+        st::step(t, || format!("spawn.joblist_refused_check refused={}", refused));
+        if job.is_some() && !refused {
+            let t = st::now_us();
+            res = create(&mut si, &mut pi, 0);
+            create_err = IoError::last_os_error();
+            st::step(t, || format!("spawn.CreateProcessW kind=joblist ok={} err={}", res != 0, create_err.raw_os_error().unwrap_or(0)));
+            if res == 0 {
+                remember_joblist_refused(&exe_key);
+                // The refused attempt leaves THAT job unusable for the assign
+                // below (measured: the first spawn of every server failed to
+                // assign), so the suspended path gets a fresh one.
+                job = super::PaneJob::create();
+            }
+        }
+        let mut assign_after = false;
+        if res == 0 {
+            attrs = ProcThreadAttributeList::with_capacity(1)?;
+            attrs.set_pty(self.con)?;
+            si.lpAttributeList = attrs.as_mut_ptr();
+            let suspended = job.is_some();
+            let t = st::now_us();
+            res = create(&mut si, &mut pi, if suspended { CREATE_SUSPENDED } else { 0 });
+            create_err = IoError::last_os_error();
+            st::step(t, || format!("spawn.CreateProcessW kind={} ok={} err={}", if suspended { "suspended" } else { "plain" }, res != 0, create_err.raw_os_error().unwrap_or(0)));
+            assign_after = suspended && res != 0;
+            if res == 0 && suspended {
+                job = None;
+                let t = st::now_us();
+                res = create(&mut si, &mut pi, 0);
+                create_err = IoError::last_os_error();
+                st::step(t, || format!("spawn.CreateProcessW kind=retry_plain ok={}", res != 0));
+            }
+        }
+        if res != 0 {
+            slow_create_hook();
+        }
+        if assign_after {
+            let t = st::now_us();
+            if !job.as_ref().is_some_and(|j| j.assign(pi.hProcess)) {
+                job = None;
+            }
+            st::step(t, || format!("spawn.AssignProcessToJobObject ok={}", job.is_some()));
+            let t = st::now_us();
+            unsafe { ResumeThread(pi.hThread) };
+            st::step(t, || "spawn.ResumeThread");
+        }
+        st::step(t_total, || format!("spawn.total pid={}", pi.dwProcessId));
         // The std handle slots are restored when `_console_guard` drops, by the
         // last spawn still inside the console state.
         if res == 0 {
@@ -481,6 +644,7 @@ impl PsuedoCon {
 
         Ok(WinChild {
             proc: Mutex::new(proc),
+            job,
         })
     }
 }
@@ -525,6 +689,10 @@ mod tests {
             ConPtySource::Kernel32
         );
         assert!(load_conpty_from_dir(&missing).is_err());
+        // What was asked for is remembered even when it did not load (#817):
+        // a standby compares the request, not the outcome, with a client's.
+        assert_eq!(resolve_conpty(Some(missing.clone())).requested_dir, Some(missing));
+        assert_eq!(resolve_conpty(None).requested_dir, None);
     }
 
     /// A directory with no conpty.dll in it falls back too.

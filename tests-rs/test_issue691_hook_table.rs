@@ -37,15 +37,8 @@
 
 use super::*;
 
-fn reqs(
-    args: &[&str],
-    raw: Option<&str>,
-    win: Option<usize>,
-    is_id: bool,
-    name: Option<&str>,
-    pane: Option<usize>,
-    pane_is_id: bool,
-) -> Vec<CtrlReq> {
+fn reqs(args: &[&str], raw: Option<&str>, win: Option<usize>, is_id: bool,
+        name: Option<&str>, pane: Option<usize>, pane_is_id: bool) -> Vec<CtrlReq> {
     select_pane_requests(args, raw, win, is_id, name, pane, pane_is_id)
 }
 
@@ -54,29 +47,14 @@ fn issue691_pane_target_emits_one_request() {
     // `select-pane -t s:0.1`, the reporter's command.  The outer -t is gone by
     // the time the arm sees the args, so window 0 / pane 1 is what it gets.
     let r = reqs(&[], Some("s:0.1"), Some(0), false, None, Some(1), false);
-    assert_eq!(
-        r.len(),
-        1,
-        "one select-pane must emit one request, not a window focus plus a pane focus"
-    );
+    assert_eq!(r.len(), 1, "one select-pane must emit one request, not a window focus plus a pane focus");
     match &r[0] {
-        CtrlReq::SelectPaneTarget {
-            win,
-            pane,
-            fire_hook,
-            ..
-        } => {
+        CtrlReq::SelectPaneTarget { win, pane, fire_hook, .. } => {
             assert_eq!(*win, Some(0));
             assert_eq!(*pane, Some(1));
-            assert!(
-                *fire_hook,
-                "a plain -t select-pane owes after-select-pane (cmd-select-pane.c:276)"
-            );
+            assert!(*fire_hook, "a plain -t select-pane owes after-select-pane (cmd-select-pane.c:276)");
         }
-        other => panic!(
-            "expected SelectPaneTarget, got {:?}",
-            std::mem::discriminant(other)
-        ),
+        other => panic!("expected SelectPaneTarget, got {:?}", std::mem::discriminant(other)),
     }
 }
 
@@ -91,14 +69,9 @@ fn issue691_pane_target_never_focuses_the_window_on_its_own() {
     ] {
         let r = reqs(args, raw, win, false, None, pane, false);
         assert!(
-            !r.iter().any(|q| matches!(
-                q,
-                CtrlReq::FocusWindow(_)
-                    | CtrlReq::FocusWindowById(_)
-                    | CtrlReq::FocusWindowByName(_)
-            )),
-            "select-pane -t {:?} sent a window focus, which fires after-select-window (#691)",
-            raw
+            !r.iter().any(|q| matches!(q,
+                CtrlReq::FocusWindow(_) | CtrlReq::FocusWindowById(_) | CtrlReq::FocusWindowByName(_))),
+            "select-pane -t {:?} sent a window focus, which fires after-select-window (#691)", raw
         );
     }
 }
@@ -109,14 +82,7 @@ fn issue691_a_window_only_target_still_emits_one_request() {
     // window's active pane) and still runs one command.
     let r = reqs(&[], Some("s:1"), Some(1), false, None, None, false);
     assert_eq!(r.len(), 1);
-    assert!(matches!(
-        &r[0],
-        CtrlReq::SelectPaneTarget {
-            win: Some(1),
-            pane: None,
-            ..
-        }
-    ));
+    assert!(matches!(&r[0], CtrlReq::SelectPaneTarget { win: Some(1), pane: None, .. }));
 }
 
 #[test]
@@ -124,46 +90,18 @@ fn issue691_an_id_target_stays_an_id() {
     // `select-pane -t %4` and `select-pane -t @2.%4`: an id must never be
     // re-sent as an index (the #545/#497 rule).
     let by_pane = reqs(&[], Some("%4"), None, false, None, Some(4), true);
-    assert!(matches!(
-        &by_pane[0],
-        CtrlReq::SelectPaneTarget {
-            pane: Some(4),
-            pane_is_id: true,
-            ..
-        }
-    ));
+    assert!(matches!(&by_pane[0], CtrlReq::SelectPaneTarget { pane: Some(4), pane_is_id: true, .. }));
     let by_both = reqs(&[], Some("@2.%4"), Some(2), true, None, Some(4), true);
-    assert!(matches!(
-        &by_both[0],
-        CtrlReq::SelectPaneTarget {
-            win: Some(2),
-            win_is_id: true,
-            pane: Some(4),
-            pane_is_id: true,
-            ..
-        }
-    ));
+    assert!(matches!(&by_both[0],
+        CtrlReq::SelectPaneTarget { win: Some(2), win_is_id: true, pane: Some(4), pane_is_id: true, .. }));
 }
 
 #[test]
 fn issue691_a_window_name_target_is_carried_as_a_name() {
-    let r = reqs(
-        &[],
-        Some("s:logs.1"),
-        None,
-        false,
-        Some("logs"),
-        Some(1),
-        false,
-    );
+    let r = reqs(&[], Some("s:logs.1"), None, false, Some("logs"), Some(1), false);
     assert_eq!(r.len(), 1);
     match &r[0] {
-        CtrlReq::SelectPaneTarget {
-            win,
-            win_name,
-            pane,
-            ..
-        } => {
+        CtrlReq::SelectPaneTarget { win, win_name, pane, .. } => {
             assert_eq!(*win, None);
             assert_eq!(win_name.as_deref(), Some("logs"));
             assert_eq!(*pane, Some(1));
@@ -191,8 +129,7 @@ fn issue691_a_command_with_its_own_operation_does_not_also_owe_the_hook() {
         match &r[0] {
             CtrlReq::SelectPaneTarget { fire_hook, .. } => assert!(
                 !*fire_hook,
-                "select-pane {} -t would have fired after-select-pane twice",
-                flag
+                "select-pane {} -t would have fired after-select-pane twice", flag
             ),
             _ => panic!("expected SelectPaneTarget"),
         }
@@ -206,16 +143,14 @@ fn issue691_a_relative_pane_target_leaves_the_hook_to_select_pane() {
     for raw in [":.+", ":.-", "s:0.+", "+", "-"] {
         assert!(
             select_pane_has_own_operation(&[], Some(raw)),
-            "{} is a relative pane move, which CtrlReq::SelectPane performs",
-            raw
+            "{} is a relative pane move, which CtrlReq::SelectPane performs", raw
         );
     }
     // A plain index is NOT relative, however it is spelled.
     for raw in ["s:0.1", ":.1", "%4", "s:1"] {
         assert!(
             !select_pane_has_own_operation(&[], Some(raw)),
-            "{} is a plain target, so the -t request owes the hook",
-            raw
+            "{} is a plain target, so the -t request owes the hook", raw
         );
     }
 }
@@ -236,13 +171,7 @@ fn issue691_every_shape_emits_at_most_one_request() {
     for args in flag_sets {
         for (win, is_id, name, pane, pane_is_id) in targets {
             let r = reqs(args, None, win, is_id, name, pane, pane_is_id);
-            assert!(
-                r.len() <= 1,
-                "args {:?} target {:?} emitted {} requests",
-                args,
-                win,
-                r.len()
-            );
+            assert!(r.len() <= 1, "args {:?} target {:?} emitted {} requests", args, win, r.len());
         }
     }
 }

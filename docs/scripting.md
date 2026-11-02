@@ -68,6 +68,10 @@ psmux send-paste -t %1 $b64
 # Useful for a dedicated interrupt binding when a raw-mode TUI consumes Ctrl+C.
 psmux send-keys -f C-c
 
+# Force Ctrl+C to the foreground process (Windows CTRL_C_EVENT)
+# Useful for a dedicated interrupt binding when a raw-mode TUI consumes Ctrl+C.
+psmux send-keys -f C-c
+
 # Special keys supported:
 # Enter, Tab, Escape, Space, Backspace
 # Up, Down, Left, Right, Home, End
@@ -192,6 +196,12 @@ psmux display-popup -E "git log --oneline -20"
 
 # Keep popup open after command finishes
 psmux display-popup -K "echo done"
+
+# Title the frame, pick its lines and colours (tmux flags)
+psmux display-popup -T "Logs" -b rounded -S "fg=#3b434d" -s "bg=colour235" "Get-Content app.log -Wait"
+
+# No frame: the command draws its own and gets the whole 80x24 area
+psmux display-popup -B -E -w 80 -h 24 "lazygit"
 ```
 
 ## Menus
@@ -457,16 +467,69 @@ bind-key -n C-h if-shell -F "#{pane_at_left}" "send-keys C-h" "select-pane -L"
 
 ### Client variables
 
+Each of these describes one client: the row's client in `list-clients -F`, the client named by
+`display-message -c`, and otherwise the most recently active client of the session. With no
+client attached, the identity variables (`client_name`, `client_pid`, `client_readonly`,
+`client_flags`, `client_control_mode`) are empty, as in tmux.
+
 | Variable | Description |
 |----------|-------------|
+| `#{client_name}` / `#{client_tty}` | Name of the client, `/dev/pts/<pid>`. Unique across the `-L` namespace and kept when the client switches session |
+| `#{client_pid}` | PID of the attached client process (a TUI, `attach -r` or `-CC` client) |
+| `#{client_readonly}` | `1` for a client attached with `attach -r` (or `-f read-only`), else `0` |
+| `#{client_flags}` | tmux style flag list, for example `attached,read-only,UTF-8` (also `focused`, `control-mode`) |
+| `#{client_control_mode}` | `1` for a `-CC` control mode client |
 | `#{client_width}` / `#{client_height}` | Size of the client terminal |
 | `#{client_prefix}` | `1` if the prefix key was pressed |
 | `#{client_key_table}` | Key table the client is currently in, for example `root` |
-| `#{client_pid}` | PID of the client process |
 | `#{client_session}` / `#{client_last_session}` | Current and previous session of the client |
 | `#{client_activity}` / `#{client_created}` | Timestamps for the client |
 | `#{client_activity_string}` / `#{client_created_string}` | The same, already formatted |
 | `#{client_termname}` / `#{client_termtype}` | Terminal type reported by the client |
+| `#{client_termfeatures}` | Comma-separated terminal features reported at attach for the selected client; empty with no client |
+
+Feature reporting covers these terminal profiles:
+
+| Terminal | Features |
+|---|---|
+| Windows Terminal 1.4+ | `256,RGB,hyperlinks,title` |
+| WezTerm release `20240203-110809-5046fc22` (February 3, 2024) | `256,RGB,hyperlinks,title` |
+| Alacritty 0.11+ | `256,RGB,hyperlinks,title` |
+| Classic Windows console, Windows 10 1703+ | `256,RGB,title` |
+| ANSI-enabled ConEmu | `256,RGB,title` |
+
+These capabilities are documented in the [WT 1.4 release](https://github.com/microsoft/terminal/releases/tag/v1.4.3141.0),
+[WezTerm's release-pinned escape reference](https://github.com/wezterm/wezterm/blob/5046fc225992db6ba2ef8812743fadfdfe4b184a/docs/escape-sequences.md),
+[Alacritty's 0.11 changelog](https://github.com/alacritty/alacritty/blob/8dbaa0bbd308a72075910ff32d8ffcca09ae3529/CHANGELOG.md),
+and Microsoft's [Creators Update console colour announcement](https://devblogs.microsoft.com/commandline/windows-10-creators-update-whats-new-in-bashwsl-windows-console/).
+Windows Terminal and Alacritty environment markers name the application but provide no reliable version.
+Clients from either terminal advertise all four features; releases before the listed versions may lack OSC 8.
+Terminal settings control whether titles change or hyperlinks can be opened.
+
+The client recognizes a classic console by its `ConsoleWindowClass` window class. It also checks that
+stdout is a VT-enabled console output buffer and the Windows build is 15063 or later. This works on
+visible and hidden desktops.
+ConPTY uses the distinct `PseudoConsoleWindow` class in the
+[Microsoft implementation](https://github.com/microsoft/terminal/blob/62445ae3d02979a9289b5894043df7ac95103f0c/src/interactivity/base/InteractivityFactory.cpp).
+Redirected output and failed console queries use the compatibility fallback.
+
+The ConEmu profile requires a nonempty `ConEmuPID` and exact `ConEmuANSI=ON`.
+Competing host hints (`WT_SESSION`, `WT_PROFILE_ID`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`,
+`TERMINAL_EMULATOR`, `WEZTERM_PANE`, or `ALACRITTY_LOG`) and SSH hints (`SSH_CONNECTION`, `SSH_CLIENT`,
+or `SSH_TTY`) put ConEmu and classic-console clients on the compatibility fallback, even when their values
+are empty. Incomplete ConEmu hints use that fallback too.
+
+All other environments retain `256,RGB,hyperlinks,title` as a compatibility assumption, not verified
+capability support. Clients that send no valid report receive the independently owned four-bit server
+fallback. Detection uses the attaching client's environment and passive local console observations at each
+attachment, including reconnection. It does not probe the terminal. `terminal-features` configuration and
+feature-based output gating are not implemented; OSC 8 forwarding is unchanged.
+
+The optional attach argument is `features=0x<hex digits>`, an unsigned 64-bit mask. Leading zeroes
+are optional. Bits 0, 1, 2, and 3 represent `256`, `RGB`, `hyperlinks`, and `title`, respectively.
+Unknown bits are retained, but only known feature names appear in `client_termfeatures`.
+Malformed or overflowing reports are ignored without rejecting the attachment; a zero mask is valid
+and produces an empty feature list.
 
 ### Server, host and misc variables
 
@@ -479,7 +542,7 @@ bind-key -n C-h if-shell -F "#{pane_at_left}" "send-keys C-h" "select-pane -L"
 | `#{server_instance}` | Stable identity of the `-L` namespace. Constant while the namespace is up, whichever of its servers answers; changes only after a genuine restart. Empty for a namespace that has no server |
 | `#{version}` | psmux version, for example `3.3.7` |
 | `#{start_time}` | Server start time |
-| `#{socket_path}` | Path of the server's discovery files |
+| `#{socket_path}` | The server that answered: `<psmux dir>/default`, `<psmux dir>/<label>` under `-L`, or the `-S` path |
 | `#{history_size}` | Lines currently held in the pane's scrollback |
 | `#{alternate_on}` | `1` if the pane is on the alternate screen |
 | `#{mouse_any_flag}` | `1` if the pane has any mouse tracking mode on (DECSET 1000, 1002 or 1003) |
@@ -488,7 +551,7 @@ bind-key -n C-h if-shell -F "#{pane_at_left}" "send-keys C-h" "select-pane -L"
 | `#{mouse_all_flag}` | `1` if the pane enabled any event tracking, DECSET 1003 |
 | `#{mouse_utf8_flag}` | `1` if the pane enabled UTF-8 mouse reporting, DECSET 1005 |
 | `#{mouse_sgr_flag}` | `1` if the pane enabled SGR mouse reporting, DECSET 1006 |
-| `#{current_file}` | Config file being parsed, during config parsing |
+| `#{current_file}` | Config file being parsed, during config parsing and while a command read from it runs |
 
 ### Options as format variables
 
@@ -527,10 +590,6 @@ rather than live state. They exist for tmux format compatibility. Do not build l
 | `#{pane_start_path}` / `#{pane_tabs}` | empty |
 | `#{cursor_flag}` | `0` |
 | `#{scroll_region_upper}` | `0` |
-| `#{client_name}` / `#{client_tty}` | `client0` |
-| `#{client_control_mode}` | `0` |
-| `#{client_flags}` | `focused` |
-| `#{client_termfeatures}` | a fixed string |
 | `#{client_utf8}` | `1` |
 | `#{client_cell_width}` / `#{client_cell_height}` | a fixed value |
 | `#{client_written}` / `#{client_discarded}` | `0` |
@@ -942,14 +1001,11 @@ to spawn is reported on the status bar and is likewise never recorded.
 ## Interactive Choosers
 
 ```powershell
-# Interactive session/window/pane tree browser
-psmux choose-tree
-
-# Show only sessions
-psmux choose-tree -s
-
-# Show only windows
+# Window tree of every session, the chooser prefix+w opens
 psmux choose-tree -w
+
+# Session list, the chooser prefix+s opens
+psmux choose-tree -s
 
 # Interactive buffer picker (enter=paste, d=delete)
 psmux choose-buffer
@@ -1068,6 +1124,12 @@ psmux list-sessions
 This is useful for running completely separate psmux environments, for example one for
 development and one for monitoring. On disk the state files become `<namespace>__<session>.*`
 under `~\.psmux\`.
+
+Because `__` joins the namespace and the session name on disk, a session in the default
+namespace (no `-L`) cannot have `__` in its name: `new-session` and `rename-session` refuse it
+with `invalid session: NAME`. A session named `a__b` would otherwise share its files with
+session `b` of `-L a`. Under `-L` any name works, including one that starts with the namespace
+itself (`psmux -L work new-session -s work__x`, then `-t work__x`).
 
 ## Key Binding Management
 
@@ -1311,6 +1373,7 @@ tmux), and `unbind-key -a -T copy-mode-vi` takes all of them.
 | `middle-line` | Move to the middle visible line |
 | `bottom-line` | Move to the bottom visible line |
 | `history-top` | Move to the top of the scrollback |
+| `goto-line <n>` | Move the view to line `n`, counted the way `copy-mode-line-numbers` counts |
 | `history-bottom` | Move to the live bottom of the scrollback |
 | `next-paragraph` | Move to the next blank line |
 | `previous-paragraph` | Move to the previous blank line |
@@ -1347,7 +1410,7 @@ tmux), and `unbind-key -a -T copy-mode-vi` takes all of them.
 |------|-------------|
 | `begin-selection` | Start a selection at the cursor |
 | `stop-selection` | Stop extending the selection without clearing it |
-| `clear-selection` | Discard the selection |
+| `clear-selection` | Discard the selection and stay in copy mode (Escape with `mode-keys vi`) |
 | `select-line` | Select the whole current line |
 | `select-word` | Select the word under the cursor |
 | `rectangle-toggle` | Toggle block (rectangular) selection |
@@ -1377,11 +1440,10 @@ viewport scrolls to bring an off screen match into view.
 | Name | Description |
 |------|-------------|
 | `cancel` | Leave copy mode |
-| `refresh-from-pane` | Toggle live refresh of the copy mode view from the running pane (psmux extension) |
-| `refresh-toggle` | Synonym of `refresh-from-pane` (psmux extension) |
+| `refresh-from-pane` | Copy the pane's current output into copy mode once, keeping the line at the top of the view (tmux 3.4 to 3.7c, bound to `r`). `refresh-now` is an accepted synonym |
+| `refresh-on` / `refresh-off` / `refresh-toggle` | Turn on, off or toggle automatic refresh: copy mode takes a new copy whenever the pane prints, following the output while the cursor is on the last row at the live bottom, and pausing during a selection (tmux after 3.7c) |
 
-`copy-line`, `refresh-from-pane` and `refresh-toggle` have no tmux equivalent. Everything else in
-these tables is named the same way it is in tmux.
+`copy-line` has no tmux equivalent. Everything else in these tables is named the same way it is in tmux.
 
 ## Session Groups
 
@@ -1415,30 +1477,28 @@ psmux server -g backend -s api
 
 ## User Defined Command Aliases
 
-`command-alias` maps a short name to a command line:
+`command-alias` maps a short name to a command line. As in tmux it is an array option:
 
 ```tmux
-set -g command-alias 'sph=split-window -h'
-set -g command-alias 'bigger=resize-pane -R 20'
+set -s command-alias[10] 'sph=split-window -h'
+set -s command-alias[11] 'bigger=resize-pane -R 20'
 ```
 
 ```powershell
-psmux show-options | Select-String command-alias
-# command-alias "sph=split-window -h"
+psmux show-options -s command-alias
+# command-alias[0] split-pane=split-window
+# ...                                        (tmux's six defaults, 0 to 5)
+# command-alias[10] "sph=split-window -h"
+# command-alias[11] "bigger=resize-pane -R 20"
+
+psmux sph -d    # runs split-window -h -d
 ```
 
-Aliases are resolved by the server's command dispatcher, which is the path a key binding takes.
-They are **not** resolved by the psmux CLI front end:
-
-```powershell
-psmux sph
-# psmux: unknown command: sph
-```
-
-The same asymmetry applies to the config file and hook execution path and to the control mode
-dispatcher, which also report `unknown command` for an alias. Treat `command-alias` as a
-key binding convenience rather than as a way to add a new CLI verb, and use a PowerShell function
-or an alias in your profile if you want a short name on the command line.
+An alias resolves on every route: the CLI, key bindings, the command prompt, hooks, `source-file`
+and control mode. The CLI asks the server for its aliases only when the name is not a psmux
+command, so an alias that reuses a command's name (`ls`) does not apply to `psmux ls`. See
+[configuration.md, "Command Aliases"](configuration.md#command-aliases) for `-a`, `-u` and the
+form without an index.
 
 ## Prompt History
 
@@ -1478,6 +1538,15 @@ psmux -t alpha list-panes -F '#{pane_id} #{pane_left},#{pane_top}'
 
 `move-pane` behaves the same way and also removes the pane from the source window. Use `-h` or
 `-v` to choose the split direction and `-d` to avoid focusing the transplanted pane.
+
+The moved pane belongs to its new session from then on, as in tmux. If it was the last pane of
+the source session, that session is gone (`ls` and `has-session` no longer see it and the name is
+free again), and `kill-session` on the source no longer touches a pane that was moved out of it.
+The source server process keeps hosting the console in the background and exits by itself when the
+pane exits or is killed. If that process is ended some other way, the pane in the new session
+turns dead like any exited pane: `pane-exited` or `pane-died` fires and `remain-on-exit` decides
+whether it stays. One difference from tmux remains: pane ids are per server in psmux, so the moved
+pane gets a new `%id` in its new session.
 
 ## Mouse Wire Commands
 

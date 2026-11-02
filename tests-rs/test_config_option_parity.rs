@@ -22,7 +22,17 @@ fn app() -> AppState {
 /// out so this test cannot disturb its neighbours.
 fn non_default_value(name: &str) -> Option<&'static str> {
     Some(match name {
-        "priority" | "bold-is-bright" | "codepoint-widths" => return None,
+        // program-status flips the process wide PROGRAM_STATUS_ENABLED switch
+        // that every pane parser thread reads; test_program_status covers it.
+        "priority" | "bold-is-bright" | "codepoint-widths" | "program-status" => return None,
+        // server-mode (#798) is fixed when a server starts: a running server
+        // only accepts the mode it runs in, so there is no other value to
+        // sweep. tests-rs/test_issue798_server_mode_switch.rs covers it.
+        "server-mode" => return None,
+        // input-buffer-size sets the process wide limit every pane parser
+        // holds a sixel DCS to, so sweeping it could drop or keep an image in
+        // a neighbouring test. test_issue919_input_buffer_size covers it.
+        "input-buffer-size" => return None,
         "escape-time" => "123",
         "focus-events" => "on",
         "history-limit" => "4321",
@@ -32,6 +42,7 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "default-terminal" => "screen-256color",
         "copy-command" => "clip.exe",
         "terminal-overrides" => "xterm*:smcup@:rmcup@",
+        "command-alias" => "sp=split-window",
         "exit-empty" => "off",
         "prefix" => "C-a",
         "prefix2" => "C-q",
@@ -41,8 +52,10 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "display-panes-time" => "2345",
         "repeat-time" => "600",
         "mouse" => "off",
+        "sixel" => "off",
         "scroll-enter-copy-mode" => "off",
         "mouse-drag-enter-copy-mode" => "on",
+        "ctrl-wheel-zoom" => "on",
         "pwsh-mouse-selection" => "on",
         "mouse-selection" => "off",
         "mouse-selection-force" => "on",
@@ -51,6 +64,9 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "copy-mode-line-numbers" => "relative",
         "copy-mode-line-number-style" => "fg=red",
         "copy-mode-current-line-number-style" => "fg=blue",
+        "copy-mode-match-style" => "bg=green",
+        "copy-mode-current-match-style" => "bg=blue",
+        "copy-mode-mark-style" => "bg=yellow",
         "status" => "off",
         "status-position" => "top",
         "status-interval" => "7",
@@ -60,6 +76,8 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "status-left-length" => "22",
         "status-right-length" => "33",
         "status-style" => "bg=blue",
+        "status-bg" => "red",
+        "status-fg" => "colour7",
         "status-left-style" => "fg=red",
         "status-right-style" => "fg=cyan",
         "message-style" => "bg=red",
@@ -75,6 +93,7 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "set-titles" => "on",
         "set-titles-string" => "X#S",
         "word-separators" => " ,",
+        "key-table" => "mytbl",
         "allow-passthrough" => "on",
         "allow-rename" => "off",
         "allow-set-title" => "on",
@@ -84,14 +103,15 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "prediction-dimming" => "on",
         "allow-predictions" => "on",
         "warm" => "off",
-        "warm-pool-size" => "3",
+        "warm-pool-size" => "5",
         "cursor-style" => "block",
-        "cursor-blink" => "off",
+        "cursor-blink" => "on",
         "claude-code-fix-tty" => "off",
         "claude-code-force-interactive" => "off",
         "automatic-rename" => "off",
         "monitor-activity" => "on",
-        "remain-on-exit" => "on",
+        "remain-on-exit" => "key",
+        "remain-on-exit-format" => "bye #{pane_dead_status}",
         "aggressive-resize" => "on",
         "main-pane-width" => "50",
         "main-pane-height" => "40",
@@ -109,6 +129,8 @@ fn non_default_value(name: &str) -> Option<&'static str> {
         "pane-active-border-style" => "fg=blue",
         "pane-border-lines" => "double",
         "pane-border-hover-style" => "fg=cyan",
+        "extended-keys" => "always",
+        "extended-keys-format" => "csi-u",
         "message-limit" => "77",
         "history-file-limit" => "88",
         other => panic!(

@@ -59,7 +59,7 @@ impl portable_pty::MasterPty for StubMasterPty {
 #[cfg(test)]
 pub(crate) fn stub_pane_pty(
     size: portable_pty::PtySize,
-) -> (Box<dyn portable_pty::MasterPty>, Box<dyn io::Write + Send>) {
+) -> (Box<dyn portable_pty::MasterPty>, Box<dyn crate::pane::PaneInputSink>) {
     (Box::new(StubMasterPty { size: std::sync::Mutex::new(size) }), Box::new(io::sink()))
 }
 
@@ -423,6 +423,10 @@ pub struct WinInfo {
     #[serde(default)] pub bell: bool,
     #[serde(default)] pub last: bool,
     #[serde(default)] pub tab_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ps_status: Option<crate::program_status::Status>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ps_panes: Vec<crate::program_status::PaneInfo>,
     #[serde(default)] pub idx: usize,
     /// This window's OWN `window-status-*-style`, when it set one (#648).
     ///
@@ -459,7 +463,7 @@ pub enum LayoutSimple {
 
 pub fn list_windows_json(app: &AppState) -> io::Result<String> {
     let mut v: Vec<WinInfo> = Vec::new();
-    for (i, w) in app.windows.iter().enumerate() { v.push(WinInfo { id: w.id, name: w.name.clone(), active: i == app.active_idx, activity: w.activity_flag, bell: w.bell_flag, last: i == app.last_window_idx, tab_text: String::new(), idx: app.win_display_index(i), ws_style: None, wsc_style: None, wsa_style: None, wsb_style: None, wsl_style: None }); }
+    for (i, w) in app.windows.iter().enumerate() { v.push(WinInfo { id: w.id, name: w.name.clone(), active: i == app.active_idx, activity: w.activity_flag, bell: w.bell_flag, last: app.last_window_pos() == Some(i), tab_text: String::new(), ps_status: crate::program_status::window_status(w), ps_panes: crate::program_status::window_records(w), idx: app.win_display_index(i), ws_style: None, wsc_style: None, wsa_style: None, wsb_style: None, wsl_style: None }); }
     let s = serde_json::to_string(&v).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("json error: {e}")))?;
     Ok(s)
 }
@@ -477,7 +481,8 @@ pub fn list_windows_tmux(app: &AppState) -> String {
     let mut lines = Vec::new();
     for (i, w) in app.windows.iter().enumerate() {
         let flag = if i == app.active_idx { "*" } else if w.activity_flag { "#" } else { "-" };
-        let pane_count = count_panes(&w.root);
+        // The window's floats are panes of it, the way tmux counts them.
+        let pane_count = count_panes(&w.root) + w.floating.len();
         let (width, height) = if let Some(p) = active_pane(&w.root, &w.active_path) {
             (p.last_cols, p.last_rows)
         } else { (120, 30) };
@@ -497,6 +502,13 @@ pub fn list_tree_json(app: &AppState) -> io::Result<String> {
     for (i, w) in app.windows.iter().enumerate() {
         let mut panes = Vec::new();
         collect_panes(&w.root, &mut panes);
+        // The window's floats are panes of it, so `choose-tree` lists them.
+        // tmux walks one pane list per window and a float is in it, which is
+        // why its tree shows a float and this one did not.
+        panes.extend(w.floating.iter().map(|fp| PaneInfo {
+            id: fp.pane.id,
+            title: if fp.title.is_empty() { fp.pane.title.clone() } else { fp.title.clone() },
+        }));
         v.push(WinTree { id: w.id, name: w.name.clone(), active: i == app.active_idx, panes, idx: app.win_display_index(i) });
     }
     let s = serde_json::to_string(&v).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("json error: {e}")))?;
@@ -647,6 +659,12 @@ pub struct ClaimArgs {
     /// nothing can be observed under the standby's pool name and no second
     /// request can fail and leave the name lost.
     pub window_name: Option<String>,
+    /// `-E`: the same environment block as `-e`, inline as hex, so a current
+    /// standby does not have to open a file the client has just written
+    /// (`client_env::own_environment_hex`). `-e` is still sent for a standby
+    /// that predates this flag; it parses `-E` as an unknown flag and its value
+    /// as a third positional, which it ignores.
+    pub env_inline: Option<String>,
 }
 
 /// Split a `claim-session` line into its positionals and its flags.
@@ -676,6 +694,11 @@ pub fn parse_claim_args_full(args: &[&str]) -> ClaimArgs {
             i += 2;
             continue;
         }
+        if a == "-E" {
+            parsed.env_inline = args.get(i + 1).map(|s| (*s).to_string());
+            i += 2;
+            continue;
+        }
         if !a.starts_with('-') {
             parsed.positionals.push(a.to_string());
         }
@@ -699,10 +722,75 @@ pub fn quote_arg_if_needed(s: &str) -> String {
         || s.chars().any(char::is_whitespace)
         || s.contains('"')
         || s.contains('\'')
+        // An argv element ending in `;` is data on the CLI route (only a
+        // lone `;` separates there, cli::split_cli_command_list), but bare on
+        // the wire the server's splitter now reads `word;` as the end of a
+        // command, as tmux's command string lexer does (#734 follow up).
+        // Quoted it stays one argument. A lone `;` is a separator either way
+        // and a modified `;` key (`M-;`) is left raw for bind-key.
+        || (s.len() > 1 && s.ends_with(';') && !s.ends_with("\\;")
+            && !crate::config::is_modified_semicolon_key(s))
     {
         quote_arg(s)
     } else {
         s.to_string()
+    }
+}
+
+/// An argv as one wire line whose arguments the server reads back unchanged:
+/// each argument that needs it is quoted ([`quote_arg_if_needed`]), so one
+/// holding `cmd1 \; cmd2` stays one argument instead of being cut at the
+/// separator by the server's line splitter.
+pub fn quoted_wire_line<S: AsRef<str>>(argv: &[S]) -> String {
+    argv.iter().map(|a| quote_arg_if_needed(a.as_ref())).collect::<Vec<_>>().join(" ")
+}
+
+/// The wire line for a CLI `bind-key` argv (`argv[0]` is the command name).
+///
+/// tmux keeps every argument of the bound command as its own argument, so
+/// `bind-key Y if-shell 'cond' 'set -g @k yes' 'set -g @k no'` binds an
+/// if-shell with three arguments. Joining argv with spaces flattened it to
+/// `if-shell cond set -g @k yes set -g @k no`, which no longer means anything.
+/// So each argument that needs it is quoted, EXCEPT when the bound command is
+/// one single argument: that one is a command string (tmux parses a lone
+/// argument as a command list, `bind x "split-window -h"`), and goes raw.
+pub fn bind_key_wire_line<S: AsRef<str>>(argv: &[S]) -> String {
+    let argv: Vec<&str> = argv.iter().map(|s| s.as_ref()).collect();
+    // Skip bind-key's own flags to find the key; what follows is the command.
+    let mut i = 1;
+    while i < argv.len() {
+        match argv[i] {
+            "-T" | "-N" => i += 2,
+            a if a.starts_with('-') && a.len() > 1 && a != "--" => i += 1,
+            "--" => { i += 1; break; }
+            _ => break,
+        }
+    }
+    let tail_start = i + 1; // argv[i] is the key
+    let single_tail = argv.len() == tail_start + 1;
+    let words: Vec<String> = argv.iter().enumerate().map(|(n, a)| {
+        if n == 0 || (single_tail && n == tail_start) {
+            a.to_string()
+        } else {
+            quote_arg_if_needed(a)
+        }
+    }).collect();
+    if words.len() <= tail_start {
+        return words.join(" ");
+    }
+    // A bound command LIST (`bind x 'a; b'`, `bind x a \; b`) has to reach
+    // the server as one statement: bare on the wire, the server's line
+    // splitter cut it at the `;`, bound the first command and RAN the rest
+    // at once (tmux binds the whole list). A brace block keeps it together;
+    // bind_command_list unwraps it again on the server.
+    let head = words[..tail_start].join(" ");
+    let tail = words[tail_start..].join(" ");
+    let subs = crate::config::split_chained_commands_pub(&tail);
+    let balanced = crate::config::block_depth_map(&tail.chars().collect::<Vec<_>>()).is_some();
+    if subs.len() > 1 && balanced {
+        format!("{} {{ {} }}", head, subs.join(" ; "))
+    } else {
+        format!("{} {}", head, tail)
     }
 }
 
@@ -730,7 +818,9 @@ pub fn parse_cat_file_sink(cmd: &str) -> Option<(String, bool)> {
     let trimmed = cmd.trim();
     // PowerShell aliases are case-insensitive, so `CAT`/`Cat` hit the same
     // Get-Content trap as `cat` — match the word the same way.
-    if trimmed.len() < 3 || !trimmed[..3].eq_ignore_ascii_case("cat") {
+    // `get`, not `[..3]`: byte 3 of `caé ...` falls inside the é, and the
+    // slice used to panic the server on a pipe-pane command (#712 audit).
+    if !trimmed.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("cat")) {
         return None;
     }
     let rest = &trimmed[3..];
@@ -906,6 +996,135 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push_str(&format!("{:02x}", b));
     }
     out
+}
+
+/// The longest prefix of `s` that is at most `max_bytes` bytes long and ends
+/// on a char boundary.
+///
+/// `&s[..max_bytes]` panics when byte `max_bytes` falls inside a multi byte
+/// character (#712: the -CC relay thread died on a box drawing line), so every
+/// byte budgeted cut of text that can hold non ASCII goes through here.
+pub fn str_prefix_within(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// The window of `s` a prompt `cols` wide shows with the cursor visible, and
+/// the column that cursor falls in.
+///
+/// A prompt keeps its cursor as a byte offset, so the column it belongs in is
+/// the display WIDTH of the text before it and not the offset itself: eight
+/// box drawing characters are 24 bytes and 8 columns, and drawing the cursor
+/// at column 24 put it 16 past the text (#741).
+///
+/// The window follows tmux. When the cursor would fall past the right edge,
+/// the text scrolls so the cursor stays inside instead of being drawn outside
+/// the prompt (`status.c:937` to `:944`, tag 3.7c, where `pcursor` is
+/// `utf8_strwidth(prompt_buffer, prompt_index)` and the drawing starts
+/// `offset` columns in). A character straddling the left edge of the window is
+/// dropped whole, as tmux's per character redraw drops it.
+///
+/// Returns `(text to draw, column of the cursor within it)`.
+pub fn prompt_window(s: &str, cursor: usize, cols: usize) -> (&str, usize) {
+    // A prompt with no room at all. Reachable: the caller hands over the box
+    // width less the two columns of its ": " prefix.
+    if cols == 0 {
+        return ("", 0);
+    }
+    let before = str_prefix_within(s, cursor);
+    // Measured the way the pane's grid measures, which `grid_cells` explains.
+    // The prompt used to add up `UnicodeWidthChar` per character, which
+    // disagreed with the grid of the same psmux: a heart with a variation
+    // selector is one cell of two columns in a pane (#533) while the prompt
+    // counted one column, so the cursor sat on top of the next character.
+    let pcursor = grid_width(before);
+    // One column is kept for the cursor itself, so a cursor at the end of a
+    // full line still has somewhere to sit.
+    let offset = if pcursor >= cols { pcursor - cols + 1 } else { 0 };
+    let start = cell_start_at_least(s, offset);
+    let col = grid_width(&s[..start]);
+    let shown = str_prefix_within_cols(&s[start..], cols);
+    // `col` is where the shown text really starts. It is `offset` unless a
+    // wide character straddled the edge and was dropped, which starts the
+    // text one column later; the cursor is measured from the same origin as
+    // the text drawn at column 0, so it stays right after what precedes it
+    // instead of one blank cell further (#741 follow up). tmux's
+    // `pcursor - offset` is one column off its own redraw in that case.
+    (shown, pcursor.saturating_sub(col))
+}
+
+/// The longest prefix of `s` whose display width is at most `max_cols`
+/// columns (wide CJK and emoji count 2). For titles cut to a box width,
+/// where a byte budget would both split characters and miscount columns.
+pub fn str_prefix_within_cols(s: &str, max_cols: usize) -> &str {
+    let mut used = 0usize;
+    for (i, w) in grid_cells(s) {
+        if used + w > max_cols {
+            return &s[..i];
+        }
+        used += w;
+    }
+    s
+}
+
+/// Where each cell of `s` starts, and how many columns it takes, counted the
+/// way the pane's grid counts.
+///
+/// The prompt is drawn into the same terminal as the pane, so it has to count
+/// the same way the pane does, or the two disagree inside one psmux. The
+/// grid folds an emoji cluster into one cell the way tmux's
+/// `screen_write_combine` does: a variation selector sequence (#533, #750), a
+/// ZWJ sequence, a skin tone pair and a regional indicator pair are each one
+/// cell of two columns (#749). `vt100::str_cells` walks the very rule the
+/// grid writes with (`vt100::width::join`), so there is one opinion and not
+/// two to keep in step.
+fn grid_cells(s: &str) -> Vec<(usize, usize)> {
+    vt100::str_cells(s)
+}
+
+/// Columns `s` takes in the grid's reckoning.
+fn grid_width(s: &str) -> usize {
+    grid_cells(s).iter().map(|(_, w)| w).sum()
+}
+
+/// Byte offset of the first cell of `s` at or past `cols` columns in, or the
+/// end of the string when it is narrower than that.
+///
+/// This is where a scrolled prompt starts drawing. A cell straddling that
+/// edge goes with the part scrolled off, which is what tmux's per character
+/// redraw does with it.
+fn cell_start_at_least(s: &str, cols: usize) -> usize {
+    if cols == 0 {
+        return 0;
+    }
+    let mut at = 0usize;
+    for (i, w) in grid_cells(s) {
+        if at >= cols {
+            return i;
+        }
+        at += w;
+    }
+    s.len()
+}
+
+/// Remove the whole character that ends at byte offset `cursor` (Backspace
+/// in a line editor whose cursor is a byte offset). `cursor` inside a
+/// character is first floored to a boundary. Returns false at offset 0.
+pub fn str_remove_char_before(s: &mut String, cursor: usize) -> bool {
+    let cur = str_prefix_within(s, cursor).len();
+    match s[..cur].chars().next_back() {
+        Some(ch) => {
+            s.remove(cur - ch.len_utf8());
+            true
+        }
+        None => false,
+    }
 }
 
 /// Decode the output of [`hex_encode`].  `None` for an odd length or any
@@ -1328,6 +1547,17 @@ fn vis_encode(src: &str, escape_tab: bool, escape_nl: bool) -> String {
     out
 }
 
+/// The log `display-message -v` prints before its result. tmux's
+/// FORMAT_VERBOSE logs every step of the parse (format.c format_log); psmux
+/// logs the first and last of those lines, which are the template and the
+/// result exactly as tmux words them:
+///
+///   # expanding format: #{session_name}
+///   # result is: s
+pub fn display_verbose_trace(template: &str, result: &str) -> String {
+    format!("# expanding format: {}\n# result is: {}\n", template, result)
+}
+
 /// Encode a string the way tmux encodes the stdout of `display-message -p`.
 ///
 /// `display-message` prints through `server_client_print(tc, 0, evb)`
@@ -1393,3 +1623,23 @@ mod tests_issue560_quote_arg_control_bytes;
 #[cfg(test)]
 #[path = "../tests-rs/test_pipe_pane_cat_file_sink.rs"]
 mod tests_pipe_pane_cat_file_sink;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue712_str_prefix_within.rs"]
+mod tests_issue712_str_prefix_within;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue741_prompt_cursor_column.rs"]
+mod tests_issue741_prompt_cursor_column;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue741_prompt_window_edges.rs"]
+mod tests_issue741_prompt_window_edges;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue712_util_audit.rs"]
+mod tests_issue712_util_audit;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue750_prompt_emoji_width.rs"]
+mod test_issue750_prompt_emoji_width;

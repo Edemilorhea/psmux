@@ -117,7 +117,7 @@ fn issue690_relative_flags_are_the_whole_operation() {
 
     let last = select_window_requests(&["-l"], None, Some(0), false, None).0;
     assert_eq!(last.len(), 1);
-    assert!(matches!(last[0], CtrlReq::LastWindow));
+    assert!(matches!(last[0], CtrlReq::LastWindow { .. }));
 
     // ... and with a session-only -t, which is how the suites spell it.
     assert_eq!(count(&["-p"], None, false, Some("sess")), 1);
@@ -136,7 +136,9 @@ fn issue690_relative_beats_an_id_target_too() {
 #[test]
 fn issue690_no_target_emits_nothing() {
     assert_eq!(count(&[], None, false, None), 0);
-    assert_eq!(count(&["-T"], None, true, None), 0);
+    // `-T` with no target names the current window, which it toggles away
+    // from (cmd-select-window.c:131-138): one request, still at most one.
+    assert_eq!(count(&["-T"], None, true, None), 1);
 }
 
 #[test]

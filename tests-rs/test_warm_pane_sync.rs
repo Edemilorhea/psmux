@@ -131,12 +131,14 @@ fn resize_to_same_size_is_noop() {
         last_dv: 0,
         last_change: now,
         trace_settled: false,
+        ready_via_backstop: false,
+        spawn_cwd: None,
         host_colors: None,
     });
 
     assert!(matches!(for_resize(&app, 40, 120), WarmPaneSync::Noop));
-    assert!(matches!(for_resize(&app, 41, 120), WarmPaneSync::Respawn(_)));
-    assert!(matches!(for_resize(&app, 40, 121), WarmPaneSync::Respawn(_)));
+    assert!(matches!(for_resize(&app, 41, 120), WarmPaneSync::RespawnKeepInflight(_)));
+    assert!(matches!(for_resize(&app, 40, 121), WarmPaneSync::RespawnKeepInflight(_)));
 }
 
 #[test]
@@ -145,7 +147,7 @@ fn resize_with_no_warm_pane_returns_respawn() {
     // "do nothing"; for_resize returning Respawn lets `apply` notice
     // and possibly spawn a fresh warm pane at the new size.
     let app = fresh_app();
-    assert!(matches!(for_resize(&app, 30, 80), WarmPaneSync::Respawn(_)));
+    assert!(matches!(for_resize(&app, 30, 80), WarmPaneSync::RespawnKeepInflight(_)));
 }
 
 // ── for_host_colors_change: the palette is baked into the child ─────
@@ -175,6 +177,8 @@ fn push_spare_with_palette(app: &mut AppState, planted: Option<crate::types::Hos
         last_dv: 0,
         last_change: now,
         trace_settled: false,
+        ready_via_backstop: false,
+        spawn_cwd: None,
         host_colors: planted,
     });
 }
@@ -196,7 +200,7 @@ fn host_colors_report_retires_a_spare_that_has_no_palette() {
     app.host_colors = Some(palette((0x11, 0x22, 0x33)));
     assert!(matches!(
         crate::warm_pane_sync::for_host_colors_change(&app),
-        WarmPaneSync::Respawn(_)
+        WarmPaneSync::RespawnKeepInflight(_)
     ));
     app.warm_pane.kill_all();
 }
@@ -254,6 +258,21 @@ fn post_config_env_vars_respawn() {
     let mut app = fresh_app();
     app.environment.insert("MY_VAR".to_string(), "hello".to_string());
     assert!(matches!(for_post_config(&app), WarmPaneSync::Respawn(_)));
+}
+
+/// A config `set-environment -g` keeps its value in the process environment,
+/// not in `app.environment` (#775), so the early pane, spawned before the
+/// config ran, must still be respawned to inherit it (test_env_shim 1.5).
+#[test]
+fn post_config_global_env_set_respawns() {
+    let mut app = fresh_app();
+    let args = crate::environ::parse_set_environment(&["-g", "PSMUX_T775_GLOBAL_SET", "v"]).unwrap();
+    let _lock = crate::util::lock_test_env();
+    crate::environ::apply_set(&mut app.environment, &mut app.env_scopes, &args);
+    let verdict = for_post_config(&app);
+    std::env::remove_var("PSMUX_T775_GLOBAL_SET");
+    assert!(app.environment.is_empty(), "a global value is not a session entry");
+    assert!(matches!(verdict, WarmPaneSync::Respawn(_)), "the early pane lacks the config's global value");
 }
 
 #[test]

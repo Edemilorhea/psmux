@@ -28,6 +28,119 @@ pub fn is_warm_session(base: &str) -> bool {
     base == "__warm__" || base.ends_with("____warm__")
 }
 
+/// Registry base of namespace `ns`'s warm standby: `__warm__` for the default
+/// namespace, `<ns>____warm__` for a named one.
+pub fn warm_base_for(ns: Option<&str>) -> String {
+    match ns {
+        Some(n) => format!("{}____warm__", n),
+        None => "__warm__".to_string(),
+    }
+}
+
+/// The warm standby of namespace `ns` when it is HELD (issue #734): unclaimed,
+/// `exit-empty` off, still registered. That is psmux's form of the empty
+/// server `tmux start-server \; set -g exit-empty off` leaves running, so
+/// untargeted commands must reach it while the namespace has no session.
+///
+/// Both files are required: the `.held` marker says the standby is holding,
+/// the `.port` file says it is still registered (a claim or a shutdown removes
+/// it first). A marker left behind by a crash is therefore inert.
+pub fn held_warm_base_in(dir: &std::path::Path, ns: Option<&str>) -> Option<String> {
+    let base = warm_base_for(ns);
+    let held = dir.join(format!("{}.held", base)).is_file();
+    let registered = dir.join(format!("{}.port", base)).is_file();
+    (held && registered).then_some(base)
+}
+
+/// Write or remove a standby's `.held` marker (issue #734). `held` is true
+/// while the server is an unclaimed standby with `exit-empty` off.
+pub fn set_held_marker(base: &str, held: bool) {
+    let path = crate::paths::held_file(base);
+    if held {
+        let _ = std::fs::write(&path, std::process::id().to_string());
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Environment variable through which `start-server` hands the standby it just
+/// started to the commands queued after it (issue #734). Set only on those
+/// child invocations, never in a server's environment.
+pub const ROUTE_WARM_ENV: &str = "PSMUX_ROUTE_WARM";
+
+/// Whether `new-session` must claim the namespace's standby whatever its flags
+/// (issue #734). True when the namespace has no session and its standby is the
+/// empty server a client may already have identified: held, or named by the
+/// `start-server` this command is queued behind (`route_warm`).
+pub fn cli_must_claim_standby(dir: &std::path::Path, ns: Option<&str>, route_warm: Option<&str>) -> bool {
+    if resolve_last_session_name_ns_in(dir, ns).is_some() {
+        return false;
+    }
+    let warm = warm_base_for(ns);
+    let named = route_warm == Some(warm.as_str()) && dir.join(format!("{}.port", warm)).is_file();
+    named || held_warm_base_in(dir, ns).is_some()
+}
+
+/// Commands that finish a held claim (issue #734): the claim renames the
+/// standby and re-homes it to `-c`, but cannot replace the shell it is
+/// already running or change its size. A command (`initial_cmd`, the shell
+/// form, or `raw_cmd`, the argv after `--`) replaces the pane in place, which
+/// keeps the server, the only identity a held claim promises, unchanged.
+pub fn held_claim_followups(
+    initial_cmd: Option<&str>,
+    raw_cmd: Option<&[String]>,
+    start_dir: Option<&str>,
+    width: Option<u16>,
+    height: Option<u16>,
+) -> Vec<String> {
+    use crate::util::quote_arg;
+    let mut lines = Vec::new();
+    let command: Option<String> = match (raw_cmd, initial_cmd) {
+        (Some(argv), _) if !argv.is_empty() => {
+            Some(argv.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "))
+        }
+        (_, Some(cmd)) if !cmd.trim().is_empty() => Some(quote_arg(cmd)),
+        _ => None,
+    };
+    if let Some(command) = command {
+        let mut line = String::from("respawn-pane -k");
+        if let Some(dir) = start_dir {
+            line.push_str(" -c ");
+            line.push_str(&quote_arg(dir));
+        }
+        line.push_str(" -- ");
+        line.push_str(&command);
+        line.push('\n');
+        lines.push(line);
+    }
+    if width.is_some() || height.is_some() {
+        let mut line = String::from("resize-window");
+        if let Some(w) = width {
+            line.push_str(&format!(" -x {}", w));
+        }
+        if let Some(h) = height {
+            line.push_str(&format!(" -y {}", h));
+        }
+        line.push('\n');
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether a CLI may address the standby `target` directly: it is held, or the
+/// `start-server` that owns this command queue named it.
+pub fn warm_target_addressable(target: &str) -> bool {
+    if !is_warm_session(target) {
+        return false;
+    }
+    if env::var(ROUTE_WARM_ENV).ok().as_deref() == Some(target) {
+        return true;
+    }
+    let dir = std::path::PathBuf::from(crate::paths::psmux_dir());
+    let ns = target.strip_suffix("____warm__");
+    held_warm_base_in(&dir, ns).as_deref() == Some(target)
+}
+
 /// The `-L` socket namespace a registry base name belongs to.
 ///
 /// A namespaced session is stored as `<ns>__<name>`, so the namespace is the
@@ -43,6 +156,168 @@ pub fn session_namespace(full: &str) -> Option<&str> {
         Some((ns, _)) if !ns.is_empty() => Some(ns),
         _ => None,
     }
+}
+
+/// The registry base (port file stem) a session name addresses under `ns`.
+///
+/// A user types the short name (`sess`) inside `-L ns`, while routing state
+/// such as `PSMUX_TARGET_SESSION` and a resolved `$N` id already carry the
+/// on disk name (`ns__sess`). Adding the prefix only when it is missing maps
+/// both spellings onto the same identity, so the prefix is never doubled.
+///
+/// A session may itself be named `ns__x` (discussion #844): its base is
+/// `ns__ns__x`, so when that registry entry exists the name is read as a
+/// session name and prefixed like any other. Otherwise `ns__x` is taken to be
+/// a base already, as before.
+pub fn namespaced_session_base(ns: Option<&str>, name: &str) -> String {
+    namespaced_session_base_with(ns, name, |base| {
+        std::path::Path::new(&crate::paths::port_file(base)).exists()
+    })
+}
+
+/// [`namespaced_session_base`] with the registry lookup passed in, so the rule
+/// can be tested without a data dir. `registered(base)` says whether a session
+/// with that base exists.
+pub fn namespaced_session_base_with(
+    ns: Option<&str>,
+    name: &str,
+    registered: impl Fn(&str) -> bool,
+) -> String {
+    match ns {
+        Some(n) if !n.is_empty() => {
+            let prefixed = session_name_base(ns, name);
+            if !name.starts_with(&format!("{}__", n)) || registered(&prefixed) {
+                prefixed
+            } else {
+                name.to_string()
+            }
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// The registry base a session NAMED `name` gets under namespace `ns`: the
+/// name with the `<ns>__` prefix under `-L`, the name alone otherwise. This is
+/// what `AppState::port_file_base` writes, so a new or renamed session must be
+/// checked against this and never against [`namespaced_session_base`], which
+/// reads a `-t` that may already be a base.
+pub fn session_name_base(ns: Option<&str>, name: &str) -> String {
+    match ns {
+        Some(n) => format!("{}__{}", n, name),
+        None => name.to_string(),
+    }
+}
+
+/// The first character of `name` that Windows cannot keep in a file name, if
+/// any: `< > : " / \ | ? *` and the control characters 0x00 to 0x1F.
+///
+/// Every registry file of a session is named after it (`<base>.port`,
+/// `.key`, `.pid`, `.sid`), so such a name never reaches the registry as
+/// itself: `a:b` is written as the NTFS alternate data streams `b.port` and
+/// so on of a file named `a`, and `a/b` or `a\b` points into a directory
+/// that does not exist. The server then runs with no registry entry anyone
+/// can find (`ls` says no server is running, `has-session` fails) and is
+/// orphaned with its warm standby. The same holds for a `-L` namespace,
+/// which starts every base. tmux keeps any valid UTF-8 name because it keeps
+/// its sessions in memory; psmux cannot, so it refuses the name up front.
+///
+/// Trailing dots and spaces and device names such as `CON` are not refused:
+/// the name is never the end of a file name (an extension always follows),
+/// and `CON.port` is an ordinary file on the Windows versions psmux runs on.
+pub fn unstorable_name_char(name: &str) -> Option<char> {
+    name.chars()
+        .find(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || u32::from(*c) < 0x20)
+}
+
+/// The error for a `-L` namespace that cannot be stored (see
+/// [`unstorable_name_char`]), or None when it can.
+pub fn invalid_socket_name_error(ns: &str) -> Option<String> {
+    unstorable_name_char(ns)
+        .map(|_| format!("invalid socket name: {}", crate::util::visual_escape_message(ns)))
+}
+
+/// Why `name` cannot be the name of a new or renamed session in namespace
+/// `ns`, as the error line to print, or None when it can.
+///
+/// The registry stores session `B` of `-L A` as `A__B` and a default namespace
+/// session under its name alone, so a default namespace session named `A__B`
+/// would share every registry file with `-L A`'s `B` and be read back as
+/// belonging to namespace `A` (discussion #844): listed and killed there,
+/// missing from its own `ls`. The file names cannot change without breaking
+/// the tools that read them, so the default namespace refuses `__` in a
+/// session name, as tmux refuses a name it cannot store (`invalid session:`).
+/// Under `-L` a name may contain `__`: the base splits at the first `__`.
+///
+/// A name with a character Windows cannot keep in a file name is refused
+/// first, in every namespace (see [`unstorable_name_char`]).
+pub fn reserved_session_name_error(ns: Option<&str>, name: &str) -> Option<String> {
+    if unstorable_name_char(name).is_some() {
+        return Some(format!("invalid session name: {}", crate::util::visual_escape_message(name)));
+    }
+    let in_default = ns.is_none_or(|n| n.is_empty());
+    if in_default && name.contains("__") {
+        Some(format!(
+            "invalid session: {} (psmux stores the sessions of -L NAME as NAME__session, \
+             so a session outside -L cannot have __ in its name)",
+            name
+        ))
+    } else {
+        None
+    }
+}
+
+/// The session `switch-client -t/-n/-p/-l` goes to, as a registry base.
+///
+/// `all_sessions` is the sorted list of bases in this server's namespace `ns`
+/// and `current` is this server's own base. `-t` takes the name a user types
+/// (`sess`) or the base (`ns__sess`), exactly or as a prefix. `-n`/`-p` step
+/// through the list and wrap, as tmux's session_next_session and
+/// session_previous_session do (cmd-switch-client.c). `-l` is the client's
+/// own previous session, while it is still alive and is not this one (tmux:
+/// `tc->last_session != NULL && session_alive(tc->last_session)`).
+pub fn resolve_switch_client(
+    flag: char,
+    target: &str,
+    current: &str,
+    all_sessions: &[String],
+    last: Option<&str>,
+    ns: Option<&str>,
+) -> Option<String> {
+    match flag {
+        't' => {
+            if target.is_empty() {
+                return None;
+            }
+            let want = namespaced_session_base(ns, target);
+            if all_sessions.iter().any(|s| s == &want) {
+                Some(want)
+            } else {
+                all_sessions.iter().find(|s| s.starts_with(&want)).cloned()
+            }
+        }
+        'n' => match all_sessions.iter().position(|s| s == current) {
+            Some(i) if i + 1 < all_sessions.len() => Some(all_sessions[i + 1].clone()),
+            _ => all_sessions.first().cloned(),
+        },
+        'p' => match all_sessions.iter().position(|s| s == current) {
+            Some(i) if i > 0 => Some(all_sessions[i - 1].clone()),
+            _ => all_sessions.last().cloned(),
+        },
+        'l' => last
+            .filter(|s| !s.is_empty() && *s != current && all_sessions.iter().any(|a| a == s))
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Whether two session names denote the same session under namespace `ns`.
+///
+/// Either side may be the short name or the namespaced registry base. This is
+/// what a CLI must use to decide whether a `sess:win` target leaves the
+/// routed session: comparing the raw strings read `ns__sess` and `sess` as two
+/// different sessions.
+pub fn same_session_identity(ns: Option<&str>, a: &str, b: &str) -> bool {
+    namespaced_session_base(ns, a) == namespaced_session_base(ns, b)
 }
 
 /// Whether the registry base `base` belongs to namespace `ns`.
@@ -406,7 +681,7 @@ fn cleanup_stale_port_files_in(psmux_dir: &Path) {
 /// Registry file extensions that only ever exist as satellites of a `.port`
 /// entry. Anything else in the data dir (`next_session_id`, its `.lock`, debug
 /// logs, the `instances/` and `servers/` subdirectories) is never touched.
-const ORPHAN_REGISTRY_EXTS: &[&str] = &["sid", "key", "pid", "spawnlock", "act"];
+const ORPHAN_REGISTRY_EXTS: &[&str] = &["sid", "key", "pid", "spawnlock", "act", "held"];
 
 /// How long a `.port`-less registry file must sit untouched before it is
 /// considered abandoned (issue #530).
@@ -591,7 +866,7 @@ where
 /// teardown that already removed the `.pid` have no anchor at all, which is
 /// precisely the abandoned case.
 fn orphan_anchor_pid(path: &Path, ext: &str) -> Option<u32> {
-    let body = if ext == "spawnlock" {
+    let body = if ext == "spawnlock" || ext == "held" {
         std::fs::read_to_string(path).ok()?
     } else {
         std::fs::read_to_string(path.with_extension("pid")).ok()?
@@ -617,8 +892,21 @@ fn pid_owns_live_server(pid: u32) -> bool {
     // handle and would otherwise prune a live server's satellites.
     match crate::platform::process_info::get_process_name_or_snapshot(pid) {
         None => false,
-        Some(name) => PSMUX_SERVER_IMAGE_NAMES.contains(&name.to_ascii_lowercase().as_str()),
+        Some(name) => {
+            let name = name.to_ascii_lowercase();
+            // A renamed binary's servers carry its own image name. Answering
+            // "live" only keeps files, the safe direction for this sweep.
+            PSMUX_SERVER_IMAGE_NAMES.contains(&name.as_str())
+                || own_image_stem().as_deref() == Some(name.as_str())
+        }
     }
+}
+
+/// Lower-case file stem of the running executable, e.g. `psmux-dev` for a
+/// renamed copy, so registry readers recognise servers it started itself.
+fn own_image_stem() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.file_stem()?.to_string_lossy().to_ascii_lowercase())
 }
 
 /// Instance-token file names (`instances/<prefix>-<hash>`) that a namespace with
@@ -1037,7 +1325,10 @@ pub fn kill_servers_in_scope(
                         let _ = stream.flush();
                         let _ = stream.shutdown(std::net::Shutdown::Write);
                         // Wait for the server to exit (EOF = done).
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+                        // Longer than the server's own hold (KILL_SERVER_HOLD),
+                        // so the EOF that ends this wait is the server exiting
+                        // after its reaper, not this timeout (#686).
+                        let _ = stream.set_read_timeout(Some(crate::warm_pane_sync::KILL_SERVER_HOLD + Duration::from_millis(1000)));
                         let mut buf = [0u8; 64];
                         loop {
                             match std::io::Read::read(&mut stream, &mut buf) {
@@ -1623,7 +1914,24 @@ where
     let pid_path = port_path.with_extension("pid");
     // Tolerate both `pid` and `pid:creation_filetime` bodies (the latter written
     // so kill-server can verify identity); the anchor only needs the pid.
-    let (pid, _creation) = parse_pid_file_contents(&std::fs::read_to_string(&pid_path).ok()?)?;
+    let (pid, creation) = parse_pid_file_contents(&std::fs::read_to_string(&pid_path).ok()?)?;
+    pid_anchor_verdict_for(&pid_path, pid, creation, name_of, crate::platform::process_kill::process_creation_time)
+}
+
+/// The verdict half of [`pid_anchor_verdict_with`] once the `.pid` body is
+/// parsed, with the creation time lookup injected as well so a test can drive
+/// a renamed server image without spawning one.
+fn pid_anchor_verdict_for<F, C>(
+    pid_path: &Path,
+    pid: u32,
+    recorded_creation: Option<u64>,
+    name_of: F,
+    creation_of: C,
+) -> Option<bool>
+where
+    F: Fn(u32) -> Option<String>,
+    C: Fn(u32) -> Option<u64>,
+{
     let name = match name_of(pid) {
         // No such process anywhere on the machine — not openable AND not in the
         // process table. That is a genuinely dead PID, so the #448 fast reap
@@ -1642,14 +1950,27 @@ where
         Some(n) => n.to_ascii_lowercase(),
     };
     if !PSMUX_SERVER_IMAGE_NAMES.contains(&name.as_str()) {
+        // An image psmux does not know by name is still our server when it is
+        // the very process that wrote the `.pid`: the recorded creation time
+        // pins identity exactly, so a recycled PID can never match it. This is
+        // what keeps a copied or renamed binary (`psmux-dev.exe`, a pinned
+        // `pr123.exe`) usable; judging by name alone made its own CLI call its
+        // freshly started server dead, so `new-session -d` exited 0 and every
+        // later command said "no server running", and a psmux.exe CLI sharing
+        // the data dir deleted the live server's registry files.
+        if let (Some(recorded), Some(created)) = (recorded_creation, creation_of(pid)) {
+            if recorded == created {
+                return Some(true);
+            }
+        }
         // PID recycled by an unrelated application; our server is gone.
         return Some(false);
     }
     // PID-reuse guard (same idea as the #447 reaper guard): a psmux process
     // created well AFTER the .pid file was last written cannot be the server
     // that wrote it. When either timestamp is unavailable, err towards alive.
-    if let Some(created_ft) = crate::platform::process_kill::process_creation_time(pid) {
-        if let Some(mtime_ft) = std::fs::metadata(&pid_path)
+    if let Some(created_ft) = creation_of(pid) {
+        if let Some(mtime_ft) = std::fs::metadata(pid_path)
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(system_time_to_filetime_ticks)
@@ -1821,6 +2142,9 @@ pub(crate) fn remove_session_registry_files(port_path: &Path) {
     // keep ranking in bare CLI routing.
     let act_path = port_path.with_extension("act");
     let _ = std::fs::remove_file(&act_path);
+    // And a standby's `.held` marker (issue #734).
+    let held_path = port_path.with_extension("held");
+    let _ = std::fs::remove_file(&held_path);
 }
 
 /// Outcome of a single AUTH handshake against the listener on a port.
@@ -1989,6 +2313,42 @@ pub fn validate_auth_key(key: &str) -> Option<&str> {
     Some(k)
 }
 
+/// Open a control protocol connection to the server of `session_name` (a
+/// registry base name): read its port and key files, connect, authenticate
+/// and announce `mode` (`CONTROL`, `CONTROL_QUIET` or `CONTROL_NOECHO`).
+/// Returns a buffered reader and a writer on the same socket. The error says
+/// which step failed.
+pub fn open_control_connection(
+    session_name: &str,
+    mode: &str,
+) -> io::Result<(std::io::BufReader<std::net::TcpStream>, std::net::TcpStream)> {
+    use std::io::BufRead as _;
+    let port_str = std::fs::read_to_string(crate::paths::port_file(session_name)).map_err(|_| {
+        io::Error::new(io::ErrorKind::NotFound, format!("session '{}' not found (no port file)", session_name))
+    })?;
+    let port: u16 = port_str.trim().parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupted port file"))?;
+    let key_raw = std::fs::read_to_string(crate::paths::key_file(session_name))
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "session key file not found"))?;
+    let key = validate_auth_key(&key_raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid session key"))?;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
+        io::Error::new(io::ErrorKind::ConnectionRefused, format!("cannot connect to session: {}", e))
+    })?;
+    let _ = stream.set_nodelay(true);
+    write!(stream, "AUTH {}\n", key)?;
+    stream.flush()?;
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    let mut ok_line = String::new();
+    reader.read_line(&mut ok_line)?;
+    if !ok_line.trim().starts_with("OK") {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("auth failed: {}", ok_line.trim())));
+    }
+    write!(stream, "{}\n", mode)?;
+    stream.flush()?;
+    Ok((reader, stream))
+}
+
 /// Send an authenticated command to a server (fire-and-forget).
 ///
 /// Validates the key against CRLF/NUL injection. Silently no-ops on a
@@ -2027,6 +2387,12 @@ pub fn send_auth_cmd_response(addr: &str, key: &str, cmd: &[u8]) -> io::Result<S
     let _ = write!(s, "AUTH {}\n", key);
     let _ = std::io::Write::write_all(&mut s, cmd);
     let _ = s.flush();
+    // Nothing more is coming from this side: say so, so the server's reader
+    // sees end of input and closes the connection as soon as it has answered.
+    // Without it the reply's EOF waited out the server's 10 ms read timeout on
+    // the next line (measured on the warm claim: OK written at 83 ms, the CLI
+    // saw it end at 98 ms), which is the same half-close `send_control` does.
+    let _ = s.shutdown(std::net::Shutdown::Write);
     let mut br = std::io::BufReader::new(std::io::Read::take(&mut s, MAX_AUTHED_RESPONSE_BYTES));
     let mut auth_line = String::new();
     let _ = std::io::BufRead::read_line(&mut br, &mut auth_line);
@@ -2137,6 +2503,36 @@ pub fn fetch_authed_response(
 ) -> Option<String> {
     let mut br = open_authed(addr, key, cmd, connect_timeout, read_timeout)?;
     read_authed_line(&mut br)
+}
+
+/// Like `fetch_authed_response`, but the first line of the reply comes back
+/// as it was sent, with only its line ending taken off: no trimming, and an
+/// empty line or one that reads `OK` is a payload like any other. The server
+/// always acknowledges AUTH with `OK` before it answers, so exactly one such
+/// line is skipped. For text whose spaces matter, such as a paste buffer.
+pub fn fetch_authed_first_line_raw(
+    addr: &str,
+    key: &str,
+    cmd: &[u8],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Option<String> {
+    let mut br = open_authed(addr, key, cmd, connect_timeout, read_timeout)?;
+    let mut ack = String::new();
+    if std::io::BufRead::read_line(&mut br, &mut ack).ok()? == 0 || ack.trim_end() != "OK" {
+        return None;
+    }
+    let mut line = String::new();
+    if std::io::BufRead::read_line(&mut br, &mut line).ok()? == 0 {
+        return None;
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Some(line)
 }
 
 /// Like `fetch_authed_response` but returns the entire response body
@@ -2344,6 +2740,71 @@ pub fn classify_sessions_parallel(
     })
 }
 
+/// What one server answered to a registry wide listing (`list-sessions`,
+/// `list-windows -a`, `list-panes -a`), which talk to every server in the
+/// namespace over their own raw socket instead of `send_control_with_response`.
+#[derive(Debug, PartialEq)]
+pub enum RegistryReply {
+    /// The first reply line after the AUTH ack (possibly empty: a `-F` format
+    /// may legitimately expand to nothing).
+    Line(String),
+    /// The server refused the connection; holds its reason without `ERROR:`.
+    Refused(String),
+    /// Nothing came back in time, or the connection closed without a reply.
+    NoReply,
+}
+
+/// Read the AUTH ack and the first reply line of a registry listing.
+///
+/// A refusal is recognised by the MISSING `OK` ack, not by matching its text:
+/// the server writes `ERROR: Authentication required` or `ERROR: Invalid
+/// session key` INSTEAD of the ack, while a `-F` reply that starts with the
+/// word ERROR still comes after it. The old exact string check let the
+/// invalid key refusal through as a session row, and the discarded read result
+/// made a timed out read look like an empty `-F` expansion (issue #809).
+pub fn read_registry_reply<R: io::BufRead>(br: &mut R) -> RegistryReply {
+    let mut ack = String::new();
+    match br.read_line(&mut ack) {
+        Ok(0) | Err(_) => return RegistryReply::NoReply,
+        Ok(_) => {}
+    }
+    let ack = ack.trim();
+    if ack != "OK" {
+        return RegistryReply::Refused(
+            ack.strip_prefix("ERROR:").map(str::trim).unwrap_or(ack).to_string(),
+        );
+    }
+    let mut line = String::new();
+    match br.read_line(&mut line) {
+        // The server ends every reply with a newline, so even an empty
+        // expansion is Ok(1); EOF here means the reply never came.
+        Ok(0) | Err(_) => RegistryReply::NoReply,
+        Ok(_) => RegistryReply::Line(line),
+    }
+}
+
+/// Report a server that a registry listing could not read, unless it turned
+/// out to be shutting down meanwhile (its pid anchor is dead or its `.port`
+/// is gone), which is a normal race with `kill-server` and not a failure.
+/// Returns true when it reported one, so the caller exits non-zero.
+pub fn report_unreadable_registry_server(cmd: &str, base: &str, display_name: &str, reply: &RegistryReply) -> bool {
+    if registry_pid_anchor_alive(base) == Some(false) {
+        return false;
+    }
+    if let Some(p) = crate::paths::port_file_opt(base) {
+        if !Path::new(&p).exists() {
+            return false;
+        }
+    }
+    let reason = match reply {
+        RegistryReply::Refused(r) if !r.is_empty() => r.to_lowercase(),
+        RegistryReply::Refused(_) => "refused".to_string(),
+        _ => "no response from server (timed out)".to_string(),
+    };
+    eprintln!("psmux: {}: session {}: {}", cmd, display_name, reason);
+    true
+}
+
 /// PID-anchor liveness for the session registered under `base`, for
 /// enumeration paths (e.g. CLI `list-sessions`) that would otherwise pay a
 /// TCP connect timeout per dead entry. Some(false) = definitively dead
@@ -2357,6 +2818,150 @@ pub fn registry_pid_anchor_alive(base: &str) -> Option<bool> {
 ///
 /// Used when a probe proves the session is dead. Safe against a live server:
 /// it re-creates these files on its next 5s registry tick.
+/// The file name a registry path is actually stored under, or `None` when
+/// nothing is there.
+///
+/// The data directory is case-insensitive on Windows, so opening
+/// `REPRO-CASE.port` succeeds on a file created as `repro-case.port`. The
+/// directory entry still remembers the spelling it was created with, and that
+/// spelling is the stored session name (issue #774). `FindFirstFileW` on a path
+/// without wildcards is a single lookup that returns that entry's real name.
+#[cfg(windows)]
+pub fn stored_file_name(path: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    if path.contains(['*', '?']) {
+        return None;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let h = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(h) };
+    let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+    Some(String::from_utf16_lossy(&data.cFileName[..len]))
+}
+
+#[cfg(not(windows))]
+pub fn stored_file_name(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if p.exists() {
+        p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string())
+    } else {
+        None
+    }
+}
+
+/// Is `stored` a different spelling of the requested registry base `base`?
+///
+/// tmux compares session names with `strcmp` (`session_find`, and the prefix
+/// and `fnmatch` fallbacks in `cmd_find_get_session` are case-sensitive too),
+/// so a session name that differs only in case is a different session. The
+/// `-L` namespace part of a base (`<ns>__`) is not part of the session name and
+/// is left out of the comparison: only the session name is held to tmux's rule.
+pub fn session_spelling_differs(base: &str, stored: &str) -> bool {
+    if base == stored {
+        return false;
+    }
+    match (base.split_once("__"), stored.split_once("__")) {
+        (Some((_, b)), Some((_, s))) => b != s,
+        _ => true,
+    }
+}
+
+/// The stored name of the live registry entry that a lookup of `base` lands on
+/// when it is spelled differently, or `None` when there is no entry or the
+/// spelling is exact (issue #774).
+///
+/// Every registry lookup opens `<base>.port`, which on a case-insensitive data
+/// directory finds a session whose name differs only in case. Callers resolving
+/// an explicit session target must treat `Some` as "no such session".
+pub fn registry_case_variant(base: &str) -> Option<String> {
+    let path = crate::paths::port_file_opt(base)?;
+    let stored = stored_file_name(&path)?;
+    let stem = stored.strip_suffix(".port").or_else(|| {
+        // The extension itself is stored as created; compare it loosely.
+        let n = stored.len().checked_sub(5)?;
+        stored.get(n..).filter(|e| e.eq_ignore_ascii_case(".port")).map(|_| &stored[..n])
+    })?;
+    if session_spelling_differs(base, stem) {
+        Some(stem.to_string())
+    } else {
+        None
+    }
+}
+
+/// The live session that would be overwritten if the session registered as
+/// `current_base` were renamed to `new_base`, by its stored registry base.
+///
+/// tmux refuses `rename-session` onto an existing name with `duplicate
+/// session: NAME` (`cmd-rename-session.c`). psmux had no such check: the rename
+/// wrote its files over the other session's, orphaning a live server. On the
+/// case-insensitive data directory the same happens for a name that differs
+/// only in case (issue #774), so the slot is checked by its stored spelling.
+/// Renaming a session to another spelling of its own name lands on its own
+/// files and is allowed, as in tmux.
+pub fn rename_blocker(current_base: &str, new_base: &str) -> Option<String> {
+    if new_base == current_base {
+        return None;
+    }
+    let path = crate::paths::port_file_opt(new_base)?;
+    let stored = stored_file_name(&path)?;
+    let n = stored.len().checked_sub(5)?;
+    let stem = stored.get(..n)?.to_string();
+    if stem == current_base {
+        return None;
+    }
+    let alive = match registry_pid_anchor_alive(new_base) {
+        Some(v) => v,
+        None => std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .map(|port| {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+            })
+            .unwrap_or(false),
+    };
+    if alive { Some(stem) } else { None }
+}
+
+/// The user-facing session name of a registry base: the `<ns>__` prefix of
+/// `-L ns` removed.
+pub fn display_session_name<'a>(ns: Option<&str>, base: &'a str) -> &'a str {
+    match ns {
+        Some(n) if !n.is_empty() => base.strip_prefix(&format!("{}__", n)).unwrap_or(base),
+        _ => base,
+    }
+}
+
+/// Make the registry files of `base` carry exactly that spelling (issue #774).
+///
+/// `std::fs::write` over an existing file keeps the old directory entry, so a
+/// file left behind by a session spelled differently would keep its spelling
+/// under a new server and the case-exact lookup would then miss the session
+/// that owns it. A case-only rename fixes the entry in place.
+pub fn heal_registry_spelling(base: &str) {
+    for path in [
+        crate::paths::port_file(base),
+        crate::paths::key_file(base),
+        crate::paths::sid_file(base),
+        crate::paths::pid_file(base),
+    ] {
+        let Some(stored) = stored_file_name(&path) else { continue };
+        let wanted = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+        if wanted.as_deref() != Some(stored.as_str()) {
+            let from = Path::new(&path).with_file_name(&stored);
+            let _ = std::fs::rename(&from, &path);
+        }
+    }
+}
+
 pub fn remove_session_registry(base: &str) {
     let Some(port_path) = crate::paths::port_file_opt(base) else {
         return;
@@ -2371,8 +2976,9 @@ pub fn send_control(line: String) -> io::Result<()> {
             target, env::var("PSMUX_TARGET_FULL").ok(),
             env::args().collect::<Vec<_>>(), line.trim());
     }
-    // Never target a warm (standby) session — resolve to a real session instead
-    if is_warm_session(&target) {
+    // Never target a warm (standby) session, resolve to a real session instead,
+    // unless it is the namespace's held empty server (issue #734).
+    if is_warm_session(&target) && !warm_target_addressable(&target) {
         // Extract namespace from warm session name (e.g. "foo____warm__" -> Some("foo"))
         let ns = target.strip_suffix("____warm__").map(|s| s.to_string());
         target = resolve_last_session_name_ns(ns.as_deref()).unwrap_or_else(|| "default".to_string());
@@ -2423,21 +3029,141 @@ pub fn send_control(line: String) -> io::Result<()> {
 }
 
 pub fn send_control_with_response(line: String) -> io::Result<String> {
+    send_control_with_response_bounded(line, Some(Duration::from_millis(3000)))
+}
+
+/// [`send_control_with_response`] for a command whose reply comes only once
+/// the work it starts has finished: a forwarded `if-shell` (a shell condition,
+/// then the chosen branch, which may create a session), a forwarded
+/// `run-shell`, and `source-file`. A tmux client waits for its command list
+/// however long it runs (client.c leaves only on the server's MSG_EXIT). The
+/// 3 s read bound made a slow condition or session creation look like no
+/// answer, and the CLI then ran the command a SECOND time locally while the
+/// server was still running the first: a duplicate session, a run-shell body
+/// run twice (#734 follow up). The connect stays bounded.
+pub fn send_control_with_response_wait(line: String) -> io::Result<String> {
+    send_control_with_response_bounded(line, None)
+}
+
+fn control_endpoint(line: &str) -> io::Result<(u16, String, Option<String>)> {
     let mut target = env::var("PSMUX_TARGET_SESSION").ok().unwrap_or_else(|| "default".to_string());
     if env::var("PSMUX_ROUTE_DEBUG").is_ok() {
         eprintln!("[route] send_control_with_response target={:?} full={:?} argv={:?} line={:?}",
             target, env::var("PSMUX_TARGET_FULL").ok(),
             env::args().collect::<Vec<_>>(), line.trim());
     }
-    // Never target a warm (standby) session — resolve to a real session instead
-    if is_warm_session(&target) {
+    // Never target a warm (standby) session, resolve to a real session instead,
+    // unless it is the namespace's held empty server (issue #734).
+    if is_warm_session(&target) && !warm_target_addressable(&target) {
         let ns = target.strip_suffix("____warm__").map(|s| s.to_string());
         target = resolve_last_session_name_ns(ns.as_deref()).unwrap_or_else(|| "default".to_string());
     }
-    let full_target = env::var("PSMUX_TARGET_FULL").ok();
+    // Every CLI command that talks to the server comes through here, so the
+    // error stays the one it always printed: a missing or unreadable port
+    // file is "no server running", with no OS error text appended.
     let path = crate::paths::port_file(&target);
-    let port = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u16>().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::Other, format!("no server running on session '{}'", target)))?.clone();
-    let session_key = read_session_key(&target).unwrap_or_default();
+    let port = std::fs::read_to_string(&path).ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, format!("no server running on session '{}'", target)))?;
+    Ok((port, read_session_key(&target).unwrap_or_default(), env::var("PSMUX_TARGET_FULL").ok()))
+}
+
+fn send_control_with_response_bounded(line: String, read_timeout: Option<Duration>) -> io::Result<String> {
+    let (port, key, target) = control_endpoint(&line)?;
+    exchange_on_port(port, &key, target.as_deref(), &line, read_timeout)
+}
+
+/// How the CLI's run-shell went: the server ran it and replied natively, or
+/// nothing was sent and the CLI does what psmux did before the native reply.
+pub(crate) enum RunShellRoute {
+    Native(crate::run_shell::CliReply),
+    /// No server is reachable, or it is from an older psmux. Nothing has been
+    /// submitted, so running the legacy way cannot run the command twice.
+    Legacy,
+}
+
+/// Whether the server takes a plain AUTH with this key: AUTH only, no
+/// command, then the connection closes. A server that refused the native
+/// AUTH but takes this one is from a psmux older than the native reply.
+fn plain_auth_accepted(port: u16, key: &str) -> bool {
+    use std::io::BufRead;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    if writeln!(stream, "AUTH {}", key).and_then(|_| stream.flush()).is_err() {
+        return false;
+    }
+    let Ok(clone) = stream.try_clone() else { return false };
+    let mut reply = String::new();
+    let ok = std::io::BufReader::new(clone).read_line(&mut reply).is_ok() && reply.trim_end() == "OK";
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    ok
+}
+
+/// Require native AUTH acknowledgement before submitting the shell command.
+/// Every failure after the command is submitted is an error, never a retry.
+/// Before that, no server or a server from an older psmux is
+/// [`RunShellRoute::Legacy`], so an upgrade does not break run-shell until the
+/// server restarts.
+pub(crate) fn send_run_shell_with_response(line: &str, cwd: &std::path::Path) -> io::Result<RunShellRoute> {
+    use base64::Engine;
+    // No port file: no server. Before the native reply psmux ran the command
+    // in the CLI then, and still does.
+    let Ok((port, key, target)) = control_endpoint(line) else { return Ok(RunShellRoute::Legacy) };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // A stale port file: nothing listens, nothing was sent.
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else {
+        return Ok(RunShellRoute::Legacy);
+    };
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    if let Err(e) = crate::run_shell::negotiate(&mut reader, &mut stream, &key) {
+        // Close the refused connection before any probe or legacy request.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        drop(reader);
+        drop(stream);
+        match e.kind() {
+            // Took the key, ignored the capability: an older server.
+            io::ErrorKind::Unsupported => return Ok(RunShellRoute::Legacy),
+            // An older server reads the capability as part of the key and
+            // refuses it with exactly this. Tell that from a wrong key with an
+            // AUTH only probe. Any other reply is an error, not a fallback.
+            io::ErrorKind::PermissionDenied
+                if e.to_string() == "ERROR: Invalid session key" && plain_auth_accepted(port, &key) =>
+            {
+                return Ok(RunShellRoute::Legacy)
+            }
+            _ => return Err(e),
+        }
+    }
+    reader.get_ref().set_read_timeout(None)?;
+    if let Some(target) = target { writeln!(stream, "TARGET {}", target)?; }
+    let cwd = base64::engine::general_purpose::STANDARD.encode(cwd.to_string_lossy().as_bytes());
+    // The only command submission point in this native path.
+    writeln!(stream, "CLIENT_CWD {}", cwd)?;
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    crate::run_shell::read_reply(&mut reader).map(RunShellRoute::Native)
+}
+
+/// One request to the server on `port` and its whole reply: AUTH, an optional
+/// TARGET line, `line`, then a half-close, and the reply read until the server
+/// closes, which a one-shot connection does only once the command has run.
+/// The AUTH `OK` is taken off, an authentication refusal is an error, and so
+/// is a reply cut off by `read_timeout` (None waits for the server).
+///
+/// The CLI reaches its server through this, and a source job reaches its own
+/// server through it one command at a time (issue #842): the end of the reply
+/// is what tells the job that the command before the next one is done.
+pub fn exchange_on_port(
+    port: u16,
+    session_key: &str,
+    full_target: Option<&str>,
+    line: &str,
+    read_timeout: Option<Duration>,
+) -> io::Result<String> {
     // Bounded connect: against a saturated listen backlog, a bare connect()
     // fails only after the ~21s Windows SYN-retransmit and surfaces as the
     // notorious `os error 10060`. A 1s timeout turns that into a fast, retryable
@@ -2446,9 +3172,9 @@ pub fn send_control_with_response(line: String) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "bad server address"))?;
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1000))?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(3000)));
+    let _ = stream.set_read_timeout(read_timeout);
     let _ = write!(stream, "AUTH {}\n", session_key);
-    if let Some(ref ft) = full_target {
+    if let Some(ft) = full_target {
         let _ = write!(stream, "TARGET {}\n", ft);
     }
     let _ = write!(stream, "{}", line);
@@ -2734,6 +3460,22 @@ pub fn resolve_routing_target(
     tmux_env: Option<&str>,
     psmux_dir: &std::path::Path,
 ) -> Option<String> {
+    resolve_routing_target_with(l_socket_name, tmux_env, psmux_dir, None)
+}
+
+/// [`resolve_routing_target`] for a command that may also land on a standby.
+///
+/// With no real session in the namespace, a namespace whose standby is HELD
+/// (`start-server` + `exit-empty off`, issue #734) routes to that standby,
+/// which is the empty server tmux would answer from. `route_warm` is the
+/// standby a `start-server` invocation named for the commands queued after it
+/// (`ROUTE_WARM_ENV`); it is honoured only when it is this namespace's.
+pub fn resolve_routing_target_with(
+    l_socket_name: Option<&str>,
+    tmux_env: Option<&str>,
+    psmux_dir: &std::path::Path,
+    route_warm: Option<&str>,
+) -> Option<String> {
     // Adopt the current server (named by `$TMUX`) only when it is in-namespace.
     if let Some(tmux_val) = tmux_env {
         if let Some(base) = session_base_owning_tmux_port(tmux_val, psmux_dir) {
@@ -2749,6 +3491,14 @@ pub fn resolve_routing_target(
     // Otherwise the most recent real session in the namespace,
     if let Some(name) = resolve_last_session_name_ns_in(psmux_dir, l_socket_name) {
         return Some(name);
+    }
+    // else the namespace's empty server, when there is one (issue #734),
+    let warm = warm_base_for(l_socket_name);
+    if route_warm == Some(warm.as_str()) {
+        return Some(warm);
+    }
+    if let Some(held) = held_warm_base_in(psmux_dir, l_socket_name) {
+        return Some(held);
     }
     // else a namespaced `X__default` so `-L X` never leaks to the un-namespaced
     // `default` server. With no `-L`, stay unresolved (the caller keeps "default").
@@ -3001,6 +3751,10 @@ mod tests_issue530_registry_pruning;
 mod tests_issue603_bare_routing;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue734_held_standby.rs"]
+mod tests_issue734_held_standby;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_picker_namespace_filter.rs"]
 mod tests_picker_namespace_filter;
 
@@ -3009,5 +3763,33 @@ mod tests_picker_namespace_filter;
 mod tests_issue650_cross_session_process_name;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_renamed_server_image_anchor.rs"]
+mod tests_renamed_server_image_anchor;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue698_counter_lock_missing_dir.rs"]
 mod tests_issue698_counter_lock_missing_dir;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_namespaced_session_identity.rs"]
+mod tests_namespaced_session_identity;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue774_session_name_case.rs"]
+mod tests_issue774_session_name_case;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue809_registry_reply.rs"]
+mod tests_issue809_registry_reply;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_switch_client_last_namespace.rs"]
+mod tests_switch_client_last_namespace;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_discussion844_namespace_names.rs"]
+mod tests_discussion844_namespace_names;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_unstorable_names.rs"]
+mod tests_unstorable_names;

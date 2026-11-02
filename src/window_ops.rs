@@ -394,10 +394,16 @@ pub(crate) fn wheel_auth_holds(pane: &mut Pane) -> bool {
 /// gate and #573's `PSMUX_FORCE_MOUSE` govern the opposite direction (whether
 /// psmux may write mouse DECSET OUT to the terminal), and are untouched.
 pub(crate) fn wheel_forced(pane: &Pane) -> bool {
-    if let Some(v) = pane.pane_options.get("@mouse-force") {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
-    }
-    crate::ssh_input::wheel_gate_forced()
+    wheel_force_option(pane).unwrap_or_else(crate::ssh_input::wheel_gate_forced)
+}
+
+fn wheel_force_option(pane: &Pane) -> Option<bool> {
+    pane.pane_options.get("@mouse-force").map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
 }
 
 /// The wheel-forwarding decision (#548 + #570): forward when the pane is on
@@ -407,7 +413,9 @@ pub(crate) fn wheel_forced(pane: &Pane) -> bool {
 /// `update_mouse_proto_owner` attributes to the shell).  Everything else
 /// gets copy-mode scrollback, exactly like tmux over a plain pane.
 pub(crate) fn pane_wheel_forward(pane: &Pane) -> bool {
-    pane_in_alt_screen(pane) || matches!(pane.mouse_proto_owner, Some((_, true)))
+    wheel_force_option(pane) == Some(true)
+        || pane_in_alt_screen(pane)
+        || matches!(pane.mouse_proto_owner, Some((_, true)))
 }
 
 /// Gate for mouse click/button forwarding.
@@ -495,7 +503,7 @@ pub fn pane_mouse_is_inert_motion(app: &AppState, pane_id: usize, button: u8) ->
     if button != 35 {
         return false;
     }
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         return false;
     }
     let Some(win) = app.windows.get(app.active_idx) else { return true };
@@ -918,6 +926,16 @@ pub(crate) fn record_bypass_applies(event_flags: u32) -> bool {
 ///   behavior (right-click=paste, scroll=copy-mode) before calling this.
 pub(crate) fn inject_mouse_combined(pane: &mut Pane, col: i16, row: i16, vt_button: u8, press: bool,
                           _button_state: u32, _event_flags: u32, win_name: &str) {
+    // select-pane -d (tmux PANE_INPUTOFF): a mouse event forwarded to the
+    // program is a key like any other in tmux (window_pane_key returns before
+    // input_key_pane), so it is dropped.  Every route that hands a mouse event
+    // to a pane's program comes through here; what psmux does with the mouse
+    // itself (focus, copy mode, resize) is not input and is unaffected.
+    if !pane.accepts_input() {
+        mouse_log(&format!("inject_mouse_combined: col={} row={} vt_btn={} press={} win={} -> DROPPED (pane input off)",
+            col, row, vt_button, press, win_name));
+        return;
+    }
     let vt_bridge = detect_vt_bridge(pane);
 
     if vt_bridge {
@@ -1172,6 +1190,9 @@ pub fn toggle_zoom(app: &mut AppState) {
 
 pub fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
     let (x, y) = map_client_coords(app, x, y);
+    // The line number gutter of each pane, for the pointer column to be
+    // brought back through (see `CopyGutter`).
+    let gutter = CopyGutter::snapshot(app);
     // Status bar tab clicks are handled client-side via select-window.
     // Only handle pane focus and border resize here.
     let status_row = app.last_window_area.y + app.last_window_area.height;
@@ -1212,8 +1233,10 @@ pub fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
     let mut rects: Vec<(Vec<usize>, Rect)> = Vec::new();
     compute_mouse_rects(win, app.last_window_area, &mut rects);
     let mut active_area: Option<Rect> = None;
+    let mut pressed_gutter = 0;
     for (path, area) in rects.iter() {
         if area.contains(ratatui::layout::Position { x, y }) {
+            pressed_gutter = gutter.over(path);
             win.active_path = path.clone();
             // Update MRU for clicked pane (tmux parity #70)
             if let Some(pid) = crate::tree::get_active_pane_id(&win.root, path) {
@@ -1223,11 +1246,11 @@ pub fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
         }
     }
 
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         app.copy_anchor = None;
         app.copy_pos_published = None;
         if let Some(area) = active_area {
-            let (row, col) = copy_cell_for_area(label.content(area), x, y);
+            let (row, col) = copy_cell_for_area(label.content(area), x, y, pressed_gutter);
             app.copy_pos = Some((row, col));
             // A press is not a drag: this cell is in the view on screen now, so
             // leave the endpoint unpinned.  Pinning here survived the press as
@@ -1274,6 +1297,9 @@ pub fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
 
 pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
     let (x, y) = map_client_coords(app, x, y);
+    // The line number gutter of each pane, for the pointer column to be
+    // brought back through (see `CopyGutter`).
+    let gutter = CopyGutter::snapshot(app);
 
     // A floating-pane drag moves or resizes the grabbed float, following the
     // cursor. Runs before any tiled handling and short-circuits it.
@@ -1317,7 +1343,7 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
     let mut rects: Vec<(Vec<usize>, Rect)> = Vec::new();
     compute_mouse_rects(win, app.last_window_area, &mut rects);
 
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         // Prefer the pane under the pointer; fall back to the active
         // (copy-mode) pane so a drag that leaves every pane rect still
         // extends the selection and can auto-scroll at the edges.
@@ -1326,8 +1352,8 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
             .or_else(|| rects.iter().find(|(p, _)| *p == win.active_path))
             .map(|(p, a)| (p.clone(), label.content(*a)));
         if let Some((path, area)) = target {
+            let (row, col) = copy_cell_for_area(area, x, y, gutter.over(&path));
             win.active_path = path;
-            let (row, col) = copy_cell_for_area(area, x, y);
             if app.copy_anchor.is_none() {
                 // Only start selection when mouse moves to a different cell
                 // than the click position. Prevents micro-drag jitter (#199).
@@ -1376,6 +1402,9 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
 
 pub fn remote_mouse_up(app: &mut AppState, x: u16, y: u16) {
     let (x, y) = map_client_coords(app, x, y);
+    // The line number gutter of each pane, for the pointer column to be
+    // brought back through (see `CopyGutter`).
+    let gutter = CopyGutter::snapshot(app);
     // End any floating-pane drag.
     if app.float_drag.is_some() {
         app.float_drag = None;
@@ -1386,7 +1415,13 @@ pub fn remote_mouse_up(app: &mut AppState, x: u16, y: u16) {
     let mut rects: Vec<(Vec<usize>, Rect)> = Vec::new();
     compute_mouse_rects(win, app.last_window_area, &mut rects);
 
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    // The release of the press that made a built-in double / triple click:
+    // tmux's MouseUp1Pane has no binding, so the word / line selection it
+    // just made stays until the 0.3s copy.
+    if app.click_finish_at.is_some() {
+        return;
+    }
+    if app.mode.in_copy() {
         // The release cell, kept for the #199 click guard only.  It must not
         // become the selection endpoint: tmux's `window_copy_drag_release`
         // only clears the drag state, and the cursor moves on drag or
@@ -1396,7 +1431,7 @@ pub fn remote_mouse_up(app: &mut AppState, x: u16, y: u16) {
         let mut release_cell = None;
         if let Some((path, area)) = rects.iter().find(|(_, area)| area.contains(ratatui::layout::Position { x, y })) {
             win.active_path = path.clone();
-            release_cell = Some(copy_cell_for_area(label.content(*area), x, y));
+            release_cell = Some(copy_cell_for_area(label.content(*area), x, y, gutter.over(path)));
             // Only a release with no drag endpoint of its own may position the
             // cursor — a press that belonged to another pane, or that arrived
             // before copy mode opened (#669).  Once a drag has anchored a
@@ -1563,10 +1598,57 @@ fn wheel_cell_for_area(area: Rect, x: u16, y: u16) -> (u16, u16) {
     (col, row)
 }
 
-fn copy_cell_for_area(area: Rect, x: u16, y: u16) -> (u16, u16) {
+/// The line number gutter each pane of the active window is measured over
+/// by a copy-mode mouse event.
+///
+/// The width belongs to the pane under the pointer, as tmux takes it from the
+/// pane the mouse event is for (`cmd_mouse_pane`, then
+/// `window_copy_cursor_unoffset` in `window_copy_start_drag`). psmux moves
+/// copy mode onto the pane a press lands on, and that pane is painted with its
+/// own gutter from then on, so measuring the press over the same gutter keeps
+/// the press, the drag and the release of one gesture in one frame. The
+/// widths are read before the event touches the layout; they depend on each
+/// pane's history and height, not on which pane is active.
+struct CopyGutter {
+    widths: Vec<(Vec<usize>, usize)>,
+}
+
+impl CopyGutter {
+    fn snapshot(app: &AppState) -> Self {
+        if !app.mode.in_copy() {
+            return CopyGutter { widths: Vec::new() };
+        }
+        let Some(win) = app.windows.get(app.active_idx) else {
+            return CopyGutter { widths: Vec::new() };
+        };
+        let mut rects: Vec<(Vec<usize>, Rect)> = Vec::new();
+        compute_rects(&win.root, app.last_window_area, &mut rects);
+        let widths = rects
+            .into_iter()
+            .map(|(path, _)| {
+                let w = crate::copy_mode::gutter_width_at(app, &path);
+                (path, w)
+            })
+            .collect();
+        CopyGutter { widths }
+    }
+
+    /// The gutter width a pointer over the pane at `path` is measured over.
+    fn over(&self, path: &[usize]) -> usize {
+        self.widths.iter().find(|(p, _)| p.as_slice() == path).map_or(0, |(_, w)| *w)
+    }
+}
+
+fn copy_cell_for_area(area: Rect, x: u16, y: u16, gutter: usize) -> (u16, u16) {
     // Convert global terminal coordinates to 0-based pane-local coordinates (no border offset).
     let col = x.saturating_sub(area.x).min(area.width.saturating_sub(1));
     let row = y.saturating_sub(area.y).min(area.height.saturating_sub(1));
+    // A copy-mode column counts the pane's content, and the pointer counts
+    // what is on screen: the line number gutter sits between the two
+    // (tmux `window_copy_cursor_unoffset`, window-copy.c). `gutter` is 0
+    // whenever no gutter is drawn, which leaves the column untouched.
+    let col = crate::copy_line_numbers::cursor_unoffset(
+        gutter, col as usize, area.width as usize) as u16;
     (row, col)
 }
 
@@ -1587,7 +1669,7 @@ fn remote_scroll_wheel(app: &mut AppState, x: u16, y: u16, up: bool) {
     }
 
     // Handle scroll while already in copy mode
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         mouse_log("  -> already in copy mode, scrolling within");
         if up {
             scroll_copy_up(app, 3);
@@ -1676,6 +1758,9 @@ pub fn remote_scroll_down(app: &mut AppState, x: u16, y: u16) { remote_scroll_wh
 /// The client has already determined the target pane and computed pane-relative
 /// coordinates, so no coordinate translation is needed.
 pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i16, row: i16, press: bool) {
+    // The line number gutter of each pane, for the pointer column to be
+    // brought back through (see `CopyGutter`).
+    let gutter = CopyGutter::snapshot(app);
     // Find the pane by ID and focus it
     let win = &mut app.windows[app.active_idx];
     let mut found_path: Option<Vec<usize>> = None;
@@ -1703,7 +1788,7 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
     }
 
     // Handle copy mode: position cursor with pane-relative coordinates
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         // Visible pane extent, for clamping and edge detection.  The client
         // sends drag/release coordinates unclamped, so an out-of-range row
         // is the signal that the pointer crossed a pane edge.
@@ -1716,7 +1801,12 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
         let max_r = (rows_v.saturating_sub(1)) as i16;
         let max_c = (cols_v.saturating_sub(1)) as i16;
         let r = row.clamp(0, max_r.max(0)) as u16;
-        let c = col.clamp(0, max_c.max(0)) as u16;
+        // Clamped to the pane first, because the client sends the column
+        // unclamped, and then brought back through the gutter: the client
+        // reports where the pointer is on screen, and a copy-mode column
+        // counts content (tmux `window_copy_cursor_unoffset`).
+        let c = crate::copy_line_numbers::cursor_unoffset(
+            gutter.over(&path), col.clamp(0, max_c.max(0)) as usize, cols_v as usize) as u16;
         if button == 0 && press {
             // Left press: position cursor, clear selection
             app.copy_anchor = None;
@@ -1769,6 +1859,9 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
                 app.copy_mouse_down_cell = None;
                 scroll_copy_down(app, 1 + ((row - max_r) as usize / 2).min(4));
             }
+        } else if button == 0 && !press && app.click_finish_at.is_some() {
+            // The release of a built-in double / triple click: the selection
+            // it made stays (see remote_mouse_up).
         } else if button == 0 && !press {
             // Left release: finalize the drag.  The endpoint is NOT moved to
             // the release cell.  tmux's `window_copy_drag_release` only clears
@@ -1819,6 +1912,25 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
             // auto-scroll can park the release on the anchor's screen cell
             // while the selection spans many scrolled lines.
             if let (Some(a), Some(p)) = (app.copy_anchor, app.copy_pos) {
+                // The end of a drag is tmux's MouseDragEnd1Pane, looked up in
+                // the copy-mode table: the built-in default is the yank and
+                // cancel below (copy-pipe-and-cancel); a user binding runs
+                // instead; unbound, the selection simply stays (tmux: no
+                // binding, nothing happens), which is what
+                // `unbind -T copy-mode-vi MouseDragEnd1Pane` is for.
+                let key = crate::mouse_keys::drag_end_pane_key();
+                match crate::mouse_keys::resolve(app, key, true) {
+                    crate::mouse_keys::Dispatch::Builtin => {}
+                    crate::mouse_keys::Dispatch::User(cmd) => {
+                        app.last_mouse_event = Some((pane_id, 0, false, Some((col, row)), std::time::Instant::now()));
+                        run_mouse_binding(app, pane_id, &cmd);
+                        return;
+                    }
+                    crate::mouse_keys::Dispatch::Forward | crate::mouse_keys::Dispatch::Drop => {
+                        mouse_log("  -> MouseDragEnd1Pane unbound: selection kept");
+                        return;
+                    }
+                }
                 let a_abs = a.0 as i64 - app.copy_anchor_scroll_offset as i64;
                 let p_abs = p.0 as i64 - app.copy_pos_scroll_offset.unwrap_or(app.copy_scroll_offset) as i64;
                 if (a_abs, a.1) != (p_abs, p.1) {
@@ -1879,7 +1991,7 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
 /// handle_pane_mouse).
 pub fn copy_drag_begin(app: &mut AppState, pane_id: usize, anchor_col: i16, anchor_row: i16,
                        col: i16, row: i16, rect_sel: bool) {
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. } | Mode::PopupMode { .. }) {
+    if app.mode.in_copy() || matches!(app.mode, Mode::PopupMode { .. }) {
         return;
     }
 
@@ -1981,7 +2093,7 @@ pub fn handle_pane_scroll(app: &mut AppState, pane_id: usize, up: bool, at: Opti
     }
 
     // Handle scroll while already in copy mode (coordinates irrelevant)
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         mouse_log("  -> already in copy mode, scrolling within");
         if up {
             scroll_copy_up(app, 3);
@@ -2103,7 +2215,8 @@ pub fn handle_pane_scroll(app: &mut AppState, pane_id: usize, up: bool, at: Opti
     if is_legacy_pager && !up {
         // `more.com`: Enter is its "advance one line" key.
         mouse_log("  -> legacy pager (more.com), sending Enter x3");
-        if let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) {
+        // Three Enter KEYS for the program, so not for an input-off pane.
+        if let Some(pane) = active_pane_mut(&mut win.root, &win.active_path).filter(|p| p.accepts_input()) {
             for _ in 0..3 {
                 crate::input::write_key_seq(pane, b"\r");
             }
@@ -2123,6 +2236,279 @@ pub fn handle_pane_scroll(app: &mut AppState, pane_id: usize, up: bool, at: Opti
     } else {
         mouse_log("  -> scroll-down at live prompt (no-op, tmux parity)");
     }
+}
+
+/// A wheel notch over a pane, as the tmux key `WheelUpPane` /
+/// `WheelDownPane` with the held modifiers (`mods` is tmux's mouse mask).
+///
+/// The key is looked up the way tmux's server_client_key_callback does it
+/// (see `mouse_keys::resolve`): a user binding runs its command with the
+/// mouse pane as `-t =` / `{mouse}`; a built-in default binding runs psmux's
+/// own wheel handler (`handle_pane_scroll`), unchanged; an unbound key in
+/// root goes to the pane only if its program asked for mouse reports, and an
+/// unbound key in copy mode does nothing.
+pub fn handle_pane_wheel(app: &mut AppState, pane_id: usize, up: bool, at: Option<(i16, i16)>, mods: u8) {
+    if !app.mouse_enabled || matches!(app.mode, Mode::PopupMode { .. }) {
+        return handle_pane_scroll(app, pane_id, up, at);
+    }
+    let mods = crate::mouse_keys::mods_from_mask(mods);
+    let key = crate::mouse_keys::wheel_pane_key(up, mods);
+    let dispatch = crate::mouse_keys::resolve(app, key, app.mode.in_copy());
+    mouse_log(&format!("handle_pane_wheel: pane={} up={} mods={:?} -> {:?}", pane_id, up, mods, dispatch));
+    match dispatch {
+        crate::mouse_keys::Dispatch::Builtin => handle_pane_scroll(app, pane_id, up, at),
+        // An unmodified notch down with no root binding is what psmux's own
+        // handler already treats as "not a copy-mode entry": the program gets
+        // it when it asked for the mouse, plus psmux's scrollback extras
+        // (scroll-enter-copy-mode off, more.com).  Keep that exactly.
+        crate::mouse_keys::Dispatch::Forward if !up && mods.is_empty() => handle_pane_scroll(app, pane_id, up, at),
+        crate::mouse_keys::Dispatch::Forward => {
+            focus_pane_by_id(app, pane_id);
+            forward_wheel_to_active_pane(app, up, at, mods);
+        }
+        crate::mouse_keys::Dispatch::Drop => {}
+        crate::mouse_keys::Dispatch::User(cmd) => {
+            // psmux's wheel has always focused the pane under the pointer;
+            // keep that so untargeted commands in the binding act on it.
+            focus_pane_by_id(app, pane_id);
+            let btn = (if up { 64 } else { 65 }) + crate::mouse_keys::sgr_mod_bits(mods);
+            app.last_mouse_event = Some((pane_id, btn, true, at, std::time::Instant::now()));
+            run_mouse_binding(app, pane_id, &cmd);
+        }
+    }
+}
+
+/// A wheel notch over the status line: tmux's `WheelUpStatus` /
+/// `WheelDownStatus`, whose defaults are previous-window / next-window
+/// (key-bindings.c).  Unbound, nothing happens: there is no pane under the
+/// pointer to hand it to.
+pub fn handle_status_wheel(app: &mut AppState, up: bool, mods: u8) {
+    if matches!(app.mode, Mode::PopupMode { .. }) {
+        return;
+    }
+    let mods = crate::mouse_keys::mods_from_mask(mods);
+    let ev = if up { crate::mouse_keys::EV_WHEEL_UP } else { crate::mouse_keys::EV_WHEEL_DOWN };
+    let key = crate::mouse_keys::key(ev, 0, crate::mouse_keys::LOC_STATUS, mods);
+    let dispatch = crate::mouse_keys::resolve(app, key, app.mode.in_copy());
+    mouse_log(&format!("handle_status_wheel: up={} mods={:?} -> {:?}", up, mods, dispatch));
+    match dispatch {
+        crate::mouse_keys::Dispatch::Builtin => {
+            let _ = crate::commands::execute_command_string(app, if up { "previous-window" } else { "next-window" });
+        }
+        crate::mouse_keys::Dispatch::User(cmd) => {
+            let pane_id = {
+                let win = &app.windows[app.active_idx];
+                crate::tree::get_active_pane_id(&win.root, &win.active_path).unwrap_or(0)
+            };
+            app.last_mouse_event = None;
+            run_mouse_binding(app, pane_id, &cmd);
+        }
+        crate::mouse_keys::Dispatch::Forward | crate::mouse_keys::Dispatch::Drop => {}
+    }
+}
+/// A client routed mouse key (`mouse_keys::CLIENT_ROUTED`) that the client
+/// sent because it has a user binding. Resolved again here, so a binding
+/// changed in between is honoured; only a user binding runs.
+pub fn handle_mouse_key(app: &mut AppState, name: &str, target: &str, col: i16, row: i16, btn: u8) {
+    let Some(key) = crate::mouse_keys::parse(name) else { return };
+    let dispatch = crate::mouse_keys::resolve(app, key, app.mode.in_copy());
+    mouse_log(&format!("handle_mouse_key: {} target={} -> {:?}", name, target, dispatch));
+    let pane_for_clicks = target.strip_prefix('%').and_then(|s| s.parse::<usize>().ok());
+    if btn == 0 && name.ends_with("MouseDown1Pane") {
+        if let Some(p) = pane_for_clicks {
+            note_pane_press(app, p, col, row);
+        }
+    }
+    if let crate::mouse_keys::Dispatch::User(cmd) = dispatch {
+        let pane_id = pane_for_clicks;
+        app.last_mouse_event = pane_id.map(|p| (p, btn, true, Some((col, row)), std::time::Instant::now()));
+        run_mouse_binding_to(app, target, &cmd);
+    }
+}
+
+/// An unbound root mouse key, handed to the pane's program the way tmux's
+/// forward_key does: only a program that asked for the mouse gets it, and
+/// psmux itself does nothing (no focus change, no selection).
+pub fn forward_mouse_to_pane(app: &mut AppState, pane_id: usize, btn: u8, press: bool, at: Option<(i16, i16)>) {
+    if btn == 0 && press {
+        let (c, r) = at.unwrap_or((0, 0));
+        note_pane_press(app, pane_id, c, r);
+    }
+    let win_name = app.windows.get(app.active_idx).map(|w| w.name.clone()).unwrap_or_default();
+    let Some(pane) = crate::tree::find_pane_mut_by_id_global(app, pane_id) else { return };
+    let wants = if btn & 64 != 0 { pane_wheel_forward(pane) } else { pane_wants_click(pane) };
+    if !wants {
+        return;
+    }
+    let (col, row) = at.unwrap_or((5, 5));
+    let flags = if btn & 64 != 0 { mouse_inject::MOUSE_WHEELED } else if btn & 32 != 0 { mouse_inject::MOUSE_MOVED } else { 0 };
+    inject_mouse_combined(pane, col, row, btn, press, 0, flags, &win_name);
+}
+
+/// tmux's click timer for a left press in a pane (server-client.c
+/// server_client_check_mouse and server_client_click_timer). Called for every
+/// left press psmux sees in a pane. A press inside the double click window
+/// after a first one is SecondClick1Pane; a third is TripleClick1Pane, run at
+/// once; the window running out after a second press is DoubleClick1Pane
+/// (`click_timer_tick`).
+pub fn note_pane_press(app: &mut AppState, pane_id: usize, col: i16, row: i16) {
+    let now = std::time::Instant::now();
+    let window = std::time::Duration::from_millis(crate::mouse_keys::CLICK_TIMEOUT_MS);
+    match app.click_state {
+        Some((p, _, 1, deadline)) if p == pane_id && now < deadline => {
+            app.click_state = Some((pane_id, (col, row), 2, now + window));
+            let key = crate::mouse_keys::key(crate::mouse_keys::EV_SECOND_CLICK, 1, crate::mouse_keys::LOC_PANE, crossterm::event::KeyModifiers::NONE);
+            if let crate::mouse_keys::Dispatch::User(cmd) = crate::mouse_keys::resolve(app, key, app.mode.in_copy()) {
+                app.last_mouse_event = Some((pane_id, 0, true, Some((col, row)), now));
+                run_mouse_binding(app, pane_id, &cmd);
+            }
+        }
+        Some((p, _, 2, deadline)) if p == pane_id && now < deadline => {
+            app.click_state = None;
+            multi_click(app, false, pane_id, col, row);
+        }
+        _ => {
+            app.click_state = Some((pane_id, (col, row), 1, now + window));
+        }
+    }
+}
+
+/// The click timer and the built-in multi click finish, from the server loop.
+/// Returns true when it changed something (a frame is owed).
+pub fn click_timer_tick(app: &mut AppState) -> bool {
+    let now = std::time::Instant::now();
+    let mut acted = false;
+    if let Some((pane_id, (col, row), count, deadline)) = app.click_state {
+        if now >= deadline {
+            app.click_state = None;
+            if count == 2 {
+                multi_click(app, true, pane_id, col, row);
+                acted = true;
+            }
+        }
+    }
+    if let Some(at) = app.click_finish_at {
+        if now >= at {
+            app.click_finish_at = None;
+            if app.mode.in_copy() {
+                let _ = crate::server::run_send_keys_x(app, "copy-pipe-and-cancel", 1);
+            }
+            acted = true;
+        }
+    }
+    acted
+}
+
+/// DoubleClick1Pane (`double`) or TripleClick1Pane, resolved like tmux. The
+/// built-in is tmux's default: in copy mode select the word / line under the
+/// pointer, show it for 0.3s, copy and leave; outside copy mode the same after
+/// entering copy mode, unless the program has the mouse (it already got the
+/// presses: tmux's `send -M`) or pwsh-mouse-selection does its own word and
+/// line selection in the client.
+fn multi_click(app: &mut AppState, double: bool, pane_id: usize, col: i16, row: i16) {
+    let ev = if double { crate::mouse_keys::EV_DOUBLE_CLICK } else { crate::mouse_keys::EV_TRIPLE_CLICK };
+    let key = crate::mouse_keys::key(ev, 1, crate::mouse_keys::LOC_PANE, crossterm::event::KeyModifiers::NONE);
+    let dispatch = crate::mouse_keys::resolve(app, key, app.mode.in_copy());
+    mouse_log(&format!("multi_click: double={} pane={} at=({},{}) -> {:?}", double, pane_id, col, row, dispatch));
+    match dispatch {
+        crate::mouse_keys::Dispatch::User(cmd) => {
+            app.last_mouse_event = Some((pane_id, 0, true, Some((col, row)), std::time::Instant::now()));
+            run_mouse_binding(app, pane_id, &cmd);
+        }
+        crate::mouse_keys::Dispatch::Builtin => {
+            if !app.mode.in_copy() {
+                if app.pwsh_mouse_selection {
+                    return;
+                }
+                let wants = crate::tree::find_pane_mut_by_id_global(app, pane_id).map_or(false, |p| pane_wants_click(p));
+                if wants {
+                    return;
+                }
+                focus_pane_by_id(app, pane_id);
+                enter_copy_mode(app);
+            }
+            // Put the copy cursor on the clicked cell (the press path maps the
+            // pointer through the pane and the line number gutter).
+            handle_pane_mouse(app, pane_id, 0, col, row, true);
+            app.copy_mouse_down_cell = None;
+            let _ = crate::server::run_send_keys_x(app, if double { "select-word" } else { "select-line" }, 1);
+            app.click_finish_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+        }
+        crate::mouse_keys::Dispatch::Forward | crate::mouse_keys::Dispatch::Drop => {}
+    }
+}
+/// Run a user mouse binding's command for the pane the event happened in.
+/// The command line goes the route a keyboard binding takes, to the server's
+/// command parser (brace blocks, `\;` chains, if-shell, send-keys -M), with
+/// `-t =`, `-t=` and `{mouse}` pointed at the pane.
+pub(crate) fn run_mouse_binding(app: &mut AppState, pane_id: usize, cmd: &str) {
+    run_mouse_binding_to(app, &format!("%{}", pane_id), cmd);
+}
+
+/// `run_mouse_binding` with the mouse target spelled out (`%N` or `:N`).
+pub(crate) fn run_mouse_binding_to(app: &mut AppState, target: &str, cmd: &str) {
+    let cmd = crate::mouse_keys::resolve_mouse_targets_to(cmd, target);
+    match app.control_port {
+        Some(port) => {
+            let _ = crate::session::send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
+        }
+        None => {
+            let _ = crate::commands::execute_command_string(app, &cmd);
+        }
+    }
+}
+/// `send-keys -M`: hand the mouse event of the running mouse binding to its
+/// pane, as tmux does (cmd-send-keys.c -> window_pane_key).  A pane in copy
+/// mode takes nothing this way (tmux's copy mode has no mode->key, so
+/// window_pane_key drops it); otherwise the event reaches the program only if
+/// it asked for mouse reports.
+pub fn send_mouse_event(app: &mut AppState) {
+    let Some((pane_id, btn, press, at, when)) = app.last_mouse_event else { return };
+    if when.elapsed() > std::time::Duration::from_secs(5) || app.mode.in_copy() {
+        return;
+    }
+    focus_pane_by_id(app, pane_id);
+    let win = &mut app.windows[app.active_idx];
+    let win_name = win.name.clone();
+    let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) else { return };
+    // tmux input_key_mouse: a report only for a program that asked for one.
+    let wants = if btn & 64 != 0 { pane_wheel_forward(pane) } else { pane_wants_click(pane) };
+    if !wants {
+        return;
+    }
+    let (col, row) = at.unwrap_or((5, 5));
+    let flags = if btn & 64 != 0 { mouse_inject::MOUSE_WHEELED } else { 0 };
+    inject_mouse_combined(pane, col, row, btn, press, 0, flags, &win_name);
+}
+
+fn focus_pane_by_id(app: &mut AppState, pane_id: usize) {
+    let win = &mut app.windows[app.active_idx];
+    let mut rects: Vec<(Vec<usize>, Rect)> = Vec::new();
+    compute_rects(&win.root, app.last_window_area, &mut rects);
+    for (path, _area) in &rects {
+        if crate::tree::get_active_pane_id(&win.root, path) == Some(pane_id) {
+            win.active_path = path.clone();
+            break;
+        }
+    }
+}
+
+/// tmux input_key_mouse for a wheel event: an SGR report with the modifier
+/// bits, written only to a program that enabled mouse reporting.
+fn forward_wheel_to_active_pane(app: &mut AppState, up: bool, at: Option<(i16, i16)>, mods: crossterm::event::KeyModifiers) {
+    let win = &mut app.windows[app.active_idx];
+    let win_name = win.name.clone();
+    let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) else { return };
+    if !pane_wheel_forward(pane) {
+        mouse_log("  -> unbound wheel key, pane has no mouse reporting: nothing (tmux parity)");
+        return;
+    }
+    let sgr_btn: u8 = (if up { 64 } else { 65 }) + crate::mouse_keys::sgr_mod_bits(mods);
+    let wheel_delta: i16 = if up { 120 } else { -120 };
+    let button_state = ((wheel_delta as i32) << 16) as u32;
+    let (col, row) = at.unwrap_or((5, 5));
+    inject_mouse_combined(pane, col, row, sgr_btn, true,
+        button_state, mouse_inject::MOUSE_WHEELED, &win_name);
 }
 
 /// Set split sizes at a given tree path during border drag.
@@ -2330,6 +2716,98 @@ pub fn swap_pane_across_windows(
     true
 }
 
+/// Where a pane sits: a cell of a window's tiled tree, or a floating pane.
+enum PaneSlot {
+    Tiled(usize, Vec<usize>),
+    Float(usize, usize),
+}
+
+/// The window and floating index a `%id` spec (or `sess:@w.%id`) names, when
+/// that pane is a floating one.
+fn floating_spec(app: &AppState, spec: &str) -> Option<(usize, usize)> {
+    let pt = crate::cli::parse_target(crate::cli::strip_exact_match_prefix(spec.trim()));
+    if !pt.pane_is_id { return None; }
+    crate::tree::find_floating_by_id(app, pt.pane?)
+}
+
+/// Give `p` and its pseudo console a new size.
+fn resize_pane_pty(p: &mut crate::types::Pane, rows: u16, cols: u16) {
+    if p.last_rows != rows || p.last_cols != cols {
+        let _ = p.master.resize(portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        if let Ok(mut parser) = p.term.lock() { parser.screen_mut().set_size(rows, cols); }
+        p.last_rows = rows;
+        p.last_cols = cols;
+    }
+}
+
+/// Swap two panes when at least one is floating: the panes trade places, so
+/// the one that lands in a floating slot takes that float's position and size
+/// and the one that lands in a tiled cell takes the cell's (tmux exchanges
+/// the layout cells, cmd-swap-pane.c). Returns whether anything moved.
+fn swap_with_floating(app: &mut AppState, a: PaneSlot, b: PaneSlot) -> bool {
+    fn float_inner(fp: &crate::types::FloatingPane) -> (u16, u16) {
+        (fp.h.saturating_sub(2).max(1), fp.w.saturating_sub(2).max(1))
+    }
+    match (a, b) {
+        (PaneSlot::Float(w1, f1), PaneSlot::Float(w2, f2)) => {
+            if (w1, f1) == (w2, f2) { return false; }
+            // Each pane moves into the other's slot; the slots keep their
+            // geometry.
+            if w1 == w2 {
+                let fl = &mut app.windows[w1].floating;
+                let (lo, hi) = (f1.min(f2), f1.max(f2));
+                let (head, tail) = fl.split_at_mut(hi);
+                std::mem::swap(&mut head[lo].pane, &mut tail[0].pane);
+            } else {
+                let (lo, hi) = (w1.min(w2), w1.max(w2));
+                let (head, tail) = app.windows.split_at_mut(hi);
+                let (fa, fb) = if w1 < w2 { (f1, f2) } else { (f2, f1) };
+                std::mem::swap(&mut head[lo].floating[fa].pane, &mut tail[0].floating[fb].pane);
+            }
+            for (w, f) in [(w1, f1), (w2, f2)] {
+                let fp = &mut app.windows[w].floating[f];
+                fp.id = fp.pane.id;
+                let (r, c) = float_inner(fp);
+                resize_pane_pty(&mut fp.pane, r, c);
+            }
+            true
+        }
+        (PaneSlot::Float(fw, fi), PaneSlot::Tiled(tw, path)) | (PaneSlot::Tiled(tw, path), PaneSlot::Float(fw, fi)) => {
+            let tiled_id = match crate::tree::get_active_pane_id(&app.windows[tw].root, &path) {
+                Some(id) => id,
+                None => return false,
+            };
+            let float_id = app.windows[fw].floating[fi].id;
+            {
+                let (float_win, tiled_win): (&mut crate::types::Window, &mut crate::types::Window);
+                if fw == tw {
+                    let win = &mut app.windows[fw];
+                    let Some(leaf) = crate::tree::active_pane_mut(&mut win.root, &path) else { return false };
+                    std::mem::swap(&mut win.floating[fi].pane, leaf);
+                } else {
+                    let (lo, hi) = (fw.min(tw), fw.max(tw));
+                    let (head, tail) = app.windows.split_at_mut(hi);
+                    if fw < tw { float_win = &mut head[lo]; tiled_win = &mut tail[0]; }
+                    else { float_win = &mut tail[0]; tiled_win = &mut head[lo]; }
+                    let Some(leaf) = crate::tree::active_pane_mut(&mut tiled_win.root, &path) else { return false };
+                    std::mem::swap(&mut float_win.floating[fi].pane, leaf);
+                }
+            }
+            let fp = &mut app.windows[fw].floating[fi];
+            fp.id = fp.pane.id;
+            let (r, c) = float_inner(fp);
+            resize_pane_pty(&mut fp.pane, r, c);
+            let mru = &mut app.windows[tw].pane_mru;
+            crate::tree::remove_from_mru(mru, tiled_id);
+            crate::tree::touch_mru(mru, float_id);
+            let area = app.windows[tw].area;
+            crate::tree::resize_window_panes(app, tw, area);
+            true
+        }
+        (PaneSlot::Tiled(..), PaneSlot::Tiled(..)) => false,
+    }
+}
+
 /// Resolve a `swap-pane` pair from RAW target specs and perform the swap.
 /// `src` of None is tmux's default source: the current pane
 /// (cmd-swap-pane.c:38, `CMD_FIND_DEFAULT_MARKED`, which falls back to the
@@ -2340,8 +2818,47 @@ pub fn swap_pane_by_spec(
     dst: &str,
     detach: bool,
 ) -> Result<bool, String> {
+    // A pane in another session lives in another server: refuse it rather
+    // than swap this session's pane of the same number.
+    for spec in [src, Some(dst)].into_iter().flatten() {
+        if let Some(s) = crate::commands::foreign_session_in_spec(app, spec) {
+            return Err(crate::commands::cross_session_refusal("swap-pane", &s));
+        }
+    }
     if app.windows.is_empty() { return Err("can't find pane".to_string()); }
     let active = app.active_idx.min(app.windows.len() - 1);
+    // A floating pane on either side (tmux cmd-swap-pane.c swaps a floating
+    // pane with any other pane by exchanging their cells: each takes the
+    // other's place and size). resolve_pane_spec knows the tiled tree only,
+    // so `swap-pane -s <float>` was "can't find pane" (issue #793 follow up).
+    let src_float = match src {
+        Some(s) => floating_spec(app, s),
+        None => {
+            let w = &app.windows[active];
+            w.floating_focus.filter(|fi| *fi < w.floating.len()).map(|fi| (active, fi))
+        }
+    };
+    let dst_float = floating_spec(app, dst);
+    if src_float.is_some() || dst_float.is_some() {
+        let src_slot = match src_float {
+            Some(f) => PaneSlot::Float(f.0, f.1),
+            None => {
+                let (w, p) = match src {
+                    Some(s) => resolve_pane_spec(app, s)?,
+                    None => (active, app.windows[active].active_path.clone()),
+                };
+                PaneSlot::Tiled(w, p)
+            }
+        };
+        let dst_slot = match dst_float {
+            Some(f) => PaneSlot::Float(f.0, f.1),
+            None => {
+                let (w, p) = resolve_pane_spec(app, dst)?;
+                PaneSlot::Tiled(w, p)
+            }
+        };
+        return Ok(swap_with_floating(app, src_slot, dst_slot));
+    }
     let (sw, sp) = match src {
         Some(s) => resolve_pane_spec(app, s)?,
         None => (active, app.windows[active].active_path.clone()),
@@ -2498,6 +3015,11 @@ mod window_ops_tests {
 
         let mut app = AppState::new("mouse-scrollback".to_string());
         app.mouse_enabled = mouse_enabled;
+        // vi keys copy the cell under the end of a drag too, so the yanks
+        // below are the cells the pointer covered. emacs keys (the default)
+        // leave that cell out, as tmux does; see
+        // an_emacs_drag_leaves_the_cell_under_the_pointer_out.
+        app.mode_keys = "vi".to_string();
         app.scroll_enter_copy_mode = true;
         app.last_window_area = Rect {
             x: 0,
@@ -2703,7 +3225,7 @@ mod window_ops_tests {
         // comparison.
         super::remote_mouse_up(&mut app, 5, 2);
         assert!(!app.paste_buffers.is_empty(), "release must yank the selection");
-        assert!(app.paste_buffers[0].contains('\n'), "yank must span the scrolled lines");
+        assert!(app.paste_buffers[0].data.contains('\n'), "yank must span the scrolled lines");
         // A mouse yank cancels copy mode and returns to live view (#62),
         // same as the pane-mouse release path.
         assert!(matches!(app.mode, Mode::Passthrough), "mouse yank must exit copy mode");
@@ -2743,7 +3265,7 @@ mod window_ops_tests {
         );
         app.paste_buffers
             .first()
-            .cloned()
+            .map(|b| b.data.clone())
             .expect("a real drag must yank on release")
     }
 
@@ -2774,6 +3296,28 @@ mod window_ops_tests {
         );
     }
 
+    /// tmux with emacs mode-keys (its default) copies a drag up to the cell
+    /// BEFORE the pointer, and paints the same: window_copy_get_selection and
+    /// screen_check_selection drop the bottom right end. Measured on tmux 3.4
+    /// and 3.8 by dragging over "abcdefghij" from c to g: emacs copies "cdef",
+    /// vi "cdefg".
+    #[test]
+    fn an_emacs_drag_leaves_the_cell_under_the_pointer_out() {
+        let mut app = make_scrollback_app(true);
+        app.mode_keys = "emacs".to_string();
+        crate::copy_mode::enter_copy_mode(&mut app);
+        super::handle_pane_mouse(&mut app, 41, 0, 5, 2, true); // press at (col 5, row 2)
+        super::handle_pane_mouse(&mut app, 41, 32, 9, 2, true); // drag to col 9
+        let frame = crate::layout::dump_layout_json_fast(&mut app).expect("a frame");
+        assert!(
+            frame.contains("\"sel_start_col\":5,\"sel_end_row\":"),
+            "the highlight starts at the press: {frame}"
+        );
+        assert!(frame.contains("\"sel_end_col\":8,"), "the highlight stops before the pointer: {frame}");
+        super::handle_pane_mouse(&mut app, 41, 0, 9, 2, false);
+        assert_eq!(app.paste_top(), Some("ry-7"), "the copy is cols 5..=8");
+    }
+
     #[test]
     fn a_legacy_mouse_up_past_the_last_drag_must_not_extend_the_selection() {
         // Same bug on the screen-coordinate protocol (mouse-down/drag/up x y),
@@ -2786,7 +3330,7 @@ mod window_ops_tests {
             super::remote_mouse_up(&mut app, release_x, 2);
             app.paste_buffers
                 .first()
-                .cloned()
+                .map(|b| b.data.clone())
                 .expect("a real drag must yank on release")
         }
         assert_eq!(
@@ -2817,7 +3361,7 @@ mod window_ops_tests {
         super::handle_pane_mouse(&mut app, 41, 32, 4, 2, true); // re-pin: what the client painted
         super::handle_pane_mouse(&mut app, 41, 0, 5, 2, false); // release
         assert_eq!(
-            app.paste_buffers.first().map(String::as_str),
+            app.paste_top(),
             Some("histo"),
             "the copy must match the highlight, not the cell the frame carried"
         );
@@ -2838,7 +3382,7 @@ mod window_ops_tests {
         let _ = crate::layout::dump_layout_json(&mut app).expect("a frame");
         super::handle_pane_mouse(&mut app, 41, 0, 5, 2, false);
         assert_eq!(
-            app.paste_buffers.first().map(String::as_str),
+            app.paste_top(),
             Some("histor"),
             "without a re-pin the newest drag stands"
         );
@@ -2850,6 +3394,11 @@ mod window_ops_tests {
     fn a_legacy_mouse_up_slip_no_frame_carried_must_not_widen_the_yank() {
         fn yank_after(slip_frame: bool) -> String {
             let mut app = make_scrollback_app(true);
+            // The slip lands on column 10, one past the text of
+            // "history-75". vi keys hold the end on the last character
+            // (tmux 3.7 and later), which would hide the slip; emacs keys
+            // copy up to the end cell, so the slip shows as one more cell.
+            app.mode_keys = "emacs".to_string();
             crate::copy_mode::enter_copy_mode(&mut app);
             super::remote_mouse_down(&mut app, 5, 2);
             super::remote_mouse_drag(&mut app, 9, 2);
@@ -2861,7 +3410,7 @@ mod window_ops_tests {
             super::remote_mouse_up(&mut app, 10, 2);
             app.paste_buffers
                 .first()
-                .cloned()
+                .map(|b| b.data.clone())
                 .expect("a real drag must yank on release")
         }
         assert_ne!(
@@ -2928,13 +3477,13 @@ mod window_ops_tests {
             super::handle_pane_scroll(&mut app, 41, true, None);
             app.mode_keys = mode_keys.to_string();
             let before = app.copy_scroll_offset;
-            crate::input::send_key_to_active(&mut app, "M-<", false).expect("send-key M-<");
+            crate::input::send_key_to_active(&mut app, "M-<").expect("send-key M-<");
             assert!(
                 app.copy_scroll_offset > before,
                 "M-< must reach history-top under mode-keys {mode_keys} (got {})",
                 app.copy_scroll_offset
             );
-            crate::input::send_key_to_active(&mut app, "M->", false).expect("send-key M->");
+            crate::input::send_key_to_active(&mut app, "M->").expect("send-key M->");
             assert_eq!(
                 app.copy_scroll_offset, 0,
                 "M-> must reach history-bottom under mode-keys {mode_keys}"
@@ -2959,6 +3508,66 @@ mod window_ops_tests {
         crate::copy_mode::enter_copy_mode(&mut app);
         assert!(matches!(app.mode, Mode::CopyMode));
         assert_eq!(app.copy_scroll_offset, 6, "copy mode must keep the direct-scrolled view");
+    }
+
+    /// The offset of the parser the focused pane is drawn from.
+    fn live_view_offset(app: &AppState) -> usize {
+        let win = &app.windows[app.active_idx];
+        crate::tree::active_pane(&win.root, &win.active_path)
+            .map(|p| p.term.lock().expect("term lock").screen().scrollback())
+            .expect("active pane")
+    }
+
+    /// Output reaching the focused pane, as the shell's reply to a key would.
+    fn pane_output(app: &AppState, bytes: &[u8]) {
+        let win = &app.windows[app.active_idx];
+        crate::tree::active_pane(&win.root, &win.active_path)
+            .expect("active pane")
+            .term
+            .lock()
+            .expect("term lock")
+            .process(bytes);
+    }
+
+    #[test]
+    fn typed_key_returns_direct_scrolled_view_to_live() {
+        let mut app = make_scrollback_app(true);
+        app.scroll_enter_copy_mode = false;
+        super::handle_pane_scroll(&mut app, 41, true, None);
+        super::handle_pane_scroll(&mut app, 41, true, None);
+        assert!(matches!(app.mode, Mode::Passthrough), "direct scroll must not enter copy mode");
+        assert_eq!(live_view_offset(&app), 6);
+
+        // Left alone, the scrolled view stays anchored on the old rows: the
+        // prompt a typed Enter produces only pushes the offset further up.
+        pane_output(&app, b"PS> \r\n");
+        assert_eq!(live_view_offset(&app), 7, "a scrolled view stays anchored on new output");
+
+        // A key from the attached client snaps it back, and from there the
+        // view follows the output again.
+        assert!(crate::input::snap_interactive_to_live(&mut app), "a scrolled view must report the snap");
+        assert_eq!(live_view_offset(&app), 0, "typing must return the view to the live screen");
+        pane_output(&app, b"PS> \r\n");
+        assert_eq!(live_view_offset(&app), 0, "the live view must follow new output");
+
+        // At the live screen already there is nothing to snap or redraw.
+        assert!(!crate::input::snap_interactive_to_live(&mut app));
+    }
+
+    #[test]
+    fn typed_key_leaves_copy_mode_view_alone() {
+        // scroll-enter-copy-mode on: the wheel entered copy mode, and the key
+        // is a copy mode key, not input for the shell.
+        let mut app = make_scrollback_app(true);
+        super::handle_pane_scroll(&mut app, 41, true, None);
+        assert!(matches!(app.mode, Mode::CopyMode));
+        let offset = app.copy_scroll_offset;
+        assert!(offset > 0);
+
+        assert!(!crate::input::snap_interactive_to_live(&mut app), "copy mode keys must not snap the view");
+        assert!(matches!(app.mode, Mode::CopyMode));
+        assert_eq!(app.copy_scroll_offset, offset);
+        assert_eq!(live_view_offset(&app), offset, "the copy mode view must stay where the reader left it");
     }
 
     #[test]
@@ -3027,7 +3636,7 @@ mod window_ops_tests {
 
         super::handle_pane_mouse(&mut app, 41, 0, 2, 1, false); // release on the drag cell
         assert_eq!(
-            app.paste_buffers.first().map(String::as_str),
+            app.paste_top(),
             Some("story-74\nhistory-75\nhistory-76\nhistory"),
             "the copy must be the range the frame above points at (the frame's\n             rows are client-relative, the yank's are parser-relative, so this\n             pins the text)"
         );
@@ -3093,94 +3702,128 @@ mod window_ops_tests {
 }
 
 pub fn resize_pane_vertical(app: &mut AppState, amount: i16) {
-    let win = &mut app.windows[app.active_idx];
-    if win.active_path.is_empty() { return; }
-    
-    for depth in (0..win.active_path.len()).rev() {
-        let parent_path = win.active_path[..depth].to_vec();
-        if let Some(Node::Split { kind, sizes, .. }) = get_split_mut(&mut win.root, &parent_path) {
-            if *kind == LayoutKind::Vertical {
-                let idx = win.active_path[depth];
-                if idx < sizes.len() {
-                    if idx + 1 < sizes.len() {
-                        let new_size = (sizes[idx] as i16 + amount).max(1) as u16;
-                        let diff = new_size as i16 - sizes[idx] as i16;
-                        sizes[idx] = new_size;
-                        sizes[idx + 1] = (sizes[idx + 1] as i16 - diff).max(1) as u16;
-                    } else if idx > 0 {
-                        // tmux parity (#81): last child has no bottom border.
-                        // Resize the previous sibling with the same amount so
-                        // the border moves in the arrow direction.
-                        let new_size = (sizes[idx - 1] as i16 + amount).max(1) as u16;
-                        let diff = new_size as i16 - sizes[idx - 1] as i16;
-                        sizes[idx - 1] = new_size;
-                        sizes[idx] = (sizes[idx] as i16 - diff).max(1) as u16;
-                    }
-                }
-                return;
-            }
-        }
-    }
+    resize_active_pane_cells(app, LayoutKind::Vertical, amount as i32);
 }
 
 pub fn resize_pane_horizontal(app: &mut AppState, amount: i16) {
-    let win = &mut app.windows[app.active_idx];
-    if win.active_path.is_empty() { return; }
-    
-    for depth in (0..win.active_path.len()).rev() {
-        let parent_path = win.active_path[..depth].to_vec();
-        if let Some(Node::Split { kind, sizes, .. }) = get_split_mut(&mut win.root, &parent_path) {
-            if *kind == LayoutKind::Horizontal {
-                let idx = win.active_path[depth];
-                if idx < sizes.len() {
-                    if idx + 1 < sizes.len() {
-                        let new_size = (sizes[idx] as i16 + amount).max(1) as u16;
-                        let diff = new_size as i16 - sizes[idx] as i16;
-                        sizes[idx] = new_size;
-                        sizes[idx + 1] = (sizes[idx + 1] as i16 - diff).max(1) as u16;
-                    } else if idx > 0 {
-                        // tmux parity (#81): last child has no right border.
-                        // Resize the previous sibling with the same amount so
-                        // the border moves in the arrow direction.
-                        let new_size = (sizes[idx - 1] as i16 + amount).max(1) as u16;
-                        let diff = new_size as i16 - sizes[idx - 1] as i16;
-                        sizes[idx - 1] = new_size;
-                        sizes[idx] = (sizes[idx] as i16 - diff).max(1) as u16;
-                    }
-                }
-                return;
+    resize_active_pane_cells(app, LayoutKind::Horizontal, amount as i32);
+}
+
+/// Cells the cell `node` (currently `size` cells along the axis) can give up
+/// before it or any pane inside it goes under the minimum: tmux
+/// `layout_resize_check` (layout.c). A split of the same kind can give what
+/// all its children can; a split the other way only what its tightest child
+/// can.
+fn resize_available(node: &Node, size: u16, is_h: bool) -> u16 {
+    let min = if is_h { crate::pane::MIN_PTY_COLS } else { 1 };
+    match node {
+        Node::Leaf(_) => size.saturating_sub(min),
+        Node::Split { kind, sizes, children } => {
+            let same = matches!(kind, LayoutKind::Horizontal) == is_h;
+            // A split with nothing in it constrains nothing (a placeholder).
+            if children.is_empty() { return size.saturating_sub(min); }
+            if sizes.len() != children.len() { return 0; }
+            if same {
+                children.iter().zip(sizes.iter()).map(|(c, &s)| resize_available(c, s, is_h)).sum()
+            } else {
+                children.iter().map(|c| resize_available(c, size, is_h)).min().unwrap_or(0)
             }
         }
     }
 }
 
-/// Absolute resize: set the active pane's share to an exact size.
-/// axis is "x" (width/horizontal) or "y" (height/vertical).
-pub fn resize_pane_absolute(app: &mut AppState, axis: &str, target: u16) {
-    let win = &mut app.windows[app.active_idx];
-    if win.active_path.is_empty() { return; }
-    let target_kind = if axis == "x" { LayoutKind::Horizontal } else { LayoutKind::Vertical };
-    for depth in (0..win.active_path.len()).rev() {
-        let parent_path = win.active_path[..depth].to_vec();
-        if let Some(Node::Split { kind, sizes, .. }) = get_split_mut(&mut win.root, &parent_path) {
-            if *kind == target_kind {
-                let idx = win.active_path[depth];
-                if idx < sizes.len() {
-                    let old = sizes[idx];
-                    let new = target.max(1);
-                    let diff = new as i16 - old as i16;
-                    sizes[idx] = new;
-                    // Absorb the difference from a neighbour
-                    if idx + 1 < sizes.len() {
-                        sizes[idx + 1] = (sizes[idx + 1] as i16 - diff).max(1) as u16;
-                    } else if idx > 0 {
-                        sizes[idx - 1] = (sizes[idx - 1] as i16 - diff).max(1) as u16;
-                    }
-                }
-                return;
+/// tmux `layout_resize_layout` on one split's cells, in cells: grow or shrink
+/// cell `idx` by `change`, taking the space from the nearest cell that can
+/// spare it (toward the tail, then with `opposite` toward the head) exactly as
+/// layout_resize_pane_grow / layout_resize_pane_shrink do. Returns the
+/// change actually made.
+fn resize_cells(sizes: &mut [u16], children: &[Node], idx: usize, change: i32, opposite: bool, is_h: bool) -> i32 {
+    let n = sizes.len();
+    let avail = |sizes: &[u16], i: usize| resize_available(&children[i], sizes[i], is_h) as i32;
+    let mut needed = change;
+    while needed != 0 {
+        if needed > 0 {
+            let mut remove = (idx + 1..n).find(|&i| avail(sizes, i) > 0);
+            if remove.is_none() && opposite {
+                remove = (0..idx).rev().find(|&i| avail(sizes, i) > 0);
             }
+            let Some(r) = remove else { break };
+            let amt = avail(sizes, r).min(needed);
+            sizes[idx] += amt as u16;
+            sizes[r] -= amt as u16;
+            needed -= amt;
+        } else {
+            let Some(r) = (0..=idx).rev().find(|&i| avail(sizes, i) > 0) else { break };
+            if idx + 1 >= n { break; }
+            let amt = avail(sizes, r).min(-needed);
+            sizes[idx + 1] += amt as u16;
+            sizes[r] -= amt as u16;
+            needed += amt;
         }
     }
+    change - needed
+}
+
+/// The split that `resize-pane` acts on for the active pane, and the cell in
+/// it: tmux walks up from the pane to the nearest parent of the resize's
+/// kind (layout_resize_pane). Returns (parent path, cell index).
+fn resize_target(win: &crate::types::Window, kind: LayoutKind) -> Option<(Vec<usize>, usize)> {
+    for depth in (0..win.active_path.len()).rev() {
+        let parent_path = win.active_path[..depth].to_vec();
+        let mut cur = &win.root;
+        let mut ok = true;
+        for &i in &parent_path {
+            match cur { Node::Split { children, .. } => match children.get(i) { Some(c) => cur = c, None => { ok = false; break; } }, Node::Leaf(_) => { ok = false; break; } }
+        }
+        if !ok { continue; }
+        if let Node::Split { kind: k, .. } = cur {
+            if *k == kind { return Some((parent_path, win.active_path[depth])); }
+        }
+    }
+    None
+}
+
+/// `resize-pane -L/-R/-U/-D N` on the active pane, in cells, with tmux's
+/// layout_resize_pane: a positive `change` moves the border after the pane's
+/// cell right/down; the last cell in a split moves the border before it,
+/// so the border always goes the way the arrow points (#81).
+///
+/// This used to add N to a percentage weight, so one step moved a border
+/// 1.2 columns on a 120 column window and every few steps skipped a column
+/// (61 -> 63), and on 30 rows three `-D 1` moved nothing at all.
+pub fn resize_active_pane_cells(app: &mut AppState, kind: LayoutKind, change: i32) {
+    if app.active_idx >= app.windows.len() { return; }
+    let win = &mut app.windows[app.active_idx];
+    if win.active_path.is_empty() || change == 0 { return; }
+    crate::tree::normalize_window_sizes(win);
+    let Some((parent_path, mut idx)) = resize_target(win, kind) else { return };
+    let is_h = matches!(kind, LayoutKind::Horizontal);
+    if let Some(Node::Split { sizes, children, .. }) = get_split_mut(&mut win.root, &parent_path) {
+        if sizes.len() != children.len() || sizes.len() < 2 { return; }
+        if idx + 1 == sizes.len() { idx -= 1; }
+        resize_cells(sizes, children, idx, change, true, is_h);
+    }
+}
+
+/// Absolute resize: `resize-pane -x/-y N` (tmux layout_resize_pane_to). The
+/// change is worked out on the pane's cell (or the ancestor that sits in a
+/// split of that kind): the last cell measures it from the other side, as
+/// tmux does, and then it is an ordinary layout_resize_pane.
+/// axis is "x" (width/horizontal) or "y" (height/vertical).
+pub fn resize_pane_absolute(app: &mut AppState, axis: &str, target: u16) {
+    if app.active_idx >= app.windows.len() { return; }
+    let kind = if axis == "x" { LayoutKind::Horizontal } else { LayoutKind::Vertical };
+    let change = {
+        let win = &mut app.windows[app.active_idx];
+        if win.active_path.is_empty() { return; }
+        crate::tree::normalize_window_sizes(win);
+        let Some((parent_path, idx)) = resize_target(win, kind) else { return };
+        let Some(Node::Split { sizes, .. }) = get_split_mut(&mut win.root, &parent_path) else { return };
+        if idx >= sizes.len() { return; }
+        let size = sizes[idx] as i32;
+        if idx + 1 == sizes.len() { size - target as i32 } else { target as i32 - size }
+    };
+    resize_active_pane_cells(app, kind, change);
 }
 
 /// `rotate-window`: move every pane one slot along the window's pane order.
@@ -3343,7 +3986,7 @@ pub fn resolve_pane_spec(app: &AppState, spec: &str) -> Result<(usize, Vec<usize
         }
         Some(idx) => {
             let wp = win_pos.unwrap_or(active);
-            let zero = idx.checked_sub(app.pane_base_index).ok_or_else(miss)?;
+            let zero = idx.checked_sub(app.pane_base_index_of(wp)).ok_or_else(miss)?;
             crate::tree::path_by_position(&app.windows[wp].root, zero)
                 .map(|p| (wp, p)).ok_or_else(miss)
         }
@@ -3425,6 +4068,7 @@ pub fn break_pane(app: &mut AppState, req: &BreakPaneRequest) -> Result<BrokenPa
     // when the source window disappears (its Vec position may shift).
     let prev_active_id = app.windows.get(app.active_idx).map(|w| w.id);
 
+    crate::tree::normalize_window_sizes(&mut app.windows[src_idx]);
     let src_root = std::mem::replace(&mut app.windows[src_idx].root,
         Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] });
     let (remaining, extracted) = crate::tree::extract_node(src_root, &src_path);
@@ -3516,7 +4160,7 @@ pub fn break_pane_to_window(app: &mut AppState) {
 /// is the frozen snapshot, so clearing it would wipe the screen the user is
 /// reading and leave the live scrollback untouched.
 pub fn clear_active_pane_history(app: &mut AppState) {
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         exit_copy_mode(app);
     }
     let history_limit = app.history_limit;
@@ -3524,7 +4168,15 @@ pub fn clear_active_pane_history(app: &mut AppState) {
     if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
         p.leave_copy_snapshot();
         if let Ok(mut parser) = p.term.lock() {
+            let host_win32_input = parser.screen().win32_input_requested();
+            let key_mode = parser.screen().extended_keys_mode();
             *parser = vt100::Parser::new(p.last_rows, p.last_cols, history_limit);
+            // The console host is unchanged, and it asked for win32 input mode
+            // only once, at startup (issue #845).
+            parser.screen_mut().set_win32_input_requested(host_win32_input);
+            // The application is unchanged too, and so is the key mode it
+            // asked for (issue #860).
+            parser.screen_mut().set_extended_keys_mode(key_mode);
         }
     }
 }
@@ -3559,7 +4211,7 @@ pub fn respawn_active_pane(app: &mut AppState, pty_system_ref: Option<&dyn porta
     // pane in copy mode leaves it on respawn. Leaving it here also puts the
     // LIVE parser back in `pane.term` (copy mode shows a snapshot), which is
     // the one whose history the new process inherits below.
-    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+    if app.mode.in_copy() {
         exit_copy_mode(app);
     }
     {
@@ -3642,6 +4294,7 @@ pub fn respawn_active_pane(app: &mut AppState, pty_system_ref: Option<&dyn porta
     set_tmux_env(&mut shell_cmd, pane_id, app.control_port, app.socket_name.as_deref(), &app.session_name, app.claude_code_fix_tty, app.claude_code_force_interactive);
     crate::pane::set_host_colors_env(&mut shell_cmd, app.host_colors.as_ref());
     crate::pane::apply_user_environment(&mut shell_cmd, &app.environment);
+    crate::pane::apply_env_removals(&mut shell_cmd, &app.env_scopes.child_removals(&app.environment));
     // respawn-pane / respawn-window -e KEY=VALUE (#708): applied last so it
     // overrides the global and session environment, the order tmux spawn.c
     // builds the child's environment in (environ_for_session, then
@@ -3719,7 +4372,11 @@ pub fn respawn_active_pane(app: &mut AppState, pty_system_ref: Option<&dyn porta
     // Fresh ConPTY, fresh input state machine: the win32-input-mode latch that
     // eats a bare ESC (#588) does not carry over to the respawned child.
     pane.win32_input_latched = false;
+    // `input_off` (select-pane -d) is deliberately left alone: it belongs to
+    // the pane, not its process, and tmux's spawn.c keeps `wp->flags` across
+    // a respawn apart from PANE_STATUSREADY / PANE_STATUSDRAWN.
     pane.dead = false;
+    pane.dead_info = None;
     pane.spawned_at = Some(std::time::Instant::now());
 
     Ok(())
@@ -3790,6 +4447,7 @@ pub fn heal_respawn_pane(
     set_tmux_env(&mut shell_cmd, pane_id, app.control_port, app.socket_name.as_deref(), &app.session_name, app.claude_code_fix_tty, app.claude_code_force_interactive);
     crate::pane::set_host_colors_env(&mut shell_cmd, app.host_colors.as_ref());
     crate::pane::apply_user_environment(&mut shell_cmd, &app.environment);
+    crate::pane::apply_env_removals(&mut shell_cmd, &app.env_scopes.child_removals(&app.environment));
     let child = pair.slave.spawn_command(shell_cmd).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("spawn shell error: {e}")))?;
     drop(pair.slave);
     let child_pid = crate::platform::mouse_inject::get_child_pid(&*child);
@@ -3835,7 +4493,9 @@ pub fn heal_respawn_pane(
     // Fresh ConPTY, fresh input state machine: the win32-input-mode latch that
     // eats a bare ESC (#588) does not carry over to the respawned child.
     pane.win32_input_latched = false;
+    // `input_off` survives the respawn, as in tmux (see respawn_active_pane).
     pane.dead = false;
+    pane.dead_info = None;
     pane.spawned_at = Some(std::time::Instant::now());
     Ok(())
 }
@@ -3843,6 +4503,10 @@ pub fn heal_respawn_pane(
 #[cfg(test)]
 #[path = "../tests-rs/test_issue81_resize_direction.rs"]
 mod test_issue81_resize_direction;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_split_resize_tmux_cells.rs"]
+mod test_split_resize_tmux_cells;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue400_swap_pane_index_order.rs"]
@@ -3903,3 +4567,7 @@ mod tests_issue689_break_swap_pane;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue708_respawn_history_env.rs"]
 mod test_issue708_respawn_history_env;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue732_copy_mouse_gutter.rs"]
+mod test_issue732_copy_mouse_gutter;

@@ -183,7 +183,7 @@ function Show-B {
     $runs = Get-Runs "keystroke-latency-*.json" @("keystroke-latency-pwsh-*")
     if ($runs.Count -eq 0) { Note "no test_keystroke_latency_gate runs recorded" }
     else {
-        Write-Host ("  {0,-17} {1,-11} {2,6} {3,7} {4,7} {5,7} {6,7} {7,7}  {8}" -f "when", "sha", "n", "p50", "p90", "p99", "gateP50", "gateP99", "binary") -ForegroundColor DarkCyan
+        Write-Host ("  {0,-17} {1,-11} {2,6} {3,7} {4,7} {5,7} {6,7} {7,7} {8,-6}  {9}" -f "when", "sha", "n", "p50", "p90", "p99", "gateP50", "gateP99", "keys", "binary") -ForegroundColor DarkCyan
         foreach ($r in $runs) {
             $j = $r.Json; $p = Prop $j "pooled"
             $row = [pscustomobject]@{
@@ -191,12 +191,16 @@ function Show-B {
                 n = (Prop $p "n"); p50 = (Prop $p "median"); p90 = (Prop $p "p90"); p99 = (Prop $p "p99")
                 gate_p50 = (Prop $j "medianMaxMs"); gate_p99 = (Prop $j "p99MaxMs")
                 binary = (Prop $j "binary" "")
+                # "pair" for every run before 2026-10-21: press and release in
+                # one write, which the paste head check could hold. See the
+                # gate's -KeyShape.
+                key_shape = (Prop $j "key_shape" "pair")
             }
             $over = ($null -ne $row.p50 -and $null -ne $row.gate_p50 -and [double]$row.p50 -ge [double]$row.gate_p50) -or
                     ($null -ne $row.p99 -and $null -ne $row.gate_p99 -and [double]$row.p99 -ge [double]$row.gate_p99)
-            Write-Host ("  {0,-17} {1,-11} {2,6} {3,7} {4,7} {5,7} {6,7} {7,7}  {8}" -f `
+            Write-Host ("  {0,-17} {1,-11} {2,6} {3,7} {4,7} {5,7} {6,7} {7,7} {8,-6}  {9}" -f `
                 $row.when, $row.sha, $row.n, (Num $row.p50 2), (Num $row.p90 2), (Num $row.p99 2),
-                (Num $row.gate_p50 1), (Num $row.gate_p99 1), (Split-Path -Leaf $row.binary)) `
+                (Num $row.gate_p50 1), (Num $row.gate_p99 1), $row.key_shape, (Split-Path -Leaf $row.binary)) `
                 -ForegroundColor $(if ($over) { "Red" } else { "Gray" })
             Emit "B_echo_cell" $row
         }
@@ -427,7 +431,11 @@ function Show-D {
     if ($vt.Count -eq 0) { return }
     Write-Host ""
     Write-Host ("  test_perf_vs_terminals, psmux attached cell") -ForegroundColor DarkCyan
-    Write-Host ("  {0,-17} {1,-11} {2,9} {3,9} {4,11} {5,11}" -f "when", "sha", "srvWS", "cliWS", "cpu/100keys", "idle % core") -ForegroundColor DarkCyan
+    # srv+cli is the narrow number every run has; treeWS is the whole session
+    # (pane shells, warm pool spares, console hosts, standby server, client),
+    # recorded from 2026-10-09 on. Files from before the split carried the
+    # narrow number under psmux_ws_mb, hence the fallback.
+    Write-Host ("  {0,-17} {1,-11} {2,9} {3,9} {4,9} {5,9} {6,6} {7,11} {8,11}" -f "when", "sha", "srvWS", "cliWS", "srv+cli", "treeWS", "procs", "cpu/100keys", "idle % core") -ForegroundColor DarkCyan
     foreach ($r in $vt) {
         $t = Prop $r.Json "summary_table" @()
         $cell = ($t | Where-Object { $_.host -eq "psmux_attached" } | Select-Object -First 1)
@@ -435,10 +443,13 @@ function Show-D {
         $row = [pscustomobject]@{
             when = $r.When.ToString("MM-dd HH:mm"); sha = (Sha $r.Json)
             srv_ws = (Prop $cell "server_ws_mb"); cli_ws = (Prop $cell "client_ws_mb")
+            narrow_ws = (Prop $cell "psmux_ws_mb_server_client" (Prop $cell "psmux_ws_mb"))
+            tree_ws = $(if ($null -ne (Prop $cell "psmux_ws_mb_server_client")) { Prop $cell "psmux_ws_mb" } else { $null })
+            tree_procs = (Prop $cell "psmux_tree_processes")
             cpu_100k = (Prop $cell "cpu_per_100_keys_psmux"); idle_pct = (Prop $cell "idle_cpu_pct_psmux")
         }
-        Write-Host ("  {0,-17} {1,-11} {2,9} {3,9} {4,11} {5,11}" -f `
-            $row.when, $row.sha, (Num $row.srv_ws 1), (Num $row.cli_ws 1), (Num $row.cpu_100k 0), (Num $row.idle_pct 2))
+        Write-Host ("  {0,-17} {1,-11} {2,9} {3,9} {4,9} {5,9} {6,6} {7,11} {8,11}" -f `
+            $row.when, $row.sha, (Num $row.srv_ws 1), (Num $row.cli_ws 1), (Num $row.narrow_ws 1), (Num $row.tree_ws 0), (Num $row.tree_procs 0), (Num $row.cpu_100k 0), (Num $row.idle_pct 2))
         Emit "D_vs_terminals" $row
     }
 }
@@ -486,7 +497,7 @@ function Median-Of {
 function Show-TrendRow {
     param([string]$Name, [string]$Unit, [int]$Round, $Series)
     if ($null -eq $Series -or @($Series).Count -eq 0) {
-        Write-Host ("  {0,-34} {1,-6} {2,>5} {3,9} {4,9} {5,9} {6,9} {7,10}  {8}" -f `
+        Write-Host ("  {0,-34} {1,-6} {2,5} {3,9} {4,9} {5,9} {6,9} {7,10}  {8}" -f `
             $Name, $Unit, 0, "-", "-", "-", "-", "-", "no runs recorded") -ForegroundColor DarkGray
         return
     }
@@ -554,11 +565,23 @@ function Show-T {
     Show-TrendRow "launch Windows Terminal" "ms" 0 (Get-TrendSeries "perf_vs_terminals-*.json" @() { param($j) & $vtCell $j "wt_pwsh" "launch_median" })
     Show-TrendRow "launch WezTerm" "ms" 0 (Get-TrendSeries "perf_vs_terminals-*.json" @() { param($j) & $vtCell $j "wezterm_pwsh" "launch_median" })
     Show-TrendRow "launch bare pwsh" "ms" 0 (Get-TrendSeries "perf_vs_terminals-*.json" @() { param($j) & $vtCell $j "bare_pwsh" "launch_median" })
+    # To the prompt VISIBLE in the console the user launched from
+    # (test_launch_visible_prompt_gate): the warm row is the path a user takes
+    # with a psmux server already running, which no marker based cell measures.
+    $lvp = { param($j, $c) Prop (Prop (Prop $j "stats_ms") $c) "p50" }
+    Show-TrendRow "visible prompt: psmux warm" "ms" 0 (Get-TrendSeries "launch-visible-prompt-*.json" @() { param($j) & $lvp $j "warm_default" })
+    Show-TrendRow "visible prompt: psmux cold cmd" "ms" 0 (Get-TrendSeries "launch-visible-prompt-*.json" @() { param($j) & $lvp $j "cold_cmd" })
+    Show-TrendRow "visible prompt: psmux cold default" "ms" 0 (Get-TrendSeries "launch-visible-prompt-*.json" @() { param($j) & $lvp $j "cold_default" })
+    Show-TrendRow "visible prompt: bare pwsh" "ms" 0 (Get-TrendSeries "launch-visible-prompt-*.json" @() { param($j) & $lvp $j "bare" })
 
     # B: keystroke
     Show-TrendRow "keystroke echo p50" "ms" 2 (Get-TrendSeries "keystroke-latency-*.json" $kExcl { param($j) Prop (Prop $j "pooled") "median" })
     Show-TrendRow "keystroke echo p99" "ms" 2 (Get-TrendSeries "keystroke-latency-*.json" $kExcl { param($j) Prop (Prop $j "pooled") "p99" })
     Show-TrendRow "keystroke pwsh over ConPTY floor" "ms" 2 (Get-TrendSeries "keystroke-latency-pwsh-*.json" @() { param($j) Prop (Prop $j "pwsh") "medianDelta" })
+    # psmux's own hops per shell keystroke, the numbers the gate asserts on
+    # (Get-PerfShellSplit). The p99 is where a timer inside psmux shows up.
+    Show-TrendRow "keystroke pwsh psmux hops p50" "ms" 2 (Get-TrendSeries "keystroke-latency-pwsh-*.json" @() { param($j) Prop (Prop (Prop $j "pwsh") "split") "psmuxMedian" })
+    Show-TrendRow "keystroke pwsh psmux hops p99" "ms" 2 (Get-TrendSeries "keystroke-latency-pwsh-*.json" @() { param($j) Prop (Prop (Prop $j "pwsh") "split") "psmuxP99" })
 
     # C: creation and teardown, every cell the gate records
     $cell = {
@@ -587,17 +610,52 @@ function Show-T {
         Show-TrendRow $label "ms" 0 (Get-TrendSeries "creation_latency_gate-*.json" @() { param($j) & $cell $j $key "p50" }.GetNewClosure())
     }
     Show-TrendRow "creation new-window p90" "ms" 0 (Get-TrendSeries "creation_latency_gate-*.json" @() { param($j) & $cell $j "new-window" "p90" })
+    # The burst tail: ten creations back to back outrun the spare pool, and the
+    # worst of them is where a pool or claim regression shows first.
+    Show-TrendRow "creation split -v p90" "ms" 0 (Get-TrendSeries "creation_latency_gate-*.json" @() { param($j) & $cell $j "split-window -v" "p90" })
+    Show-TrendRow "creation split -h p90" "ms" 0 (Get-TrendSeries "creation_latency_gate-*.json" @() { param($j) & $cell $j "split-window -h" "p90" })
+    Show-TrendRow "creation burst max, 3 cells" "ms" 0 (Get-TrendSeries "creation_latency_gate-*.json" @() {
+        param($j)
+        $m = @("new-window", "split-window -v", "split-window -h") | ForEach-Object { & $cell $j $_ "max" } | Where-Object { $null -ne $_ }
+        if (@($m).Count -eq 0) { return $null }
+        return (@($m) | Measure-Object -Maximum).Maximum
+    })
 
     # D: what it costs to hold a session open
     Show-TrendRow "server working set at prompt" "MB" 1 (Get-TrendSeries "launch-to-prompt-*.json" @() { param($j) Prop (Prop (Prop (Prop $j "resources") "at_prompt") "server") "ws_mb" })
     Show-TrendRow "client working set at prompt" "MB" 1 (Get-TrendSeries "launch-to-prompt-*.json" @() { param($j) Prop (Prop (Prop (Prop $j "resources") "at_prompt") "client") "ws_mb" })
     Show-TrendRow "server working set, session full" "MB" 1 (Get-TrendSeries "creation_latency_gate-*.json" @() { param($j) Prop (Prop (Prop (Prop $j "resources") "after_panes") "server") "ws_mb" })
-    Show-TrendRow "idle cpu, server plus client" "%core" 2 (Get-TrendSeries "launch-to-prompt-*.json" @() {
+    # The window right at the prompt is where the server spawns the warm pool's
+    # spares, so that row moves with warm-pool-size (measured 2026-10-09: 4.2 %
+    # at depth two, 7.0 % at three, the same 0.8 % at both once settled). The
+    # settled row is the steady state; the fill row is the pool's one time cost.
+    Show-TrendRow "idle cpu at prompt (pool fill)" "%core" 2 (Get-TrendSeries "launch-to-prompt-*.json" @() {
         param($j)
         $i = Prop (Prop $j "resources") "idle_cpu_pct_of_core"
         if (-not $i) { return $null }
         return ((Prop $i "server" 0) + (Prop $i "client" 0))
     })
+    Show-TrendRow "idle cpu settled, srv+cli" "%core" 2 (Get-TrendSeries "launch-to-prompt-*.json" @() {
+        param($j)
+        $i = Prop (Prop $j "resources") "idle_cpu_pct_of_core_settled"
+        if (-not $i) { return $null }
+        return ((Prop $i "server" 0) + (Prop $i "client" 0))
+    })
+    Show-TrendRow "server cpu, prompt to settled" "ms" 0 (Get-TrendSeries "launch-to-prompt-*.json" @() { param($j) Prop (Prop (Prop $j "resources") "pool_fill_cpu_ms") "server" })
+    Show-TrendRow "vs terms: psmux srv+cli ws" "MB" 1 (Get-TrendSeries "perf_vs_terminals-*.json" @() {
+        param($j)
+        $c = (Prop $j "summary_table" @()) | Where-Object { $_.host -eq "psmux_attached" } | Select-Object -First 1
+        if (-not $c) { return $null }
+        return (Prop $c "psmux_ws_mb_server_client" (Prop $c "psmux_ws_mb"))
+    })
+    Show-TrendRow "vs terms: psmux session tree ws" "MB" 0 (Get-TrendSeries "perf_vs_terminals-*.json" @() {
+        param($j)
+        $c = (Prop $j "summary_table" @()) | Where-Object { $_.host -eq "psmux_attached" } | Select-Object -First 1
+        if (-not $c -or $null -eq (Prop $c "psmux_ws_mb_server_client")) { return $null }
+        return (Prop $c "psmux_ws_mb")
+    })
+    Show-TrendRow "pane startup: session tree ws" "MB" 0 (Get-TrendSeries "pane_startup_perf-*.json" @() { param($j) Prop (Prop (Prop $j "resources") "session_tree") "ws_mb" })
+    Show-TrendRow "session tree working set, settled" "MB" 0 (Get-TrendSeries "launch-to-prompt-*.json" @() { param($j) Prop (Prop (Prop $j "resources") "session_tree_settled") "ws_mb" })
     Show-TrendRow "cpu per 100 keystrokes, srv+cli" "ms" 0 (Get-TrendSeries "keystroke-latency-*.json" $kExcl {
         param($j)
         $c = Prop (Prop $j "resources") "cpu_ms_per_100_keys"

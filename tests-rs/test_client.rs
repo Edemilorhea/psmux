@@ -239,7 +239,7 @@ fn paste_states_do_not_zero_latency_flush() {
 #[test]
 fn the_first_character_of_a_clipboard_paste_is_held() {
     let clip = "Microsoft Windows [Version 10.0.19045.7725]";
-    let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::ZERO };
+    let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::ZERO, shifted_head: false, head_released: true };
     assert!(!should_zero_latency_flush_paste_pend("M", true, false, false, ev));
 }
 
@@ -248,14 +248,14 @@ fn the_first_character_of_a_clipboard_paste_is_held() {
 fn a_burst_under_an_open_ctrl_v_gesture_is_held_whatever_the_clipboard_says() {
     // Hosts that forward the Ctrl+V press give the client the stronger
     // signal; the clipboard may even be unreadable at that instant.
-    let ev = PasteHeadEvidence { gesture_open: true, clip_head: None, held_for: Duration::ZERO };
+    let ev = PasteHeadEvidence { gesture_open: true, clip_head: None, held_for: Duration::ZERO, shifted_head: false, head_released: true };
     assert!(!should_zero_latency_flush_paste_pend("M", true, false, false, ev));
 }
 
 #[cfg(windows)]
 #[test]
 fn a_character_that_is_not_the_clipboard_head_still_flushes_immediately() {
-    let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some("Microsoft"), held_for: Duration::ZERO };
+    let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some("Microsoft"), held_for: Duration::ZERO, shifted_head: false, head_released: true };
     assert!(should_zero_latency_flush_paste_pend("x", true, false, false, ev));
     // The second character of a burst is judged on its own pending buffer,
     // which is why typing after the held head is not delayed as well.
@@ -268,7 +268,7 @@ fn a_clipboard_of_one_or_two_characters_never_holds() {
     // At two characters or fewer both paths end in the same `send-text`, so
     // holding would buy nothing and cost the 20 ms window.
     for clip in ["a", "ab"] {
-        let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::ZERO };
+        let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::ZERO, shifted_head: false, head_released: true };
         assert!(should_zero_latency_flush_paste_pend("a", true, false, false, ev));
     }
 }
@@ -282,11 +282,11 @@ fn a_lone_clipboard_head_is_released_as_typing_after_the_short_hold() {
     // keystroke that happens to match the clipboard, and it goes out as
     // typing 3 ms late rather than 20 (keystroke gate p99 23 ms otherwise).
     let clip = "Microsoft Windows [Version 10.0.19045.7725]";
-    let early = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::from_millis(2) };
+    let early = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::from_millis(2), shifted_head: false, head_released: true };
     assert!(!should_zero_latency_flush_paste_pend("M", true, false, false, early));
-    let late = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: PASTE_HEAD_PREFIX_HOLD };
+    let late = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: PASTE_HEAD_PREFIX_HOLD, shifted_head: false, head_released: true };
     assert!(should_zero_latency_flush_paste_pend("M", true, false, false, late));
-    let later = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::from_millis(19) };
+    let later = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::from_millis(19), shifted_head: false, head_released: true };
     assert!(should_zero_latency_flush_paste_pend("M", true, false, false, later));
 }
 
@@ -296,15 +296,34 @@ fn two_prefix_characters_keep_the_full_window() {
     // A second character inside the hold is the burst shape; the ordinary
     // 20 ms window then decides, however long the first has been held.
     let clip = "Microsoft Windows [Version 10.0.19045.7725]";
-    let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::from_millis(19) };
+    let ev = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::from_millis(19), shifted_head: false, head_released: true };
     assert!(!should_zero_latency_flush_paste_pend("Mi", true, false, false, ev));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_typed_clipboard_head_whose_key_is_still_down_is_not_held() {
+    // A host writes each pasted character as a press and release pair, so the
+    // pair is drained together. A keystroke arrives as a press alone; holding
+    // it because it matches the clipboard only delays the echo.
+    let clip = "Microsoft Windows [Version 10.0.19045.7725]";
+    let typed = PasteHeadEvidence { gesture_open: false, clip_head: Some(clip), held_for: Duration::ZERO, shifted_head: false, head_released: false };
+    assert!(should_zero_latency_flush_paste_pend("M", true, false, false, typed));
+    // The shifted head rule is the same evidence (#766) and follows it.
+    let shifted = PasteHeadEvidence { shifted_head: true, clip_head: None, ..typed };
+    assert!(should_zero_latency_flush_paste_pend("Y", true, false, false, shifted));
+    // An open Ctrl+V gesture is not about the key's own release and still holds.
+    let gesture = PasteHeadEvidence { gesture_open: true, ..typed };
+    assert!(!should_zero_latency_flush_paste_pend("M", true, false, false, gesture));
+    // Two characters are a burst whatever the release says.
+    assert!(!should_zero_latency_flush_paste_pend("Mi", true, false, false, typed));
 }
 
 #[cfg(windows)]
 #[test]
 fn an_open_gesture_holds_past_the_short_hold() {
     // The Ctrl+V press is the stronger signal and is not on a timer.
-    let ev = PasteHeadEvidence { gesture_open: true, clip_head: None, held_for: Duration::from_millis(19) };
+    let ev = PasteHeadEvidence { gesture_open: true, clip_head: None, held_for: Duration::from_millis(19), shifted_head: false, head_released: true };
     assert!(!should_zero_latency_flush_paste_pend("M", true, false, false, ev));
 }
 
@@ -313,7 +332,7 @@ fn an_open_gesture_holds_past_the_short_hold() {
 fn paste_detection_off_never_holds_the_head() {
     // The user asked for no paste detection: nothing may add latency, whatever
     // is on the clipboard.
-    let ev = PasteHeadEvidence { gesture_open: true, clip_head: Some("Microsoft"), held_for: Duration::ZERO };
+    let ev = PasteHeadEvidence { gesture_open: true, clip_head: Some("Microsoft"), held_for: Duration::ZERO, shifted_head: false, head_released: true };
     assert!(should_zero_latency_flush_paste_pend("M", false, false, false, ev));
 }
 
@@ -466,7 +485,7 @@ fn make_run(text: &str, width: u16) -> crate::layout::CellRunJson {
         width,
         link: None,
         ul: 0,
-        ulc: None,
+        ulc: None, ol: false,
     }
 }
 
@@ -505,7 +524,8 @@ fn make_leaf(id: usize, rows: &[&str]) -> crate::layout::LayoutJson {
             .iter()
             .map(|row| make_row(vec![make_run(row, cols)]))
             .collect(),
-        title: None,
+        title: None, copy_hl: Vec::new(),
+        images: vec![],
     }
 }
 
@@ -608,7 +628,8 @@ fn extract_selection_text_block_mode() {
             make_row(vec![make_run("abcdefghij", 10)]),
             make_row(vec![make_run("ABCDEFGHIJ", 10)]),
         ],
-        title: None,
+        title: None, copy_hl: Vec::new(),
+        images: vec![],
     };
 
     // Block select cols 2..5, rows 0..2
@@ -684,7 +705,8 @@ fn word_bounds_at_finds_word() {
         rows_v2: vec![
             make_row(vec![make_run("hello world_test   ", 19), make_run(" ", 1)]),
         ],
-        title: None,
+        title: None, copy_hl: Vec::new(),
+        images: vec![],
     };
 
     let pane_rect = ratatui::layout::Rect { x: 0, y: 0, width: 20, height: 1 };
@@ -714,118 +736,62 @@ fn pwsh_mouse_selection_option_default_off() {
 // the `send-paste` forwarding, so paste content cannot reach the shell.
 
 #[test]
-fn paste_into_command_prompt_inserts_and_advances_cursor() {
+fn paste_into_command_prompt_inserts_at_the_cursor() {
     let mut command_buf = String::new();
-    let mut command_cursor = 0;
     let mut rename_buf = String::new();
-    let mut pane_title_buf = String::new();
-    let mut window_idx_buf = String::new();
+    // The prompt counts its cursor in characters from the END of the line, as
+    // the shared prompt editor does, so a cursor at the end is zero and stays
+    // zero across an insert: the text went in before whatever follows it.
     let consumed = super::route_paste_to_overlay(
         "hello",
-        true, &mut command_buf, &mut command_cursor,
+        true, &mut command_buf, 0,
         false, &mut rename_buf,
-        false, &mut pane_title_buf,
-        false, &mut window_idx_buf,
     );
     assert!(consumed, "command_input overlay must consume paste");
     assert_eq!(command_buf, "hello");
-    assert_eq!(command_cursor, 5);
 }
 
 #[test]
 fn paste_into_command_prompt_inserts_at_cursor_position() {
     // User typed "abdef", moved cursor between b and d, then pastes "c".
+    // Three characters follow the cursor, so `command_back` is 3.
     let mut command_buf = String::from("abdef");
-    let mut command_cursor = 2;
     let mut rename_buf = String::new();
-    let mut pane_title_buf = String::new();
-    let mut window_idx_buf = String::new();
     let consumed = super::route_paste_to_overlay(
         "c",
-        true, &mut command_buf, &mut command_cursor,
+        true, &mut command_buf, 3,
         false, &mut rename_buf,
-        false, &mut pane_title_buf,
-        false, &mut window_idx_buf,
     );
     assert!(consumed);
     assert_eq!(command_buf, "abcdef");
-    assert_eq!(command_cursor, 3);
 }
 
 #[test]
 fn paste_with_no_overlay_active_is_not_consumed() {
     // Caller must forward via send-paste when this returns false.
     let mut command_buf = String::new();
-    let mut command_cursor = 0;
     let mut rename_buf = String::new();
-    let mut pane_title_buf = String::new();
-    let mut window_idx_buf = String::new();
     let consumed = super::route_paste_to_overlay(
         "hello",
-        false, &mut command_buf, &mut command_cursor,
+        false, &mut command_buf, 0,
         false, &mut rename_buf,
-        false, &mut pane_title_buf,
-        false, &mut window_idx_buf,
     );
     assert!(!consumed);
     assert!(command_buf.is_empty());
     assert!(rename_buf.is_empty());
-    assert!(pane_title_buf.is_empty());
-    assert!(window_idx_buf.is_empty());
 }
 
 #[test]
 fn paste_into_rename_prompt_appends() {
     let mut command_buf = String::new();
-    let mut command_cursor = 0;
     let mut rename_buf = String::from("foo");
-    let mut pane_title_buf = String::new();
-    let mut window_idx_buf = String::new();
     let consumed = super::route_paste_to_overlay(
         "bar",
-        false, &mut command_buf, &mut command_cursor,
+        false, &mut command_buf, 0,
         true, &mut rename_buf,
-        false, &mut pane_title_buf,
-        false, &mut window_idx_buf,
     );
     assert!(consumed);
     assert_eq!(rename_buf, "foobar");
-}
-
-#[test]
-fn paste_into_pane_title_appends() {
-    let mut command_buf = String::new();
-    let mut command_cursor = 0;
-    let mut rename_buf = String::new();
-    let mut pane_title_buf = String::from("title");
-    let mut window_idx_buf = String::new();
-    let consumed = super::route_paste_to_overlay(
-        "-suffix",
-        false, &mut command_buf, &mut command_cursor,
-        false, &mut rename_buf,
-        true, &mut pane_title_buf,
-        false, &mut window_idx_buf,
-    );
-    assert!(consumed);
-    assert_eq!(pane_title_buf, "title-suffix");
-}
-
-#[test]
-fn paste_into_window_idx_prompt_keeps_only_digits() {
-    let mut command_buf = String::new();
-    let mut command_cursor = 0;
-    let mut rename_buf = String::new();
-    let mut pane_title_buf = String::new();
-    let mut window_idx_buf = String::new();
-    let consumed = super::route_paste_to_overlay(
-        "1a2b3",
-        false, &mut command_buf, &mut command_cursor,
-        false, &mut rename_buf,
-        false, &mut pane_title_buf,
-        true, &mut window_idx_buf,
-    );
-    assert!(consumed);
-    assert_eq!(window_idx_buf, "123");
 }
 
 #[test]
@@ -833,22 +799,15 @@ fn paste_command_prompt_takes_precedence_over_other_overlays() {
     // If multiple overlay flags are accidentally true, command_input wins
     // (matches the if/else-if order in the helper).
     let mut command_buf = String::new();
-    let mut command_cursor = 0;
     let mut rename_buf = String::new();
-    let mut pane_title_buf = String::new();
-    let mut window_idx_buf = String::new();
     let consumed = super::route_paste_to_overlay(
         "x",
-        true, &mut command_buf, &mut command_cursor,
+        true, &mut command_buf, 0,
         true, &mut rename_buf,
-        true, &mut pane_title_buf,
-        true, &mut window_idx_buf,
     );
     assert!(consumed);
     assert_eq!(command_buf, "x");
     assert!(rename_buf.is_empty());
-    assert!(pane_title_buf.is_empty());
-    assert!(window_idx_buf.is_empty());
 }
 
 // ─── Duplicate paste read-back guard ───────────────────────────────────────
@@ -1200,4 +1159,93 @@ fn issue598_forwarded_characters_expire_with_the_gesture_window() {
         !super::paste_event_is_duplicate(&g, "same text"),
         "pasting the same text again later is a deliberate repeat"
     );
+}
+
+// Issue #598, sweep 2026-10-01_01-53-14: a fragmented paste whose pieces arrive
+// 20 to 60 ms apart must stay ONE paste after the 300 ms hold. The old rule cut
+// it at the first loop wake inside such a gap.
+#[cfg(windows)]
+#[test]
+fn stage2_paste_holds_through_fragment_gaps_after_300ms() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    // Inside the 300 ms window nothing ends the paste, however quiet.
+    assert!(!stage2_paste_is_over(ms(250), ms(250)));
+    // Past 300 ms, a gap of the size sshd's ConPTY leaves between fragments
+    // (measured 20 to 60 ms) keeps the paste open.
+    for gap in [0u64, 20, 41, 60, 99] {
+        assert!(!stage2_paste_is_over(ms(320), ms(gap)), "gap {gap} ms ended the paste");
+    }
+    // Quiet for PASTE_STAGE2_QUIET since the last character: the paste is over.
+    assert!(stage2_paste_is_over(ms(301), PASTE_STAGE2_QUIET));
+    assert!(stage2_paste_is_over(ms(900), ms(150)));
+}
+
+#[cfg(windows)]
+#[test]
+fn stage2_quiet_is_measured_from_the_last_character_not_from_the_hold() {
+    use std::time::Duration;
+    // A long paste that is still arriving 2 s in is not over.
+    assert!(!stage2_paste_is_over(Duration::from_secs(2), Duration::from_millis(5)));
+}
+
+// ── rename overlay keys (#757 follow up) ──
+//
+// The overlay's editing keys came from the copy-mode prompt editor, but three
+// things tmux's prompt does were missing: C-c and C-g close it (prompt.c, beside
+// Escape), AltGr characters are text rather than Ctrl chords, and a Ctrl key it
+// has no use for stays in the overlay instead of reaching the pane.
+
+#[cfg(windows)]
+#[test]
+fn rename_overlay_ctrl_c_g_and_bracket_cancel() {
+    for c in ['c', 'g', '[', 'C', 'G'] {
+        let mut buf = String::from("alpha");
+        let mut back = 2usize;
+        assert!(rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", c, || None), "C-{} must cancel", c);
+        assert_eq!(buf, "alpha", "cancelling leaves the text alone");
+        assert_eq!(back, 2);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rename_overlay_ctrl_keys_edit_like_tmux_emacs_prompt() {
+    let mut buf = String::from("alpha");
+    let mut back = 0usize;
+    assert!(!rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", 'a', || None));
+    assert_eq!(back, 5, "C-a goes to the start");
+    assert!(!rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", 'f', || None));
+    assert_eq!(back, 4, "C-f moves one right");
+    assert!(!rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", 'd', || None));
+    assert_eq!(buf, "apha", "C-d deletes under the cursor");
+    assert!(!rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", 'k', || None));
+    assert_eq!(buf, "a", "C-k kills to the end");
+    assert!(!rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", 'u', || None));
+    assert_eq!(buf, "", "C-u clears the line");
+    // A Ctrl key the editor has no meaning for is swallowed, not an error.
+    let mut buf = String::from("x");
+    let mut back = 0usize;
+    assert!(!rename_overlay_ctrl_key(&mut buf, &mut back, &mut None, "", 'z', || None));
+    assert_eq!(buf, "x");
+}
+
+#[cfg(windows)]
+#[test]
+fn rename_overlay_altgr_chars_are_text_and_ctrl_alt_letters_are_not() {
+    let ca = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    for c in ['@', '{', '}', '[', ']', '\\', '|', '~', '\u{20ac}'] {
+        assert!(is_altgr_char(c, ca), "{:?} with Ctrl+Alt is AltGr", c);
+    }
+    assert!(!is_altgr_char('q', ca), "Ctrl+Alt+q is a real chord");
+    assert!(!is_altgr_char('@', KeyModifiers::CONTROL), "Ctrl alone is not AltGr");
+    assert!(!is_altgr_char('@', KeyModifiers::NONE));
+}
+
+#[test]
+fn soft_hyphen_is_one_space_for_ratatui() {
+    // ratatui lays text out with unicode-width, which gives U+00AD no columns.
+    // The client has to hand it a one column stand-in or the row shifts left.
+    assert_eq!(ratatui_text("a\u{AD}b"), "a b");
+    assert!(matches!(ratatui_text("plain"), std::borrow::Cow::Borrowed("plain")));
 }

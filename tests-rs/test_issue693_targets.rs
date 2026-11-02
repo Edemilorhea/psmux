@@ -83,11 +83,12 @@ fn make_pane(id: usize, rows: u16, cols: u16) -> crate::types::Pane {
         last_title_check: epoch,
         last_infer_title: epoch,
         dead: false,
+        dead_info: None,
         last_text_input: None,
         last_special_key: None,
         vt_bridge_cache: None,
         vti_mode_cache: None,
-        mouse_input_cache: None, win32_input_latched: false,
+        mouse_input_cache: None, win32_input_latched: false, input_off: false,
         scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None,
         cursor_shape: Arc::new(AtomicU8::new(0)),
         bell_pending: Arc::new(AtomicBool::new(false)),
@@ -300,13 +301,60 @@ fn issue693_select_window_emits_one_spec_request_for_a_symbolic_target() {
 #[test]
 fn issue693_the_relative_flags_still_beat_the_target() {
     // cmd-select-window.c tests -n, then -p, then -l before the -t target.
-    // Routing the target through the resolver must not have jumped that queue.
-    let (n, _) = select_window_requests(&["-n"], Some("+1"), Some(0), false, None);
-    assert!(matches!(n[0], CtrlReq::NextWindow));
-    let (p, _) = select_window_requests(&["-p"], Some("{end}"), Some(0), false, None);
-    assert!(matches!(p[0], CtrlReq::PrevWindow));
-    let (l, _) = select_window_requests(&["-l"], Some("!"), Some(0), false, None);
-    assert!(matches!(l[0], CtrlReq::LastWindow));
+    // Routing the target through the resolver must not have jumped that queue:
+    // the target is only checked, and the flag decides the move.
+    use crate::types::RelativeWindow;
+    for (flag, t, want) in [
+        ("-n", "+1", RelativeWindow::Next),
+        ("-p", "{end}", RelativeWindow::Prev),
+        ("-l", "!", RelativeWindow::Last),
+    ] {
+        let (reqs, resp) = select_window_requests(&[flag], Some(t), Some(0), false, None);
+        assert_eq!(reqs.len(), 1, "{} -t {} must emit exactly one request", flag, t);
+        match &reqs[0] {
+            CtrlReq::SelectWindowSpec { spec, pane, relative, .. } => {
+                assert_eq!(spec, t);
+                assert_eq!(pane, &None);
+                assert_eq!(*relative, Some(want), "{} decides the move", flag);
+            }
+            other => panic!("{} -t {} took the wrong carrier: {:?}", flag, t, std::mem::discriminant(other)),
+        }
+        assert!(resp.is_some(), "{} -t {} must be able to report a target miss", flag, t);
+    }
+}
+
+#[test]
+fn select_window_relative_flags_check_the_pane_part_too() {
+    // tmux refuses `select-window -n -t 'X:{end}.99'` (can't find pane: 99)
+    // before it moves; psmux moved at exit 0.
+    use crate::types::RelativeWindow;
+    for (args, t, spec, pane, want) in [
+        (&["-n"][..], "X:{end}.99", "X:{end}", Some("99"), RelativeWindow::Next),
+        (&["-p"][..], "X:0.%3", "X:0", Some("%3"), RelativeWindow::Prev),
+        (&["-l"][..], "%3", "", Some("%3"), RelativeWindow::Last),
+        (&["-n", "-p", "-l"][..], "X:1.1", "X:1", Some("1"), RelativeWindow::Next),
+        (&["-p", "-l"][..], "X:1.1", "X:1", Some("1"), RelativeWindow::Prev),
+    ] {
+        let (reqs, resp) = select_window_requests(args, Some(t), None, false, None);
+        assert_eq!(reqs.len(), 1, "{:?} -t {} must emit exactly one request", args, t);
+        match &reqs[0] {
+            CtrlReq::SelectWindowSpec { spec: s, pane: p, relative, .. } => {
+                assert_eq!(s, spec, "{:?} -t {} window part", args, t);
+                assert_eq!(p.as_deref(), pane, "{:?} -t {} pane part", args, t);
+                assert_eq!(*relative, Some(want), "{:?}: -n, then -p, then -l", args);
+            }
+            other => panic!("{:?} -t {} took the wrong carrier: {:?}", args, t, std::mem::discriminant(other)),
+        }
+        assert!(resp.is_some());
+    }
+    // With nothing to check, the moves are the requests they always were.
+    let (n, _) = select_window_requests(&["-n"], None, None, false, None);
+    assert!(matches!(n[..], [CtrlReq::NextWindow]));
+    let (p, _) = select_window_requests(&["-p"], Some("work"), None, false, Some("work"));
+    assert!(matches!(p[..], [CtrlReq::PrevWindow]));
+    let (l, resp) = select_window_requests(&["-l"], Some("sess:"), None, false, None);
+    assert!(matches!(l[..], [CtrlReq::LastWindow { .. }]));
+    assert!(resp.is_some(), "-l still reports no last window");
 }
 
 #[test]
@@ -471,4 +519,100 @@ fn issue693_a_remembered_pane_wins_and_a_stale_one_does_not_count() {
     app.last_pane_path = vec![0];
     assert_eq!(crate::server::last_pane_path(&app), None,
         "the active pane cannot be its own last pane");
+}
+
+// ------------------------- select-window: the pane part is checked, not focused
+
+use crate::server::temp_target::select_window_pos;
+
+fn add_floating(app: &mut AppState, win_pos: usize, id: usize) {
+    app.windows[win_pos].floating.push(crate::types::FloatingPane {
+        pane: make_pane(id, 6, 20),
+        x: 2, y: 2, w: 20, h: 6,
+        border: "single".to_string(),
+        id,
+        title: String::new(),
+        position: None,
+        styles: Default::default(),
+    });
+}
+
+#[test]
+fn select_window_pane_part_rides_with_the_window_request() {
+    // cmd-select-window.c uses the target's window alone, so the pane part
+    // travels in the one window request to be checked there, and no pane
+    // focus request goes out.
+    for (t, spec, pane) in [
+        ("sess:1.1", "sess:1", "1"),
+        ("@2.%4", "@2", "%4"),
+        ("sess:{end}.9", "sess:{end}", "9"),
+        (":.1", "", "1"),
+        ("%3", "", "%3"),
+        ("sess:1.+", "sess:1", "+"),
+    ] {
+        let (reqs, resp) = select_window_requests(&[], Some(t), None, false, None);
+        assert_eq!(reqs.len(), 1, "-t {} must emit exactly one request", t);
+        match &reqs[0] {
+            CtrlReq::SelectWindowSpec { spec: s, pane: p, .. } => {
+                assert_eq!(s, spec, "-t {} window part", t);
+                assert_eq!(p.as_deref(), Some(pane), "-t {} pane part", t);
+            }
+            other => panic!("-t {} took the wrong carrier: {:?}", t, std::mem::discriminant(other)),
+        }
+        assert!(resp.is_some(), "-t {} must be able to report can't find pane", t);
+    }
+    assert_eq!(select_window_pane_part(Some("sess:1")), None);
+    assert_eq!(select_window_pane_part(Some("my.session")), None,
+        "a dot inside a name is not a pane part");
+}
+
+#[test]
+fn select_window_pos_checks_the_pane_inside_the_selected_window() {
+    // ids: window 0 has %1 %2, window 1 has %3 %4.
+    let mut app = app_with_windows(&[2, 2]);
+    assert_eq!(select_window_pos(&app, "1", Some("1")), Ok(1));
+    assert_eq!(select_window_pos(&app, "1", None), Ok(1));
+    assert_eq!(select_window_pos(&app, "1", Some("+")), Ok(1));
+    assert_eq!(select_window_pos(&app, "1", Some("2")), Err("can't find pane: 2".to_string()));
+    assert_eq!(select_window_pos(&app, "{end}", Some("9")), Err("can't find pane: 9".to_string()),
+        "a symbolic window gets its pane part checked too");
+    assert_eq!(select_window_pos(&app, "9", Some("1")), Err("can't find window: 9".to_string()));
+    // An empty window part is the current window.
+    assert_eq!(select_window_pos(&app, "", Some("1")), Ok(0));
+    assert_eq!(select_window_pos(&app, "", Some("5")), Err("can't find pane: 5".to_string()));
+    // The number is #{pane_index}, so pane-base-index comes off first.
+    app.pane_base_index = 1;
+    assert_eq!(select_window_pos(&app, "1", Some("2")), Ok(1));
+    assert_eq!(select_window_pos(&app, "1", Some("0")), Err("can't find pane: 0".to_string()),
+        "below pane-base-index names no pane");
+    // A floating pane follows the tiled ones (#767).
+    app.pane_base_index = 0;
+    add_floating(&mut app, 1, 9);
+    assert_eq!(select_window_pos(&app, "1", Some("2")), Ok(1));
+    assert_eq!(select_window_pos(&app, "1", Some("%9")), Ok(1));
+}
+
+#[test]
+fn select_window_pos_refuses_a_pane_id_of_another_window() {
+    // cmd-find.c:592-598: a %id that is not in the target's window is
+    // "can't find pane", not a hop to the window holding it.
+    let mut app = app_with_windows(&[2, 2]);
+    add_floating(&mut app, 1, 9);
+    assert_eq!(select_window_pos(&app, "0", Some("%3")), Err("can't find pane: %3".to_string()));
+    assert_eq!(select_window_pos(&app, "0", Some("%9")), Err("can't find pane: %9".to_string()));
+    assert_eq!(select_window_pos(&app, "1", Some("%99")), Err("can't find pane: %99".to_string()));
+    assert_eq!(select_window_pos(&app, "1", Some("%x")), Err("can't find pane: %x".to_string()),
+        "an unparsable pane part is an error, never ignored");
+}
+
+#[test]
+fn select_window_pos_takes_a_bare_pane_id_to_its_window() {
+    // cmd-find.c:1103-1104: a bare %id names its own window.
+    let mut app = app_with_windows(&[2, 2]);
+    add_floating(&mut app, 1, 9);
+    assert_eq!(select_window_pos(&app, "", Some("%3")), Ok(1));
+    assert_eq!(select_window_pos(&app, "", Some("%9")), Ok(1));
+    assert_eq!(select_window_pos(&app, "", Some("%1")), Ok(0));
+    assert_eq!(select_window_pos(&app, "", Some("%99")), Err("can't find pane: %99".to_string()));
+    assert_eq!(select_window_pos(&app, "", Some("%x")), Err("can't find pane: %x".to_string()));
 }

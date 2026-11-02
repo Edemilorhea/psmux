@@ -68,7 +68,51 @@ pub fn map_color(name: &str) -> Color {
         "brightcyan" | "bright-cyan" => Color::LightCyan,
         "brightwhite" | "bright-white" => Color::White,
         "default" | "terminal" => Color::Reset,
-        _ => Color::Reset,
+        // tmux colour_fromstring (colour.c:429-460 at 3.8) also takes the
+        // SGR numbers of the eight colours and their bright forms.
+        _ => match option_colour_name(name).as_deref() {
+            Some(named) if named != name => map_color(named),
+            _ => Color::Reset,
+        },
+    }
+}
+
+/// The colour names a colour option such as status-bg takes, in the form
+/// tmux shows them, or `None` for a value that is no colour.
+///
+/// tmux's colour_fromstring (colour.c:387-462 at 3.8) takes `#rrggbb`,
+/// `colourN` and `colorN` (0 to 255), `default`, `terminal`, the eight
+/// colour names and their `bright` forms in any case, and the SGR numbers
+/// `0` to `7` and `90` to `97`; colour_tostring then shows them as
+/// `#rrggbb` in lower case, `colourN`, or the lower case name. tmux also
+/// takes the X11 colour names and, from 3.8, the theme colours; psmux draws
+/// neither ([`map_color`]), so they are no colour here.
+pub fn option_colour_name(value: &str) -> Option<String> {
+    const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+    if let Some(hex) = value.strip_prefix('#') {
+        return (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| format!("#{}", hex.to_ascii_lowercase()));
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(number) = lower.strip_prefix("colour").or_else(|| lower.strip_prefix("color")) {
+        return (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| number.parse::<u8>().ok())
+            .flatten()
+            .map(|n| format!("colour{}", n));
+    }
+    if lower == "default" || lower == "terminal" {
+        return Some(lower);
+    }
+    if let Some(i) = NAMES.iter().position(|name| *name == lower) {
+        return Some(NAMES[i].to_string());
+    }
+    if let Some(i) = lower.strip_prefix("bright").and_then(|rest| NAMES.iter().position(|name| *name == rest)) {
+        return Some(format!("bright{}", NAMES[i]));
+    }
+    match value.parse::<u8>() {
+        Ok(n @ 0..=7) if value.len() == 1 => Some(NAMES[n as usize].to_string()),
+        Ok(n @ 90..=97) if value.len() == 2 => Some(format!("bright{}", NAMES[(n - 90) as usize])),
+        _ => None,
     }
 }
 
@@ -351,6 +395,53 @@ fn apply_modifier(token: &str, style: &mut Style) {
 }
 
 // ─── Inline style parsing ───────────────────────────────────────────────────
+
+/// One SGR sequence that sets `style`'s colours (default when unset) and its
+/// added modifiers. The client writes it for the OSC 8 overlay, and the server
+/// for remain-on-exit-format's `#[...]` styles in a dead pane's screen.
+pub(crate) fn style_sgr(style: Style) -> String {
+    let mut params = vec![color_sgr(style.fg.unwrap_or(ratatui::style::Color::Reset), true),
+                          color_sgr(style.bg.unwrap_or(ratatui::style::Color::Reset), false)];
+    let m = style.add_modifier;
+    if m.contains(Modifier::BOLD) { params.push("1".into()); }
+    if m.contains(Modifier::DIM) { params.push("2".into()); }
+    if m.contains(Modifier::ITALIC) { params.push("3".into()); }
+    if m.contains(Modifier::UNDERLINED) { params.push("4".into()); }
+    if m.contains(Modifier::SLOW_BLINK) { params.push("5".into()); }
+    if m.contains(Modifier::REVERSED) { params.push("7".into()); }
+    if m.contains(Modifier::CROSSED_OUT) { params.push("9".into()); }
+    format!("\x1b[{}m", params.join(";"))
+}
+
+/// SGR parameters for a ratatui color as a foreground (`base` 38/foreground)
+/// or background (`base` 48). Returns the numeric params without the leading
+/// `\x1b[` or trailing `m`.
+fn color_sgr(c: ratatui::style::Color, fg: bool) -> String {
+    use ratatui::style::Color::*;
+    // 30-37 / 40-47 normal, 90-97 / 100-107 bright, 39/49 default.
+    let (base, bright_base, def) = if fg { (30u8, 90u8, 39u8) } else { (40u8, 100u8, 49u8) };
+    match c {
+        Reset => def.to_string(),
+        Black => (base).to_string(),
+        Red => (base + 1).to_string(),
+        Green => (base + 2).to_string(),
+        Yellow => (base + 3).to_string(),
+        Blue => (base + 4).to_string(),
+        Magenta => (base + 5).to_string(),
+        Cyan => (base + 6).to_string(),
+        Gray => (base + 7).to_string(),
+        DarkGray => (bright_base).to_string(),
+        LightRed => (bright_base + 1).to_string(),
+        LightGreen => (bright_base + 2).to_string(),
+        LightYellow => (bright_base + 3).to_string(),
+        LightBlue => (bright_base + 4).to_string(),
+        LightMagenta => (bright_base + 5).to_string(),
+        LightCyan => (bright_base + 6).to_string(),
+        White => (bright_base + 7).to_string(),
+        Indexed(n) => format!("{};5;{}", if fg { 38 } else { 48 }, n),
+        Rgb(r, g, b) => format!("{};2;{};{};{}", if fg { 38 } else { 48 }, r, g, b),
+    }
+}
 
 /// Parse inline `#[fg=...,bg=...,bold]` style directives from pre-expanded text.
 ///

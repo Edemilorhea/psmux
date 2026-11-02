@@ -332,7 +332,8 @@ pub fn is_ssh_session() -> bool {
 /// The fix: use the same VT input parser as SSH sessions to properly decode
 /// X10/SGR mouse sequences from stdin.
 pub fn needs_vt_input() -> bool {
-    is_ssh_session()
+    vt_input_forced(std::env::var("PSMUX_VT_INPUT").ok().as_deref())
+        || is_ssh_session()
         || std::env::var("TERMINAL_EMULATOR")
             .map_or(false, |v| v.contains("JetBrains"))
         // WezTerm on Windows is a ConPTY-based VT terminal that writes VT mouse
@@ -343,6 +344,70 @@ pub fn needs_vt_input() -> bool {
         // env vars it always sets and route it through the VT input path.
         || std::env::var("TERM_PROGRAM").map_or(false, |v| v == "WezTerm")
         || std::env::var_os("WEZTERM_PANE").is_some()
+        // Alacritty on Windows (#787) is the same kind of host: it writes keys
+        // to the ConPTY as VT bytes and has no win32-input-mode. On the console
+        // route conhost turns its Ctrl+J (0x0a) into Ctrl+Enter, so a C-j prefix
+        // never arms (the VT parser reads 0x0a as C-j, #642), and the colour
+        // query drain gets no settle window, so the torn tail of a late reply
+        // reaches the pane as `55` and Alt+\ (#646). Alacritty sets no
+        // TERM_PROGRAM. The variable it always sets on Windows is
+        // ALACRITTY_LOG (alacritty/src/logging.rs:204, v0.17.0), since
+        // ALACRITTY_WINDOW_ID is set on Unix only.
+        || std::env::var_os("ALACRITTY_LOG").is_some()
+}
+
+/// `PSMUX_VT_INPUT=1` puts the client on the VT input route on any host
+/// (issue #766).
+///
+/// A host that writes VT text into the client's pseudoconsole (node-pty,
+/// xterm.js web front ends, anything that is not Windows Terminal's
+/// win32-input-mode) loses the paste boundaries on the console input route:
+/// conhost strips `ESC[200~` and `ESC[201~` and hands over plain key records,
+/// identical to typed ones, so a CR written right after a paste can only be
+/// told apart by timing. With VT input on, conhost passes the markers
+/// through and the VT parser forwards the paste exactly as written, the way
+/// tmux's `tty_keys_paste` does. Measured with the reporter's probe: paste
+/// at +14 ms in one piece, a CR written 50 ms later after `ESC[201~`.
+/// Windows Terminal is not a candidate: it writes win32-input-mode key
+/// reports, which only the console input route decodes.
+pub(crate) fn vt_input_forced(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
+    )
+}
+
+/// Returns `true` when the client runs in a ConEmu console. ConEmu sets
+/// `ConEmuPID` (the PID of the ConEmu GUI) for every process it starts
+/// (conemu.github.io/en/ConEmuEnvironment.html); Cmder is ConEmu too.
+pub fn is_conemu_host() -> bool {
+    std::env::var_os("ConEmuPID").is_some()
+}
+
+/// Whether the client asks the host terminal for bracketed paste
+/// (`ESC[?2004h`).
+///
+/// tmux asks whenever the outer terminal has the `Enbp` capability
+/// (`tty_start_tty`, tty.c:372-373, from the bpaste feature), and it can,
+/// because its input reader always decodes the markers (`ESC[200~` and `ESC[201~` in the
+/// key table, tty-keys.c:212-213). psmux decodes them only on the VT input
+/// route and the pipe route. On the console route that is fine under ConPTY,
+/// where conhost strips the markers before the client reads its input (see
+/// `vt_input_forced`), but ConEmu has no ConPTY: it writes the paste into the
+/// real console with `WriteConsoleInput`, markers included, as plain key
+/// records. The client forwarded them as keys, so a paste of `Hello` reached
+/// the pane as ESC, `[200~Hello`, ESC, `[201~`, and PowerShell showed
+/// `200~Hello201~` (#902). Measured in ConEmu 230724.
+///
+/// Putting ConEmu on the VT input route would decode them, but there the real
+/// console re-encodes each key record as legacy VT, so Ctrl+Enter becomes
+/// 0x0a (C-j, a C-j prefix), Ctrl+Backspace becomes 0x1f (C-_) and
+/// Shift+Enter becomes a plain CR, all of which the console route keeps
+/// apart. So ConEmu stays on the console route and is not asked for the
+/// markers: the paste arrives as typed keys, which the client's paste
+/// detection already sends to the pane as one paste.
+pub(crate) fn host_bracketed_paste(decodes_markers: bool, conemu: bool) -> bool {
+    decodes_markers || !conemu
 }
 
 /// Returns the Windows build number (e.g. 19045 for Win10 22H2, 22631 for
@@ -541,12 +606,41 @@ pub fn keepalive_reasserts_mouse_input() -> bool {
 /// How long a bare Escape is held back waiting for the key a terminal sent
 /// along with it.
 ///
-/// This is the local-path twin of the SSH reader's `ESC_TIMEOUT_MS`, and it is
+/// This is the local-path twin of the SSH reader's escape timeout, and it is
 /// the same idea as tmux's `escape-time`: `tty-keys.c` treats a lone `\033`
 /// with nothing behind it as a *partial* key and arms a timer, delivering a
 /// plain Escape only when that timer fires.  50 ms matches what the SSH path
 /// has used since #397.
+///
+/// It is a CEILING, not the wait itself: the wait is `escape-time` capped at
+/// this value (see [`escape_wait_ms`]), and on the console route an Escape
+/// that is a real key press is not held at all (see
+/// [`EscCoalesce::feed_with`]).
 pub(crate) const ESC_COALESCE_MS: u64 = 50;
+
+/// The server's `escape-time`, pushed to the client with every state frame.
+/// Until the first frame arrives it reads as the default.
+static ESCAPE_TIME_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(crate::types::DEFAULT_ESCAPE_TIME_MS);
+
+/// Record the server's `escape-time` (client side).
+pub fn set_escape_time(ms: u64) {
+    ESCAPE_TIME_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long an ambiguous Escape may be held: tmux's rule, `escape-time` with
+/// 0 read as 1 ms (tty-keys.c: `if (delay == 0) delay = 1`), capped at
+/// [`ESC_COALESCE_MS`] so a large escape-time (tmux 3.4's old 500 ms default)
+/// never turns into a half second hold.  The default is tmux 3.5's 10 ms
+/// ([`crate::types::DEFAULT_ESCAPE_TIME_MS`]).
+pub fn escape_wait_ms() -> u64 {
+    escape_wait_for(ESCAPE_TIME_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`escape_wait_ms`] for a given `escape-time`, without the global.
+pub(crate) fn escape_wait_for(escape_time_ms: u64) -> u64 {
+    escape_time_ms.clamp(1, ESC_COALESCE_MS)
+}
 
 /// Ceiling on the parameter bytes collected for one `CSI` sequence.  A real
 /// key sequence is a handful of bytes; anything longer is a stream that merely
@@ -652,8 +746,9 @@ pub struct EscCoalesce {
     /// Off on Unix: crossterm's own VT parser already folds `\x1b\r` into
     /// Alt+Enter there, so holding Escape back would only add latency.
     enabled: bool,
-    /// Length of the hold window.
-    window: Duration,
+    /// Length of the hold window.  `None` follows the live `escape-time`
+    /// ([`escape_wait_ms`]); tests pin it with [`EscCoalesce::with_window`].
+    window: Option<Duration>,
     /// When the last ordinary character was handed to the client as text.
     /// A `[` arriving within [`TEXT_BURST_MS`] of one is part of that run,
     /// which is to say a paste, and never opens an extended key.
@@ -666,9 +761,20 @@ impl EscCoalesce {
             pending: None,
             queue: VecDeque::new(),
             enabled,
-            window: Duration::from_millis(ESC_COALESCE_MS),
+            window: None,
             last_text: None,
         }
+    }
+
+    /// A coalescer with a fixed hold window instead of the live
+    /// `escape-time`, so tests do not depend on (or race over) the global.
+    pub fn with_window(enabled: bool, window: Duration) -> Self {
+        EscCoalesce { window: Some(window), ..EscCoalesce::new(enabled) }
+    }
+
+    fn window(&self) -> Duration {
+        self.window
+            .unwrap_or_else(|| Duration::from_millis(escape_wait_ms()))
     }
 
     /// True when a character was handed on as text so recently that whatever
@@ -794,14 +900,36 @@ impl EscCoalesce {
                 merged.kind = KeyEventKind::Press;
                 Some(Event::Key(merged))
             }
+            // A bare Escape.  Whether it can be ambiguous at all depends on
+            // what the console has ALREADY queued behind it (issue #841 follow
+            // up, measured through a real pseudoconsole on 26200):
+            //
+            //   * a key a person pressed reaches the console as a DOWN record
+            //     on its own, Windows Terminal's win32-input-mode report and a
+            //     classic console window alike.  Its UP follows only when the
+            //     key is let go, tens of milliseconds later, so at this point
+            //     nothing is queued behind it.  Nothing can be merged into a
+            //     key press, so it goes out now, with no hold.
+            //   * an Escape the console synthesised from a VT byte (a host
+            //     writing `1b 0d` for Shift+Enter, #611) arrives as a DOWN and
+            //     UP pair in the same read, and a pair written in one
+            //     WriteConsoleInput call has its partner queued too.  That is
+            //     the case the hold exists for, so it keeps its window, which
+            //     now follows `escape-time` like tmux's own (tty-keys.c).
             Event::Key(k)
                 if self.pending.is_none()
                     && matches!(k.code, KeyCode::Esc)
                     && k.modifiers.is_empty()
                     && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
             {
-                self.pending = Some(now);
-                None
+                let mut pull = pull;
+                match pull() {
+                    None => Some(Event::Key(k)),
+                    Some(next) => {
+                        self.pending = Some(now);
+                        self.feed_with(next, now, pull)
+                    }
+                }
             }
             other => {
                 self.note_text(&other, now);
@@ -818,7 +946,7 @@ impl EscCoalesce {
     /// Milliseconds left on the held Escape, `None` when nothing is held.
     pub fn deadline_ms(&self, now: Instant) -> Option<u64> {
         self.pending.map(|t| {
-            self.window
+            self.window()
                 .saturating_sub(now.saturating_duration_since(t))
                 .as_millis() as u64
         })
@@ -827,7 +955,7 @@ impl EscCoalesce {
     /// Release a held Escape whose window has run out.
     pub fn expire(&mut self, now: Instant) -> Option<Event> {
         match self.pending {
-            Some(t) if now.saturating_duration_since(t) >= self.window => {
+            Some(t) if now.saturating_duration_since(t) >= self.window() => {
                 self.pending = None;
                 Some(Self::escape_event())
             }
@@ -889,6 +1017,7 @@ pub mod frame_wake {
         fn CreateEventW(attrs: *mut c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
         fn SetEvent(h: *mut c_void) -> i32;
         fn WaitForMultipleObjects(count: u32, handles: *const *mut c_void, all: i32, ms: u32) -> u32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
         // Signature matches the declaration in `platform.rs` exactly. Two
         // `extern` blocks in one crate that name the same symbol with different
         // types is a `clashing_extern_declarations` warning, and the pointer
@@ -948,6 +1077,21 @@ pub mod frame_wake {
             if h == INVALID_HANDLE_VALUE { 0 } else { h as usize }
         });
         if h == 0 { None } else { Some(h as *mut c_void) }
+    }
+
+    /// The waitable console input handle, for the #742 record tap
+    /// (`console_tap::take_head`), which peeks the same buffer crossterm reads.
+    pub fn conin() -> Option<*mut c_void> {
+        conin_handle()
+    }
+
+    /// Block until console input is available or `ms` elapses, without
+    /// reading it. `None` when there is no console handle. Used when the frame
+    /// wake is off, so the read after it can still be a one record
+    /// `poll(Duration::ZERO)` that the #742 tap runs in front of.
+    pub fn wait_console(ms: u32) -> Option<bool> {
+        let h = conin_handle()?;
+        Some(unsafe { WaitForSingleObject(h, ms) } == WAIT_OBJECT_0)
     }
 
     /// What ended the wait.
@@ -1080,8 +1224,16 @@ impl InputSource {
                     // Wait on console input AND a pushed frame together, so a
                     // frame that lands mid-wait is picked up on the event
                     // rather than when this interval happens to expire.
+                    //
+                    // Every read on this route is a one record
+                    // `next_queued()`, never a `poll` with a timeout: crossterm
+                    // reads records in a loop until one yields an event, and
+                    // the #742 tap has to see each record at the head of the
+                    // buffer before crossterm does.
                     #[cfg(windows)]
-                    let ready = match frame_wake::wait(wait.as_millis().min(u32::MAX as u128) as u32) {
+                    let wait_ms = wait.as_millis().min(u32::MAX as u128) as u32;
+                    #[cfg(windows)]
+                    let ready = match frame_wake::wait(wait_ms) {
                         // #658: a frame wake returns to the caller without
                         // reading console input, so it jumps over the
                         // `esc.expire()` at the foot of this loop - and that
@@ -1093,19 +1245,30 @@ impl InputSource {
                         frame_wake::Woke::Frame => {
                             return Ok(frame_wake_release(&mut esc, Instant::now()))
                         }
-                        frame_wake::Woke::Console => Some(crossterm::event::poll(Duration::ZERO)?),
-                        frame_wake::Woke::Timeout => Some(false),
-                        // No wake handles: fall back to crossterm's own wait.
-                        frame_wake::Woke::Unavailable => None,
+                        frame_wake::Woke::Console => Some(next_queued()?),
+                        frame_wake::Woke::Timeout => Some(None),
+                        // No frame wake: wait on the console alone, then read
+                        // one record. Only with no console handle at all does
+                        // this fall back to crossterm's own wait.
+                        frame_wake::Woke::Unavailable => match frame_wake::wait_console(wait_ms) {
+                            Some(true) => Some(next_queued()?),
+                            Some(false) => Some(None),
+                            None => None,
+                        },
                     };
                     #[cfg(not(windows))]
-                    let ready: Option<bool> = None;
+                    let ready: Option<Option<Event>> = None;
                     let ready = match ready {
                         Some(r) => r,
-                        None => crossterm::event::poll(wait)?,
+                        None => {
+                            if crossterm::event::poll(wait)? {
+                                Some(crossterm::event::read()?)
+                            } else {
+                                None
+                            }
+                        }
                     };
-                    if ready {
-                        let ev = crossterm::event::read()?;
+                    if let Some(ev) = ready {
                         if let Some(out) = esc.feed_with(ev, Instant::now(), pull_queued) {
                             return Ok(Some(out));
                         }
@@ -1146,8 +1309,7 @@ impl InputSource {
                     return Ok(Some(ev));
                 }
                 loop {
-                    if crossterm::event::poll(Duration::ZERO)? {
-                        let ev = crossterm::event::read()?;
+                    if let Some(ev) = next_queued()? {
                         if let Some(out) = esc.feed_with(ev, Instant::now(), pull_queued) {
                             return Ok(Some(out));
                         }
@@ -1174,9 +1336,30 @@ impl InputSource {
 /// the very next `poll`/`read` in the loop above hits the same broken stdin and
 /// surfaces it as the `io::Error` the caller expects.
 fn pull_queued() -> Option<Event> {
-    match crossterm::event::poll(Duration::ZERO) {
-        Ok(true) => crossterm::event::read().ok(),
-        _ => None,
+    next_queued().ok().flatten()
+}
+
+/// One event if the console has already delivered it, `None` the instant it
+/// has not, reading at most one record.
+///
+/// On Windows the #742 tap goes first: when the record at the head of the
+/// console input buffer is one crossterm 0.29 would lose or misread (a UTF-16
+/// surrogate half, a control character with no virtual key, an Alt code
+/// character, or a lowercase ASCII letter with the AltGr signature, which is
+/// normalized to the plain letter), psmux consumes and decodes it itself.
+/// Otherwise `poll(Duration::ZERO)` hands crossterm exactly that one record,
+/// since with a zero timeout crossterm's reader stops after a single
+/// `ReadConsoleInputW` whether or not it produced an event.
+#[inline]
+fn next_queued() -> io::Result<Option<Event>> {
+    #[cfg(windows)]
+    if let Some(ev) = crate::console_tap::take_head() {
+        return Ok(Some(ev));
+    }
+    if crossterm::event::poll(Duration::ZERO)? {
+        Ok(Some(crossterm::event::read()?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -2585,10 +2768,15 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
             ));
         }
     }
-    // Log SSH env vars
+    // Log which SSH env vars are set; their values only with PSMUX_SSH_DEBUG=1.
+    let verbose_env = ssh_verbose();
     for var in &["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
         if let Ok(val) = std::env::var(var) {
-            ssh_debug_log(&format!("  {}={}", var, val));
+            if verbose_env {
+                ssh_debug_log(&format!("  {}={}", var, val));
+            } else {
+                ssh_debug_log(&format!("  {} is set", var));
+            }
         }
     }
 
@@ -2661,8 +2849,8 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
             let mut records: Vec<INPUT_RECORD> = Vec::with_capacity(64);
             records.resize_with(64, || unsafe { std::mem::zeroed() });
 
-            // Escape-timeout: 50 ms matches tmux's default.
-            const ESC_TIMEOUT_MS: u32 = 50;
+            // Escape-timeout: escape-time capped at 50 ms (escape_wait_ms),
+            // read afresh each pass so a changed option takes effect live.
 
             let mut alive = true;
             let verbose = ssh_verbose();
@@ -2679,7 +2867,7 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
                 // Dynamic timeout: short when the parser has a pending Esc
                 // or is inside a paste (need to detect stale paste quickly).
                 let wait_ms = if parser.has_pending_escape() {
-                    ESC_TIMEOUT_MS
+                    escape_wait_ms() as u32
                 } else if parser.is_in_paste() || parser.state == PS::PasteDrain {
                     200 // check paste timeout / drain expiry frequently
                 } else {
@@ -2741,8 +2929,15 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
                     match rec.event_type {
                         KEY_EVENT => {
                             let key = unsafe { &*(rec.data.as_ptr() as *const KEY_EVENT_RECORD) };
-                            // Skip key-up events entirely.
-                            if key.key_down == 0 { continue; }
+                            // Skip key-up events, except the Alt UP that
+                            // carries an Alt code character (issue #766: an
+                            // em dash written by node-pty arrives that way
+                            // even with VT input on, and was dropped here).
+                            if key.key_down == 0
+                                && !crate::console_tap::alt_code_release_char(false, key.virtual_key_code, key.u_char)
+                            {
+                                continue;
+                            }
 
                             if verbose {
                                 ssh_debug_log(&format!(
@@ -2843,7 +3038,7 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
                 // After processing all records from this batch, flush any
                 // pending escape if no more input is immediately available.
                 if parser.has_pending_escape() {
-                    let peek_wait = unsafe { WaitForSingleObject(handle, ESC_TIMEOUT_MS) };
+                    let peek_wait = unsafe { WaitForSingleObject(handle, escape_wait_ms() as u32) };
                     if peek_wait == WAIT_TIMEOUT {
                         parser.flush_escape(&mut |evt| {
                             if tx.send(evt).is_err() { alive = false; }
@@ -2938,6 +3133,14 @@ mod tests_windows10_ssh_mouse;
 #[cfg(test)]
 #[path = "../tests-rs/test_pr468_wezterm_vt_input.rs"]
 mod tests_pr468_wezterm_vt_input;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue787_alacritty_vt_input.rs"]
+mod tests_issue787_alacritty_vt_input;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue902_conemu_bracketed_paste.rs"]
+mod tests_issue902_conemu_bracketed_paste;
 
 #[cfg(test)]
 #[cfg(windows)]
@@ -3240,3 +3443,7 @@ impl InputSource {
 #[cfg(test)]
 #[path = "../tests-rs/test_issue658_frame_wake_escape.rs"]
 mod test_issue658_frame_wake_escape;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue841_escape_no_hold.rs"]
+mod test_issue841_escape_no_hold;

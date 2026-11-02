@@ -25,6 +25,219 @@ pub(crate) fn collect_pane_paths_server(
     }
 }
 
+/// The bytes that write remain-on-exit-format into a dead pane's screen, as
+/// tmux's server_destroy_pane does (server-fn.c:403-417): the scroll region
+/// back to the whole screen, the cursor to the bottom row, a line feed so the
+/// text gets a line of its own, then `text` with its `#[...]` styles cut to
+/// `cols` cells. `None` (an empty format) writes no text. Either way the
+/// cursor is hidden (`wp->base.mode &= ~MODE_CURSOR`).
+pub(crate) fn remain_on_exit_bytes(text: Option<&str>, rows: u16, cols: u16) -> String {
+    let mut out = String::new();
+    if let Some(text) = text {
+        out.push_str(&format!("\x1b[r\x1b[{};1H\n", rows.max(1)));
+        let mut room = cols as usize;
+        for span in crate::style::parse_inline_styles(text, ratatui::style::Style::default()) {
+            if room == 0 {
+                break;
+            }
+            let mut piece = String::new();
+            for c in span.content.chars() {
+                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                if w > room {
+                    room = 0;
+                    break;
+                }
+                room -= w;
+                piece.push(c);
+            }
+            if !piece.is_empty() {
+                // Each span carries its whole style (parse_inline_styles
+                // folds every #[...] so far into it), and style_sgr only sets
+                // what is on, so reset first: after #[bold]A#[default]B or
+                // #[nobold], B must not stay bold.
+                out.push_str("\x1b[0m");
+                out.push_str(&crate::style::style_sgr(span.style));
+                out.push_str(&piece);
+            }
+        }
+        out.push_str("\x1b[0m");
+    }
+    out.push_str("\x1b[?25l");
+    out
+}
+
+/// Write remain-on-exit-format on the bottom line of the pane `pane_id`,
+/// which remain-on-exit has just kept dead. The format is the pane's own,
+/// its window's, or the global one, expanded for that pane, so
+/// `#{pane_dead_status}` and `#{t:pane_dead_time}` read its death.
+pub(crate) fn write_remain_on_exit_text(app: &mut AppState, pane_id: usize) {
+    let Some((win_idx, pos)) = crate::tree::find_pane_by_id_global(app, pane_id) else { return };
+    let Some(window) = app.windows.get(win_idx) else { return };
+    let Some(pane) = crate::tree::get_nth_pane(&window.root, pos) else { return };
+    let format = crate::server::options::remain_on_exit_format(app, window, pane);
+    let text = (!format.is_empty())
+        .then(|| crate::format::expand_format_for_pane_by_id(&format, app, pane_id));
+    let parser = pane.live_parser().clone();
+    let Ok(mut parser) = parser.lock() else { return };
+    let (rows, cols) = parser.screen().size();
+    parser.process(remain_on_exit_bytes(text.as_deref(), rows, cols).as_bytes());
+}
+
+/// A key typed in a client reached the active pane: close it if it is dead
+/// and remain-on-exit is `key` or `failed-key` for it, and say so, so the caller
+/// drops the key.
+///
+/// tmux does this where a client's key is forwarded to the pane, for any key
+/// but a mouse event or a paste (server-client.c:1411-1428): it sets the
+/// pane's remain-on-exit to off and destroys the pane. psmux does the same by
+/// turning the pane's own value off and handing it back to the reaper, which
+/// closes it like any pane that exits under `off`, window and layout
+/// included. `send-keys` never comes here, as in tmux (cmd-send-keys.c:96).
+pub(crate) fn close_dead_key_pane(app: &mut AppState) -> bool {
+    let global = app.remain_on_exit;
+    let Some(window) = app.windows.get_mut(app.active_idx) else { return false };
+    let window_remain = crate::server::options::win_remain_on_exit(window, global);
+    let Some(pane) = crate::tree::active_pane_mut(&mut window.root, &window.active_path) else {
+        return false;
+    };
+    // A pane in copy mode or a chooser takes the key itself: tmux looks it up
+    // in the mode's table and drops it when nothing binds it
+    // (server-client.c:1531-1538, :1684-1688), so it never reaches the dead
+    // pane check at forward_key (:1690-1692). Overlays (a popup, a menu, a
+    // confirm prompt) take it before that in tmux too. psmux's clock mode
+    // also keeps the key; tmux's has no key table, so there a key would
+    // close the dead pane.
+    if !matches!(app.mode, crate::types::Mode::Passthrough) || !pane.dead {
+        return false;
+    }
+    let remain = pane
+        .pane_options
+        .get("remain-on-exit")
+        .and_then(|value| crate::types::RemainOnExit::parse(value))
+        .unwrap_or(window_remain);
+    if !remain.closes_on_key() {
+        return false;
+    }
+    pane.pane_options.insert("remain-on-exit".to_string(), "off".to_string());
+    pane.dead = false;
+    true
+}
+
+/// The status line text for one `ERROR` reply line of a command typed at the
+/// command prompt, or `None` for a line that is no error.
+///
+/// tmux's cmdq_error shows the error of a command whose client has a session
+/// on that client's status line with its first letter in upper case
+/// (cmd-queue.c:880-882 at tag 3.8). A command line that does not parse is
+/// worded `command NAME: ERROR` first (cmd.c:534), NAME the command's full
+/// name, for the errors args_parse gives (arguments.c:166-341); `command` is
+/// the name the command was typed with, for that.
+pub(crate) fn prompt_error_message(command: Option<&str>, reply: &str) -> Option<String> {
+    let rest = reply.trim_end().strip_prefix("ERROR")?;
+    let message = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    if message.is_empty() {
+        return None;
+    }
+    let parse_error = message.starts_with("unknown flag -")
+        || message.starts_with("invalid flag -")
+        || message.ends_with(" expects an argument")
+        || message.ends_with(" argument must be a string")
+        || message.starts_with("too few arguments")
+        || message.starts_with("too many arguments");
+    let message = match command.and_then(crate::cli::full_command_name) {
+        Some(name) if parse_error => format!("command {}: {}", name, message),
+        _ => message.to_string(),
+    };
+    Some(status_line_error(&message))
+}
+
+/// A command's error as the status line shows it: the first letter in upper
+/// case, as cmdq_error does (cmd-queue.c:881 at tag 3.8), so
+/// `can't find pane: %9` reads `Can't find pane: %9`.
+pub(crate) fn status_line_error(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The status line text for a popup of the command prompt's output that is
+/// an error and nothing else, or `None` for one with any other line.
+///
+/// On the persistent connection a command's output opens a popup, and its
+/// error opened one too; tmux shows the error on the status line instead
+/// (cmd-queue.c:880-882). Only a popup made of `ERROR` lines alone counts,
+/// so pane or buffer text that happens to start with `ERROR`
+/// (capture-pane, show-buffer) still opens as text. Of several error lines
+/// the last is shown, as each status_message_set replaces the one before.
+pub(crate) fn popup_prompt_error(content: &str) -> Option<String> {
+    let mut error = None;
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        error = Some(prompt_error_message(None, line)?);
+    }
+    error
+}
+
+/// A key press closes the status message, as in tmux, unless that message was
+/// shown with `display-message -N` (status_message_set ignore_keys): then it
+/// stays until its delay expires.
+pub(crate) fn clear_status_message_on_key(app: &mut AppState) {
+    let sticky = match (&app.status_message, app.status_message_ignore_keys) {
+        (Some((_, shown_at, _)), Some(ignore_from)) => *shown_at == ignore_from,
+        _ => false,
+    };
+    if !sticky {
+        app.status_message = None;
+        app.status_message_ignore_keys = None;
+    }
+}
+
+/// The session's default key table: tmux `server_client_get_key_table`, the
+/// `key-table` session option, root when unset or empty. A client goes back to
+/// it after every key, and a key not bound in it is passed to the pane.
+pub(crate) fn default_key_table(app: &AppState) -> &str {
+    match app.user_options.get("key-table").map(|s| s.as_str()) {
+        Some(t) if !t.is_empty() => t,
+        _ => "root",
+    }
+}
+
+/// The default key table for the attached client's state frame, left out when
+/// it is root so frames stay the same size for everyone who never sets it.
+pub(crate) fn append_default_key_table_json(table: &str, buf: &mut String) {
+    if table == "root" || !buf.ends_with('}') { return; }
+    buf.pop();
+    buf.push_str(",\"default_key_table\":\"");
+    buf.push_str(&json_escape_string(table));
+    buf.push_str("\"}");
+}
+
+/// Whether the key table `table` exists, as tmux's key_bindings_get_table
+/// with create 0 finds it: root, prefix, copy-mode and copy-mode-vi always
+/// do, since tmux's default bindings fill them, and psmux keeps the copy
+/// mode keys outside `key_tables`; any other table exists while it has
+/// bindings, as does the session's own key-table.
+pub(crate) fn key_table_exists(app: &AppState, table: &str) -> bool {
+    matches!(table, "root" | "prefix" | "copy-mode" | "copy-mode-vi")
+        || table == default_key_table(app)
+        || app.key_tables.contains_key(table)
+}
+
+/// The `UnbindKey` request: unbind `key` from `table` (the prefix table when
+/// none), or tmux's "table %s doesn't exist" (cmd-unbind-key.c:89-96 at
+/// tag 3.8) when the table is none, leaving every table as it was.
+pub(crate) fn unbind_key_request(app: &mut AppState, key: &str, table: Option<String>) -> Result<(), String> {
+    let target = table.unwrap_or_else(|| "prefix".to_string());
+    if !key_table_exists(app, &target) {
+        return Err(format!("table {} doesn't exist", target));
+    }
+    if let Some(kc) = crate::config::parse_key_string(key) {
+        crate::config::unbind_key_in_table(app, &target, kc);
+    }
+    Ok(())
+}
+
 /// Resolve a `switch-client -T <table>` request against the live key tables.
 ///
 /// Issue #640. tmux's `cmd_switch_client_exec` calls
@@ -42,8 +255,15 @@ pub(crate) fn resolve_switch_client_table(
     app: &AppState,
     table: &str,
 ) -> Result<Option<String>, String> {
-    if table == "root" {
+    // `None` is the session's `key-table` (root unless set). Naming the
+    // default table is the same as dropping back to it, and root always
+    // exists, so with a non root default `-T root` latches root for one key.
+    let default = default_key_table(app);
+    if table == default {
         return Ok(None);
+    }
+    if table == "root" {
+        return Ok(Some("root".to_string()));
     }
     if table == "prefix" || app.key_tables.contains_key(table) {
         return Ok(Some(table.to_string()));
@@ -93,7 +313,7 @@ pub(crate) fn serialize_bindings_json(app: &AppState) -> String {
 pub(crate) fn append_copy_ln_json(app: &AppState, buf: &mut String) {
     if !buf.ends_with('}') { return; }
     let cln = app.user_options.get("copy-mode-line-numbers").filter(|v| v.as_str() != "off");
-    let in_copy = matches!(app.mode, crate::types::Mode::CopyMode | crate::types::Mode::CopySearch { .. });
+    let in_copy = app.mode.in_copy();
     if cln.is_none() && !in_copy { return; }
     let hsize = app.windows.get(app.active_idx)
         .and_then(|win| crate::tree::active_pane(&win.root, &win.active_path))
@@ -104,6 +324,23 @@ pub(crate) fn append_copy_ln_json(app: &AppState, buf: &mut String) {
     buf.push_str(&hsize.to_string());
     if app.copy_hide_position && in_copy {
         buf.push_str(",\"copy_hide_position\":true");
+    }
+    // The highlight styles ride along only when a copy-mode frame has
+    // something to highlight and the user changed them (#694).
+    if in_copy && (app.copy_mark.is_some() || app.copy_search_marks) {
+        for (opt, key) in [
+            ("copy-mode-match-style", "copy_mode_match_style"),
+            ("copy-mode-current-match-style", "copy_mode_current_match_style"),
+            ("copy-mode-mark-style", "copy_mode_mark_style"),
+        ] {
+            if let Some(st) = app.user_options.get(opt) {
+                buf.push_str(",\"");
+                buf.push_str(key);
+                buf.push_str("\":\"");
+                buf.push_str(&json_escape_string(st));
+                buf.push('"');
+            }
+        }
     }
     let Some(cln) = cln else { buf.push('}'); return; };
     buf.push_str(",\"copy_mode_line_numbers\":\"");
@@ -131,6 +368,40 @@ pub(crate) fn append_floats_json(app: &AppState, buf: &mut String) {
     buf.pop();
     buf.push_str(&frag);
     buf.push('}');
+}
+
+/// Append the session's own name to a frame that currently ends with `}`.
+///
+/// Issue #7 batch D put it in the dump-state reply, but an attached client
+/// receives most of its frames from the push path, which builds the same JSON
+/// separately and had no such field. The client's `session_label` (default
+/// status-left, `command-prompt -I '#S'`, the rename overlay's fallback) then
+/// kept the port file base, `ns__name`, and never heard about a rename (#759
+/// follow up). Both builders call this so the two frames cannot drift again.
+pub(crate) fn append_session_name_json(name: &str, buf: &mut String) {
+    if !buf.ends_with('}') { return; }
+    buf.pop();
+    buf.push_str(",\"session_name\":\"");
+    buf.push_str(&json_escape_string(name));
+    buf.push_str("\"}");
+}
+
+/// The key table a `switch-client -T` left the client in, for the attached
+/// client's state frame. Absent means the default (root) table.
+///
+/// The attached client does its own key dispatch, so a table the SERVER set
+/// (`switch-client -T` from the CLI, the command prompt, run-shell, a hook)
+/// never reached it: `#{client_key_table}` said `mytbl` while the next key was
+/// still looked up in root. tmux has one `c->keytable` that every one of those
+/// routes writes and the key handler reads (cmd-switch-client.c:96,
+/// server-client.c server_client_handle_key), so the client must learn it.
+pub(crate) fn append_key_table_json(table: Option<&str>, buf: &mut String) {
+    let Some(t) = table else { return };
+    if !buf.ends_with('}') { return; }
+    buf.pop();
+    buf.push_str(",\"key_table\":\"");
+    buf.push_str(&json_escape_string(t));
+    buf.push_str("\"}");
 }
 
 pub(crate) fn json_escape_string(s: &str) -> String {
@@ -186,6 +457,60 @@ pub(crate) struct StatusFormats {
     pub host_title: Option<String>,
 }
 
+/// The `status-format` lines the client draws, expanded, as a JSON array of
+/// strings: element `i` for each status line `i`, and a missing element as
+/// an empty string, which the client draws as a blank line (line 0 as the
+/// default layout). tmux expands `status-format[i]` for each `i` below the
+/// number of status lines and no other (status.c:269-300 at tag 3.8), so an
+/// element past the last line costs nothing here however large its index.
+/// Trailing missing lines are left off, so with no element set the array is
+/// `[]` as before.
+pub(crate) fn status_format_json(app: &AppState) -> String {
+    let lines = app.status_lines.max(1) as u64;
+    // Numbered elements alone: a named one is no line, as tmux reads
+    // status-format line by line (status.c:277 at tag 3.8,
+    // options_array_getv(o, "%u", i)).
+    let Some((last, _)) = app
+        .status_format
+        .numbered()
+        .take_while(|(index, _)| u64::from(*index) < lines)
+        .last()
+    else {
+        return String::from("[]");
+    };
+    let mut sf = String::from("[");
+    for i in 0..=last {
+        if i > 0 {
+            sf.push(',');
+        }
+        sf.push('"');
+        if let Some(fmt_str) = app.status_format.get_index(i) {
+            sf.push_str(&json_escape_string(&crate::format::expand_format(fmt_str, app)));
+        }
+        sf.push('"');
+    }
+    sf.push(']');
+    sf
+}
+
+/// The status line's base style: status-style with status-fg and then
+/// status-bg laid over it, each only when it names a colour, as tmux's
+/// status_redraw does (status.c:248-254 at 3.8; COLOUR_DEFAULT counts both
+/// `default` and `terminal` as none). The client reads a later `fg=` or `bg=`
+/// over an earlier one, so appending them is the overlay.
+pub(crate) fn status_line_style(app: &AppState, status_style: &str) -> String {
+    let mut style = status_style.to_string();
+    for (key, colour) in [("fg", &app.status_fg), ("bg", &app.status_bg)] {
+        if colour != "default" && colour != "terminal" {
+            if !style.is_empty() {
+                style.push(',');
+            }
+            style.push_str(&format!("{}={}", key, colour));
+        }
+    }
+    style
+}
+
 /// Expand every per-frame status/style format in one guarded pass.
 ///
 /// `status_style` is passed in rather than read from `app` because both callers
@@ -229,7 +554,7 @@ pub(crate) fn expand_status_formats(
                 crate::pane_border::PaneBorderIndicators::default()
             });
     StatusFormats {
-        status_style: expand_format(status_style, app),
+        status_style: status_line_style(app, &expand_format(status_style, app)),
         status_left: expand_format(&app.status_left, app),
         status_right: expand_format(&app.status_right, app),
         pane_border_style: expand_format(&app.pane_border_style, app),
@@ -269,28 +594,23 @@ pub(crate) fn expand_status_formats(
             pane_border_indicators: Some(pane_border_indicators),
             // Only travels when the user actually set the option, so the
             // default configuration adds nothing to every render frame.
+            // In index order, the order the width table is built in, so the
+            // client lets the same element win as the server.
             codepoint_widths: if app.codepoint_widths.is_empty() {
                 None
             } else {
-                Some(app.codepoint_widths.clone())
+                Some(app.codepoint_widths.iter().map(|(_, entry)| entry.to_string()).collect())
             },
+            // The elements in index order, the order tmux applies them in
+            // (tty-term.c tty_term_apply_overrides).
             terminal_overrides: if app.terminal_overrides.is_empty() {
                 None
             } else {
-                Some(app.terminal_overrides.clone())
+                Some(app.terminal_overrides.iter().map(|(_, entry)| entry.to_string()).collect())
             },
+            word_separators: Some(app.word_separators.clone()),
         },
-        status_format_json: {
-            let mut sf = String::from("[");
-            for (i, fmt_str) in app.status_format.iter().enumerate() {
-                if i > 0 { sf.push(','); }
-                sf.push('"');
-                sf.push_str(&json_escape_string(&expand_format(fmt_str, app)));
-                sf.push('"');
-            }
-            sf.push(']');
-            sf
-        },
+        status_format_json: status_format_json(app),
         // set-titles-string was expanded outside the guard on BOTH paths, so it
         // blocked even where the rest of the bar did not. It belongs here.
         host_title: if app.set_titles {
@@ -365,8 +685,13 @@ pub(crate) fn list_windows_json_with_tabs(app: &AppState) -> io::Result<String> 
             active: is_active,
             activity: w.activity_flag,
             bell: w.bell_flag,
-            last: i == app.last_window_idx,
+            last: app.last_window_pos() == Some(i),
             tab_text: tab,
+            ps_status: crate::program_status::window_status(w),
+            // Records stay out of the frame JSON: no client reads them, and
+            // 64 records with full titles and messages made every pushed frame
+            // about 150 KB. `list-windows -J` carries them for inspection.
+            ps_panes: Vec::new(),
             idx: app.win_display_index(i),
             ws_style: owned("window-status-style"),
             wsc_style: owned("window-status-current-style"),
@@ -377,6 +702,19 @@ pub(crate) fn list_windows_json_with_tabs(app: &AppState) -> io::Result<String> 
     }
     serde_json::to_string(&v)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("json error: {e}")))
+}
+
+/// Refresh cached tabs/records when live status changes without structural changes.
+pub(crate) fn refresh_program_status_tabs(
+    app: &AppState,
+    cached_version: &mut u64,
+    cached_windows: &mut String,
+) -> io::Result<bool> {
+    let version = crate::program_status::version(app);
+    if version == *cached_version { return Ok(false); }
+    *cached_windows = list_windows_json_with_tabs(app)?;
+    *cached_version = version;
+    Ok(true)
 }
 
 /// Sum data_version counters across all panes in the active window.
@@ -408,7 +746,7 @@ pub(crate) fn window_name_check_due(
 }
 
 pub(crate) fn combined_data_version(app: &AppState) -> u64 {
-    let mut v = 0u64;
+    let mut v = crate::program_status::version(app);
     fn walk(node: &Node, v: &mut u64) {
         match node {
             Node::Leaf(p) => {
@@ -431,6 +769,11 @@ pub(crate) fn combined_data_version(app: &AppState) -> u64 {
     // switch from no change at all. Mixed into a distinct field so it cannot
     // cancel against a pane counter.
     v = v.wrapping_add((app.active_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    // A command prompt request opening or closing is a new frame for the
+    // client it targets (#789 follow up), whichever route queued it: a hook
+    // queues one with no request handler around it to mark the state dirty.
+    let prompt_term = app.prompt_request.as_ref().map_or(0u64, |r| r.id.wrapping_add(1));
+    v = v.wrapping_add(prompt_term.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
     // Include per-window status flags so non-active windows changing their
     // bell/activity/silence state forces a frame emission. Without this, the
     // status bar shows the bell or activity indicator only after some
@@ -454,6 +797,8 @@ pub(crate) fn combined_data_version(app: &AppState) -> u64 {
         crate::types::Mode::MenuMode { .. } => 7,
         crate::types::Mode::PaneChooser { .. } => 8,
         crate::types::Mode::BufferChooser { .. } => 9,
+        crate::types::Mode::CopyGoto { .. } => 11,
+        crate::types::Mode::CopyCommandPrompt(_) => 12,
         _ => 10,
     };
     v = v.wrapping_add(mode_tag.wrapping_mul(0x1_0000_0000));
@@ -511,13 +856,30 @@ pub(crate) fn window_data_version(win: &Window) -> u64 {
     v
 }
 
+/// What one `check_window_activity` pass did.
+pub(crate) struct WindowAlerts {
+    /// The alert hooks to run, one for each flag the pass newly set.
+    pub hooks: Vec<&'static str>,
+    /// Whether any window's bell, activity or silence flag changed. The
+    /// window list a frame carries is cached with each tab's expanded
+    /// window-status-format and its flags, so the caller must rebuild it,
+    /// as tmux redraws the status line when it sets a flag
+    /// (alerts.c:202-204, server_status_session).
+    pub flags_changed: bool,
+}
+
+fn alert_flags(win: &Window) -> (bool, bool, bool) {
+    (win.bell_flag, win.activity_flag, win.silence_flag)
+}
+
 /// Check non-active windows for output activity and set their activity_flag.
 /// Also checks bell_pending on all panes and sets window bell_flag,
 /// and checks monitor-silence timeout to set silence_flag.
-pub(crate) fn check_window_activity(app: &mut AppState) -> Vec<&'static str> {
+pub(crate) fn check_window_activity(app: &mut AppState) -> WindowAlerts {
     let active = app.active_idx;
     let bell_action = app.bell_action.clone();
     let mut triggered_hooks: Vec<&'static str> = Vec::new();
+    let mut flags_changed = false;
     let mut forward_bell = false;
 
     // #648: monitor-activity and monitor-silence are WINDOW options, so each
@@ -534,6 +896,7 @@ pub(crate) fn check_window_activity(app: &mut AppState) -> Vec<&'static str> {
             crate::server::options::win_flag(win, "monitor-activity", global_monitor_activity);
         let monitor_silence_secs =
             crate::server::options::win_number(win, "monitor-silence", global_monitor_silence);
+        let flags_before = alert_flags(win);
         // ── Bell detection: check all panes for pending bells ──
         let has_bell = check_pane_bells(&win.root);
         if has_bell && i != active {
@@ -583,6 +946,7 @@ pub(crate) fn check_window_activity(app: &mut AppState) -> Vec<&'static str> {
                 win.last_output_time = std::time::Instant::now();
             }
             win.last_seen_version = cur;
+            flags_changed |= alert_flags(win) != flags_before;
             continue;
         }
         let cur = window_data_version(win);
@@ -604,11 +968,12 @@ pub(crate) fn check_window_activity(app: &mut AppState) -> Vec<&'static str> {
                 triggered_hooks.push("alert-silence");
             }
         }
+        flags_changed |= alert_flags(win) != flags_before;
     }
     if forward_bell {
         app.bell_forward = true;
     }
-    triggered_hooks
+    WindowAlerts { hooks: triggered_hooks, flags_changed }
 }
 
 /// Propagate OSC 0/2 titles from the vt100 parser to pane.title for all windows.
@@ -643,17 +1008,221 @@ pub(crate) fn active_pane_progress(app: &AppState) -> Option<(u8, u8)> {
     parser.screen().progress()
 }
 
+/// Viewport-relative descriptor for one sixel image visible in a pane, emitted
+/// into each leaf's dump-state JSON (see the sixel design, section 3a).  The
+/// blob itself is shipped once by id (M4); this carries only position + size so
+/// the client can place and clip it.  `row` is relative to the client viewport
+/// top and MAY be negative when an image straddles the top edge (the client
+/// culls partially-visible images); all other fields are non-negative.
+pub(crate) struct ImageDesc {
+    /// Stable per-`Screen` image id (matches `image_blobs` key shipped by M4).
+    pub id: u64,
+    /// Row of the image's top-left cell relative to the viewport top; signed
+    /// because an image anchored above the viewport can still be partly visible.
+    pub row: i32,
+    /// Column of the image's top-left cell (grid column, always >= 0).
+    pub col: u16,
+    /// Image width in pixels.
+    pub pw: u32,
+    /// Image height in pixels.
+    pub ph: u32,
+    /// Image width in cells.
+    pub cw: u16,
+    /// Image height in cells.
+    pub ch: u16,
+    /// The image's cells text has since been written over, as runs of
+    /// `[row, col, len]` in the image's own cells; the client leaves them out.
+    pub erased: Vec<[u16; 3]>,
+    /// The ids of the older images this one hid whole when it was drawn
+    /// (`SixelImage::hid`).
+    pub hid: Vec<u64>,
+}
+
+/// The cells of `img` text has been written over, as `[row, col, len]` runs.
+pub(crate) fn erased_runs(img: &vt100::SixelImage) -> Vec<[u16; 3]> {
+    let mut runs = Vec::new();
+    if img.erased.is_empty() {
+        return runs;
+    }
+    for row in 0..img.cell_height {
+        let mut col = 0;
+        while col < img.cell_width {
+            if !img.is_erased(row, col) {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < img.cell_width && img.is_erased(row, col) {
+                col += 1;
+            }
+            runs.push([row, start, col - start]);
+        }
+    }
+    runs
+}
+
+/// Gather the sixel images of `screen` that intersect the visible viewport,
+/// converting each image's absolute `anchor_line` into a row relative to the
+/// client viewport (accounting for the current scrollback offset `scroll_off`
+/// and `last_rows` viewport height).  Only images owned by the currently-active
+/// grid whose row-span `[row, row + cell_height)` intersects `[0, last_rows)`
+/// are returned (server-side viewport cull).  Mirrors `active_pane_progress`:
+/// the caller holds the pane mutex and passes `parser.screen()`.
+pub(crate) fn visible_pane_images(
+    screen: &vt100::Screen,
+    last_rows: u16,
+    scroll_off: usize,
+) -> Vec<ImageDesc> {
+    let on_alt = screen.alternate_screen();
+    // Absolute line at viewport row 0 (offset 0), minus the current scroll
+    // offset, is the absolute line currently shown at viewport row 0.
+    let top_line = screen.drawing_top_line() as i64;
+    let scroll_off = i64::try_from(scroll_off).unwrap_or(i64::MAX);
+    let last_rows = i64::from(last_rows);
+    let mut out = Vec::new();
+    for img in screen.images() {
+        // Only images on the grid the client is currently viewing are placeable.
+        if img.on_alt != on_alt {
+            continue;
+        }
+        let vrow = img.anchor_line as i64 - (top_line - scroll_off);
+        let ch = i64::from(img.cell_height);
+        // Cull images whose row-span does not intersect the visible rows.
+        if vrow + ch <= 0 || vrow >= last_rows {
+            continue;
+        }
+        out.push(ImageDesc {
+            id: img.id,
+            row: i32::try_from(vrow)
+                .unwrap_or(if vrow < 0 { i32::MIN } else { i32::MAX }),
+            col: img.anchor_col,
+            pw: img.px_width,
+            ph: img.px_height,
+            cw: img.cell_width,
+            ch: img.cell_height,
+            erased: erased_runs(img),
+            hid: img.hid.clone(),
+        });
+    }
+    out
+}
+
+/// Gather `(id, raw)` for every sixel image currently VISIBLE in the active
+/// window's panes, so the dump-state builder can ship each blob's bytes once
+/// (M4).  Walks exactly the panes the layout serialiser covers
+/// (`app.windows[active_idx].root`) and applies the SAME per-pane visibility as
+/// `dump_layout_json_fast::write_node`: only the active pane scrolls back while
+/// the session is in copy mode, all others use scroll offset 0.  Reuses
+/// [`visible_pane_images`] for the viewport/alt cull so the set of ids here is
+/// identical to the descriptors emitted per leaf; the caller then filters out
+/// ids already in `shipped_image_ids` and base64-encodes the survivors.
+/// The ids of every sixel image any pane of any window still holds.
+pub(crate) fn all_image_ids(app: &AppState) -> std::collections::HashSet<u64> {
+    fn walk(node: &Node, out: &mut std::collections::HashSet<u64>) {
+        match node {
+            Node::Leaf(p) => {
+                if let Ok(parser) = p.term.lock() {
+                    out.extend(parser.screen().images().iter().map(|img| img.id));
+                }
+            }
+            Node::Split { children, .. } => {
+                for c in children {
+                    walk(c, out);
+                }
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    for w in &app.windows {
+        walk(&w.root, &mut out);
+    }
+    out
+}
+
+pub(crate) fn visible_image_blobs(app: &AppState) -> Vec<(u64, Vec<u8>)> {
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    let win = match app.windows.get(app.active_idx) {
+        Some(w) => w,
+        None => return out,
+    };
+    let in_copy = matches!(
+        app.mode,
+        crate::types::Mode::CopyMode | crate::types::Mode::CopySearch { .. }
+    );
+    let scroll_off = app.copy_scroll_offset;
+    let mut path: Vec<usize> = Vec::new();
+    collect_image_blobs_in_node(
+        &win.root,
+        &mut path,
+        &win.active_path,
+        in_copy,
+        scroll_off,
+        &mut out,
+    );
+    out
+}
+
+fn collect_image_blobs_in_node(
+    node: &Node,
+    cur_path: &mut Vec<usize>,
+    active_path: &[usize],
+    in_copy: bool,
+    scroll_off: usize,
+    out: &mut Vec<(u64, Vec<u8>)>,
+) {
+    match node {
+        Node::Leaf(p) => {
+            if p.dead {
+                return;
+            }
+            let parser = match p.term.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let screen = parser.screen();
+            let is_active = cur_path.as_slice() == active_path;
+            let img_scroll_off = if is_active && in_copy { scroll_off } else { 0 };
+            let descs = visible_pane_images(screen, p.last_rows, img_scroll_off);
+            if descs.is_empty() {
+                return;
+            }
+            let visible: std::collections::HashSet<u64> = descs.iter().map(|d| d.id).collect();
+            for img in screen.images() {
+                if visible.contains(&img.id) {
+                    out.push((img.id, img.raw.clone()));
+                }
+            }
+        }
+        Node::Split { children, .. } => {
+            for (i, c) in children.iter().enumerate() {
+                cur_path.push(i);
+                collect_image_blobs_in_node(c, cur_path, active_path, in_copy, scroll_off, out);
+                cur_path.pop();
+            }
+        }
+    }
+}
+
 /// Ingest one staged pane OSC 52 payload: paste buffer plus client forward.
 ///
-/// tmux parity (input.c input_osc_52): a pane initiated OSC 52 is BOTH
-/// forwarded to the host terminal AND added to the paste buffer stack via
-/// paste_add, and tmux does this server side during input parsing whether or
-/// not a client is attached. The buffer add here is therefore unconditional.
+/// tmux (input.c input_osc_52_parse) accepts a pane initiated OSC 52 only on
+/// `set-clipboard on`: it then forwards it to the host terminal AND adds it
+/// to the paste buffer stack via paste_add, server side during input parsing,
+/// whether or not a client is attached. On `external` and `off` tmux drops
+/// the sequence entirely; `external` only lets tmux's own copies (copy mode,
+/// set-buffer -w) set the terminal clipboard.
+///
+/// psmux matches the buffer half (only `on` adds a buffer, #771) and keeps
+/// one deliberate difference: on `external`, the default, the payload is
+/// still forwarded, because that forward is how an application's clipboard
+/// write (nvim, an agent CLI) reaches the Windows clipboard through the
+/// attached client. `off` forwards nothing.
+///
 /// The one-shot `clipboard_osc52` forward slot is OVERWRITTEN with the
 /// newest payload: a clipboard collapse must keep the latest write, and in a
 /// detached session the slot would otherwise wedge on the first never
 /// delivered payload and serve stale content when a client finally attaches
-/// (every payload still lands in the buffer stack regardless).
+/// (on `on` every payload still lands in the buffer stack regardless).
 ///
 /// Called from the dump-state builders (attached clients, per frame) and
 /// from the main loop's 100ms housekeeping tick (detached sessions).
@@ -664,11 +1233,33 @@ pub(crate) fn drain_osc52(app: &mut AppState) {
     let Some((_sel, b64)) = take_pane_clipboard(app) else { return };
     let Ok(b64_str) = std::str::from_utf8(&b64) else { return };
     let Some(text) = crate::util::base64_decode(b64_str) else { return };
-    app.paste_buffers.insert(0, text.clone());
-    if app.paste_buffers.len() > 10 {
-        app.paste_buffers.pop();
+    // `on` lets the application create a buffer; `external` only forwards.
+    // tmux's option says so in as many words, "whether to allow applications
+    // to create paste buffers with an escape sequence ('on' only)", and
+    // input_osc_52_parse returns before decoding unless the value is `on`
+    // (input.c, the `!= 2` guard). The forward below is not gated on `on`:
+    // see the doc comment for why psmux still forwards on `external`.
+    if app.set_clipboard == "on" {
+        app.paste_add(text.clone());
     }
     app.clipboard_osc52 = Some(text);
+}
+
+/// The clipboard write and bell staged for the next frame, taken so they go
+/// out once.
+pub(crate) fn take_frame_oneshots(app: &mut AppState) -> crate::frame_oneshot::OneShots {
+    crate::frame_oneshot::OneShots {
+        clip_b64: app.clipboard_osc52.take().map(|t| crate::util::base64_encode(&t)),
+        bell: std::mem::take(&mut app.bell_forward),
+        // Last in the frame with the clipboard and bell, so a frame that
+        // supersedes this one unread carries them on: the server sends each
+        // blob once, and the builder's own text is followed by the render
+        // options and overlay fields, where `take` cannot find them.
+        image_blobs: {
+            let json = crate::server::build_image_blobs_json(app);
+            json[1..json.len() - 1].to_string()
+        },
+    }
 }
 
 /// Drain a pending OSC 52 clipboard payload from any pane in the tree.
@@ -927,61 +1518,53 @@ pub(crate) fn build_color_replies_for_pane(
     colors: &crate::types::HostColors,
     pane_palette: Option<[Option<(u8, u8, u8)>; 16]>,
 ) -> (Option<String>, String) {
-    // Light/dark scheme query: CSI ?996n → CSI ?997;1n (dark) / ?997;2n (light).
     let scheme = if bits & crate::types::COLOR_QUERY_SCHEME != 0 {
-        Some(format!("\x1b[?997;{}n", if colors.is_dark() { 1 } else { 2 }))
+        Some(scheme_reply(colors))
     } else {
         None
     };
     let mut osc = String::new();
     let burst = bits & 1 != 0; // palette index 0 queried → full-burst app
-    if (bits & crate::types::COLOR_QUERY_FG != 0 || burst) && colors.fg.is_some() {
-        osc.push_str(&format!("\x1b]10;{}\x1b\\", x11_rgb(colors.fg.unwrap())));
+    if bits & crate::types::COLOR_QUERY_FG != 0 || burst {
+        osc.push_str(&foreground_reply(colors).unwrap_or_default());
     }
-    if (bits & crate::types::COLOR_QUERY_BG != 0 || burst) && colors.bg.is_some() {
-        osc.push_str(&format!("\x1b]11;{}\x1b\\", x11_rgb(colors.bg.unwrap())));
+    if bits & crate::types::COLOR_QUERY_BG != 0 || burst {
+        osc.push_str(&background_reply(colors).unwrap_or_default());
     }
     for i in 0..16usize {
         if bits & (1u32 << i) != 0 {
-            // The pane's own entry wins; the host's is the fallback.
             let own = pane_palette.and_then(|p| p[i]);
-            if let Some(rgb) = own.or(colors.palette[i]) {
-                osc.push_str(&format!("\x1b]4;{};{}\x1b\\", i, x11_rgb(rgb)));
-            }
+            osc.push_str(&palette_reply(i, colors, own).unwrap_or_default());
         }
     }
     (scheme, osc)
 }
 
-/// Issue #556: best-effort synchronous answer, called from the pane READER
-/// thread the moment a color query is detected in the ConPTY output stream.
-///
-/// The server-loop path adds a coalescing wait (1-8ms) plus a loop tick on
-/// top of ConPTY's forward latency; on hosts whose conhost forwards OSC
-/// 10;?/11;? to us (older builds), that total lands the reply AFTER the
-/// app's startup probe window has closed — yazi then re-parses the reply as
-/// an interactive `shell` action (issue #556).  Answering here, straight off
-/// the read, is the earliest point psmux can physically respond.
-///
-/// Everything (scheme + OSC replies) is injected as one
-/// `WriteConsoleInputW` batch so the replies arrive in query order.  Returns
-/// true when delivered (or nothing needed answering); false means the caller
-/// must fall back to the pending-bits → server-loop pipe path.
-pub(crate) fn answer_color_queries_sync(
-    bits: u32,
-    child_pid: Option<u32>,
+/// The light or dark scheme reply to `CSI ? 996 n`: `CSI ? 997 ; 1 n` for a
+/// dark background, `CSI ? 997 ; 2 n` for a light one.
+pub(crate) fn scheme_reply(colors: &crate::types::HostColors) -> String {
+    format!("\x1b[?997;{}n", if colors.is_dark() { 1 } else { 2 })
+}
+
+/// The `OSC 10` reply, when the outer terminal's foreground is known.
+pub(crate) fn foreground_reply(colors: &crate::types::HostColors) -> Option<String> {
+    colors.fg.map(|rgb| format!("\x1b]10;{}\x1b\\", x11_rgb(rgb)))
+}
+
+/// The `OSC 11` reply, when the outer terminal's background is known.
+pub(crate) fn background_reply(colors: &crate::types::HostColors) -> Option<String> {
+    colors.bg.map(|rgb| format!("\x1b]11;{}\x1b\\", x11_rgb(rgb)))
+}
+
+/// The `OSC 4` reply for palette index `i`.  The pane's own entry (`own`)
+/// wins, the outer terminal's is the fallback (issue #685).
+pub(crate) fn palette_reply(
+    i: usize,
     colors: &crate::types::HostColors,
-    pane_id: usize,
-) -> bool {
-    if bits == 0 { return true; }
-    let (scheme, osc) =
-        build_color_replies_for_pane(bits, colors, crate::types::pane_palette(pane_id));
-    let combined = format!("{}{}", scheme.as_deref().unwrap_or(""), osc);
-    if combined.is_empty() { return true; }
-    match child_pid {
-        Some(pid) => crate::platform::mouse_inject::send_vt_reply(pid, &combined),
-        None => false,
-    }
+    own: Option<(u8, u8, u8)>,
+) -> Option<String> {
+    own.or(*colors.palette.get(i)?)
+        .map(|rgb| format!("\x1b]4;{};{}\x1b\\", i, x11_rgb(rgb)))
 }
 
 /// Issue #473: walk a pane tree and answer any pending terminal color queries.
@@ -1011,9 +1594,7 @@ pub(crate) const TMUX_COMMANDS: &[&str] = &[
     "capture-pane (capturep)",
     "choose-buffer (chooseb)",
     "choose-client",
-    "choose-session",
     "choose-tree",
-    "choose-window",
     "clear-history (clearhist)",
     "clear-prompt-history (clearphist)",
     "clock-mode",
@@ -1074,7 +1655,6 @@ pub(crate) const TMUX_COMMANDS: &[&str] = &[
     "select-window (selectw)",
     "send-keys (send)",
     "send-prefix",
-    "server-info (info)",
     "set-buffer (setb)",
     "set-environment (setenv)",
     "set-hook",
@@ -1100,6 +1680,14 @@ pub(crate) const TMUX_COMMANDS: &[&str] = &[
 ];
 
 #[cfg(test)]
+#[path = "../../tests-rs/test_issue431_server_desc.rs"]
+mod test_issue431_server_desc;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_sixel_erased_desc.rs"]
+mod test_sixel_erased_desc;
+
+#[cfg(test)]
 #[path = "../../tests-rs/test_live_client_styles.rs"]
 mod tests_live_client_styles;
 
@@ -1120,5 +1708,157 @@ mod tests_issue556_color_reply_order;
 mod tests_issue559_monitor_silence;
 
 #[cfg(test)]
+#[path = "../../tests-rs/test_issue876_bell_status_refresh.rs"]
+mod tests_issue876_bell_status_refresh;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue759_session_name_frame.rs"]
+mod tests_issue759_session_name_frame;
+
+#[cfg(test)]
 #[path = "../../tests-rs/test_issue658_rename_walk_activity_gate.rs"]
 mod tests_issue658_rename_walk_activity_gate;
+
+
+/// What [`request_client_prompt`] did with a `command-prompt` request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PromptRequestOutcome {
+    /// The request is queued for a client under this id.
+    Queued(u64),
+    /// That client already has a prompt request open, so this one is dropped,
+    /// as tmux drops a prompt for a client that has one (`tc->prompt_string
+    /// != NULL`, cmd-command-prompt.c:100).
+    Ignored,
+}
+
+/// The client a prompt opens on when `-t` names none: the most recently
+/// active attached client that can draw one (tmux's best client,
+/// cmd-find.c `cmd_find_best_client`). Control mode clients have no screen.
+pub fn best_prompt_client(app: &AppState) -> Option<u64> {
+    app.client_registry
+        .values()
+        .filter(|ci| !ci.is_control)
+        .max_by_key(|ci| (ci.last_activity, ci.id))
+        .map(|ci| ci.id)
+}
+
+/// `confirm-before` from the command line or another connection: open the
+/// prompt the attached client draws.
+///
+/// Deviation from tmux, kept on purpose: with no client attached tmux refuses
+/// (CMD_CLIENT_TFLAG resolves the target client first, cmd-queue.c:604, and
+/// fails with `no current client`, cmd-find.c:1298). psmux opens the prompt
+/// anyway, because scripts and test harnesses drive detached sessions this
+/// way: they open it, read `confirm_active` from dump-state, and answer it
+/// with send-keys or confirm-respond. Such a prompt is dropped when the first
+/// client attaches (see `AppState::register_client_with_pid`), so it never
+/// greets a client that did not ask for it.
+///
+/// The `Result` is kept for the reply the command line prints.
+pub fn open_confirm_prompt(
+    app: &mut AppState,
+    spec: &crate::confirm::ConfirmSpec,
+    command: String,
+) -> Result<(), String> {
+    // tmux shows `-p` as given, formats expanded (status_prompt_set), and
+    // otherwise `Confirm '<command>'? (y/n)`. A newer prompt replaces the one
+    // showing, as status_prompt_set clears the old one.
+    let prompt = match &spec.prompt {
+        Some(p) => crate::format::expand_format(p, app),
+        None => crate::confirm::prompt_text(spec, &command),
+    };
+    app.mode = crate::types::Mode::ConfirmMode {
+        prompt,
+        command,
+        input: String::new(),
+        key: spec.key,
+        default_yes: spec.default_yes,
+    };
+    Ok(())
+}
+
+/// `command-prompt <args>` run anywhere but a client's own key binding: from
+/// the command line, a hook, or a binding the server runs. The prompt opens on
+/// an attached client (tmux status_prompt_set on the target client), which
+/// receives it in its state frame as `prompt_request` and opens it with the
+/// same parse and the same editor a prefix binding's prompt has (#789 follow
+/// up). Before this, the command line kept only `-I` and opened a prompt in
+/// the server that no client drew.
+///
+/// `args` is everything after `command-prompt`. Formats in `-I` and in the
+/// labels are expanded here, where the session's values are; the template is
+/// expanded only with `-F`, as tmux does.
+pub fn request_client_prompt(app: &mut AppState, args: &str) -> Result<PromptRequestOutcome, String> {
+    let spec = crate::client::parse_command_prompt_args(args);
+    // tmux's prompt types (status.c:52); anything else is refused
+    // (cmd-command-prompt.c:151).
+    if let Some(t) = spec.prompt_type.as_deref() {
+        if !matches!(t, "command" | "search" | "target" | "window-target") {
+            return Err(format!("unknown type: {}", t));
+        }
+    }
+    let client_id = match spec.target.as_deref() {
+        Some(t) => {
+            // `%N` is tmux shorthand for the client on /dev/pts/N.
+            let wanted = match t.strip_prefix('%') {
+                Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => format!("/dev/pts/{}", n),
+                _ => t.to_string(),
+            };
+            match crate::format::find_client_by_name(app, &wanted) {
+                Some(id) => id,
+                // Anything that is not a client name named this server's
+                // session: the command line routed here by it already.
+                None if !wanted.starts_with('/') => {
+                    best_prompt_client(app).ok_or_else(|| "no current client".to_string())?
+                }
+                None => return Err(format!("can't find client: {}", t)),
+            }
+        }
+        None => best_prompt_client(app).ok_or_else(|| "no current client".to_string())?,
+    };
+    if app.prompt_request.as_ref().is_some_and(|r| r.client_id == client_id) {
+        return Ok(PromptRequestOutcome::Ignored);
+    }
+    let expand = |s: &str| if s.contains('#') { crate::format::expand_format(s, app) } else { s.to_string() };
+    let prompts: Vec<(Option<String>, String)> = spec
+        .prompts()
+        .into_iter()
+        .map(|(label, initial)| (label.map(|l| expand(&l)), expand(&initial)))
+        .collect();
+    // Untimed: `%%` is the placeholder here, and a strftime pass would turn
+    // it into `%` before any answer is put in (tmux keeps it: `-F
+    // '#{session_name}-%%'` answered q gives `<session>-q`).
+    let template = if spec.format {
+        spec.template.as_deref().map(|t| crate::format::expand_format_untimed(t, app))
+    } else {
+        spec.template.clone()
+    };
+    let pid = app.client_registry.get(&client_id).map_or(0, |ci| ci.pid);
+    app.prompt_request_seq += 1;
+    let id = app.prompt_request_seq;
+    // The same precedence the copy mode prompt and tmux use: -1 over -N over
+    // -k (cmd-command-prompt.c:157 to :166).
+    let single = spec.single;
+    let numeric = !single && spec.numeric;
+    let key = !single && !numeric && spec.key;
+    app.prompt_request = Some(crate::types::PromptRequest {
+        id,
+        pid,
+        client_id,
+        prompts,
+        template,
+        key,
+        single,
+        numeric,
+        search: spec.search,
+    });
+    Ok(PromptRequestOutcome::Queued(id))
+}
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_cli_command_prompt_client.rs"]
+mod test_cli_command_prompt_client;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_stale_confirm.rs"]
+mod test_stale_confirm;

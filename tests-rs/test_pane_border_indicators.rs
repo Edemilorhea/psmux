@@ -31,7 +31,7 @@ fn leaf(id: usize, active: bool) -> LayoutJson {
         copy_cursor_col: None,
         content: Vec::new(),
         rows_v2: Vec::new(),
-        title: None,
+        title: None, copy_hl: Vec::new(), images: vec![],
     }
 }
 
@@ -136,7 +136,7 @@ fn float_row(ch: char, width: usize) -> RowRunsJson {
                 width: 1,
                 link: None,
                 ul: 0,
-                ulc: None,
+                ulc: None, ol: false,
             })
             .collect(),
     }
@@ -154,6 +154,7 @@ fn floating_pane(width: u16, height: u16) -> FloatJson {
         rows: (0..height.saturating_sub(2))
             .map(|_| float_row('Z', width.saturating_sub(2) as usize))
             .collect(),
+        ..Default::default()
     }
 }
 

@@ -2,7 +2,7 @@ use std::io;
 
 use serde::{Serialize, Deserialize};
 
-use crate::types::{AppState, Node, LayoutKind, Mode};
+use crate::types::{AppState, Node, LayoutKind};
 use crate::tree::get_split_mut;
 
 /// Serialize a vt100 screen region into run-length-encoded rows (rows_v2 format).
@@ -75,8 +75,12 @@ pub fn serialize_screen_rows(screen: &vt100::Screen, rows: u16, cols: u16) -> Ve
                 let cell_fg = pal_resolve(pal, cell.fgcolor());
                 let cell_bg = pal_resolve(pal, cell.bgcolor());
                 let cell_link = cell.hyperlink_id();
-                let mut w = vt100::str_width(t) as u16;
-                if w == 0 { w = 1; }
+                // The grid decides how many columns a cell spans, not a
+                // width measured over its text: a combined cell (#749)
+                // can hold a letter, ZWJ and an emoji in ONE column, as
+                // tmux stores it, and measuring the text would step over
+                // the cells that follow it.
+                let w: u16 = if cell.is_wide() { 2 } else { 1 };
                 let mut fl = 0u8;
                 if cell.dim() { fl |= FLAG_DIM; }
                 if cell.bold() { fl |= FLAG_BOLD; }
@@ -87,13 +91,14 @@ pub fn serialize_screen_rows(screen: &vt100::Screen, rows: u16, cols: u16) -> Ve
                 if cell.hidden() { fl |= FLAG_HIDDEN; }
                 if cell.strikethrough() { fl |= FLAG_STRIKETHROUGH; }
                 let (cell_ul, cell_ulc) = cell_underline(cell, pal);
+                let cell_ol = cell.overline();
 
                 // A hyperlink change must also break the run so the client can
                 // wrap exactly the linked text in OSC 8 (#361).
                 let merged = if let Some(last) = runs.last_mut() {
                     if prev_fg_raw == Some(cell_fg) && prev_bg_raw == Some(cell_bg)
                         && prev_flags == fl && prev_link == Some(cell_link)
-                        && last.ul == cell_ul && last.ulc == cell_ulc
+                        && last.ul == cell_ul && last.ulc == cell_ulc && last.ol == cell_ol
                     {
                         last.text.push_str(t);
                         last.width = last.width.saturating_add(w);
@@ -106,14 +111,14 @@ pub fn serialize_screen_rows(screen: &vt100::Screen, rows: u16, cols: u16) -> Ve
                     let link = if cell_link != 0 {
                         screen.hyperlink_uri(cell_link).map(|s| s.to_string())
                     } else { None };
-                    runs.push(CellRunJson { text: t.to_string(), fg: fg.into_owned(), bg: bg.into_owned(), flags: fl, width: w, link, ul: cell_ul, ulc: cell_ulc });
+                    runs.push(CellRunJson { text: t.to_string(), fg: fg.into_owned(), bg: bg.into_owned(), flags: fl, width: w, link, ul: cell_ul, ulc: cell_ulc, ol: cell_ol });
                 }
 
                 (w, cell_fg, cell_bg, fl, cell_link)
             } else {
                 let merged = if let Some(last) = runs.last_mut() {
                     if prev_fg_raw == Some(vt100::Color::Default) && prev_bg_raw == Some(vt100::Color::Default)
-                        && prev_flags == 0 && prev_link == Some(0)
+                        && prev_flags == 0 && prev_link == Some(0) && !last.ol
                     {
                         last.text.push(' ');
                         last.width = last.width.saturating_add(1);
@@ -121,7 +126,7 @@ pub fn serialize_screen_rows(screen: &vt100::Screen, rows: u16, cols: u16) -> Ve
                     } else { false }
                 } else { false };
                 if !merged {
-                    runs.push(CellRunJson { text: " ".to_string(), fg: "default".to_string(), bg: "default".to_string(), flags: 0, width: 1, link: None, ul: 0, ulc: None });
+                    runs.push(CellRunJson { text: " ".to_string(), fg: "default".to_string(), bg: "default".to_string(), flags: 0, width: 1, link: None, ul: 0, ulc: None, ol: false });
                 }
                 (1u16, vt100::Color::Default, vt100::Color::Default, 0u8, 0u32)
             };
@@ -151,7 +156,12 @@ pub fn cycle_top_layout(app: &mut AppState) {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct CellJson { pub text: String, pub fg: String, pub bg: String, pub bold: bool, pub italic: bool, pub underline: bool, pub inverse: bool, pub dim: bool, pub blink: bool, pub hidden: bool, pub strikethrough: bool }
+pub struct CellJson {
+    pub text: String, pub fg: String, pub bg: String, pub bold: bool, pub italic: bool, pub underline: bool, pub inverse: bool, pub dim: bool, pub blink: bool, pub hidden: bool, pub strikethrough: bool,
+    /// SGR 53 overline; written only when set, as `CellRunJson::ol` is.
+    #[serde(default, skip_serializing_if = "crate::layout::is_false")]
+    pub overline: bool,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CellRunJson {
@@ -175,6 +185,17 @@ pub struct CellRunJson {
     /// SGR 58 underline colour name for this run, if one was set (#589).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ulc: Option<String>,
+    /// SGR 53 overline. `flags` has no bit left, so it travels as its own
+    /// field, written only when set, like `ul`: the payload of an ordinary run
+    /// is unchanged and an older client ignores the field.
+    #[serde(default, skip_serializing_if = "crate::layout::is_false")]
+    pub ol: bool,
+}
+
+/// For `skip_serializing_if` on a flag that is off for nearly every run.
+#[must_use]
+pub fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Runs with no underline or a plain single underline need no `ul` field on
@@ -187,6 +208,37 @@ pub fn ul_is_plain(ul: &u8) -> bool {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct RowRunsJson {
     pub runs: Vec<CellRunJson>,
+}
+
+/// Per-leaf sixel image descriptor (issue #431). Emitted by the server's
+/// `write_node` fast path (viewport-culled, blob shipped separately in the
+/// top-level `image_blobs` map) and parsed here so the client can position and
+/// re-emit the cached raw sixel bytes. `row` is VIEWPORT-RELATIVE and SIGNED:
+/// an image anchored above the visible viewport reports a negative row.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ImageDescJson {
+    /// Stable per-`Screen` image id; key into the client blob cache.
+    pub id: u64,
+    /// Viewport-relative top row (signed: negative when anchored above view).
+    pub row: i32,
+    /// Viewport-relative left column.
+    pub col: u16,
+    /// Pixel width of the rasterized image.
+    pub pw: u32,
+    /// Pixel height of the rasterized image.
+    pub ph: u32,
+    /// Cell-grid width (columns) the image occupies.
+    pub cw: u16,
+    /// Cell-grid height (rows) the image occupies.
+    pub ch: u16,
+    /// Cells text has since been written over, `[row, col, len]` runs in the
+    /// image's own cells; not drawn.
+    #[serde(default)]
+    pub erased: Vec<[u16; 3]>,
+    /// The ids of the older images this one hid whole when it was drawn; the
+    /// client draws it over them without rewriting their cells first.
+    #[serde(default)]
+    pub hid: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -241,6 +293,15 @@ pub enum LayoutJson {
         /// Pane title for border label expansion
         #[serde(default)]
         title: Option<String>,
+        /// Copy mode search match and mark highlights of the focused pane, as
+        /// `[row, first col, last col, kind]` (`copy_mode::copy_highlights`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        copy_hl: Vec<[u16; 4]>,
+        /// Sixel image descriptors visible in this leaf's viewport (#431).
+        /// Empty on frames/panes with no images. Blob bytes ship once in the
+        /// top-level `image_blobs` map keyed by `ImageDescJson::id`.
+        #[serde(default)]
+        images: Vec<ImageDescJson>,
     },
 }
 
@@ -295,9 +356,6 @@ fn sync_copy_freeze(app: &mut AppState, in_copy_mode: bool) {
     // publishes `None`, so a stale endpoint cannot be picked up by the next
     // gesture.
     app.copy_pos_published = if in_copy_mode { app.copy_anchor.and(app.copy_pos) } else { None };
-    // `r` (refresh-from-pane, #498) releases the anchor so the pane tracks
-    // live output while copy mode stays open.
-    let in_copy_mode = in_copy_mode && !app.copy_refresh_live;
     fn walk(node: &mut Node, path: &mut Vec<usize>, target: Option<&[usize]>) -> Option<usize> {
         let mut synced = None;
         match node {
@@ -370,7 +428,7 @@ fn sync_copy_freeze(app: &mut AppState, in_copy_mode: bool) {
 }
 
 fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::Result<LayoutJson> {
-    let in_copy_mode = matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. });
+    let in_copy_mode = app.mode.in_copy();
     if win_id_override.is_none() {
         sync_copy_freeze(app, in_copy_mode);
     }
@@ -426,7 +484,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                             sel_end_row: None, sel_end_col: None,
                             sel_mode: None,
                             copy_cursor_row: None, copy_cursor_col: None,
-                            content: vec![], rows_v2: vec![], title: None,
+                            content: vec![], rows_v2: vec![], title: None, copy_hl: Vec::new(), images: vec![],
                         };
                     } else {
                         // Safety timeout expired without sentinel; unsquelch anyway.
@@ -448,7 +506,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                         sel_end_row: None, sel_end_col: None,
                         sel_mode: None,
                         copy_cursor_row: None, copy_cursor_col: None,
-                        content: vec![], rows_v2: vec![], title: None,
+                        content: vec![], rows_v2: vec![], title: None, copy_hl: Vec::new(), images: vec![],
                     };
                 };
                 let screen = parser.screen();
@@ -513,8 +571,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                             let cell_fg = pal_resolve(pal, cell.fgcolor());
                             let cell_bg = pal_resolve(pal, cell.bgcolor());
                             let cell_link = cell.hyperlink_id();
-                            let mut w = vt100::str_width(t) as u16;
-                            if w == 0 { w = 1; }
+                            let w: u16 = if cell.is_wide() { 2 } else { 1 }; // #749: the grid's width
                             let mut fl = 0u8;
                             if cell.dim() { fl |= FLAG_DIM; }
                             if cell.bold() { fl |= FLAG_BOLD; }
@@ -525,6 +582,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                             if cell.hidden() { fl |= FLAG_HIDDEN; }
                             if cell.strikethrough() { fl |= FLAG_STRIKETHROUGH; }
                             let (cell_ul, cell_ulc) = cell_underline(cell, pal);
+                            let cell_ol = cell.overline();
 
                             // Run merging — push &str directly, no String allocation.
                             // Break on hyperlink change so OSC 8 wraps exactly the
@@ -532,7 +590,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                             let merged = if let Some(last) = runs.last_mut() {
                                 if prev_fg_raw == Some(cell_fg) && prev_bg_raw == Some(cell_bg)
                                     && prev_flags == fl && prev_link == Some(cell_link)
-                                    && last.ul == cell_ul && last.ulc == cell_ulc
+                                    && last.ul == cell_ul && last.ulc == cell_ulc && last.ol == cell_ol
                                 {
                                     last.text.push_str(t);
                                     last.width = last.width.saturating_add(w);
@@ -545,7 +603,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                                 let link = if cell_link != 0 {
                                     screen.hyperlink_uri(cell_link).map(|s| s.to_string())
                                 } else { None };
-                                runs.push(CellRunJson { text: t.to_string(), fg: fg.into_owned(), bg: bg.into_owned(), flags: fl, width: w, link, ul: cell_ul, ulc: cell_ulc.clone() });
+                                runs.push(CellRunJson { text: t.to_string(), fg: fg.into_owned(), bg: bg.into_owned(), flags: fl, width: w, link, ul: cell_ul, ulc: cell_ulc.clone(), ol: cell_ol });
                             }
 
                             if need_full_content {
@@ -555,14 +613,14 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                                     text: t.to_string(), fg: fg_str.clone(), bg: bg_str.clone(),
                                     bold: cell.bold(), italic: cell.italic(),
                                     underline: cell.underline(), inverse: cell.inverse(), dim: cell.dim(),
-                                    blink: cell.blink(), hidden: cell.hidden(), strikethrough: cell.strikethrough(),
+                                    blink: cell.blink(), hidden: cell.hidden(), strikethrough: cell.strikethrough(), overline: cell.overline(),
                                 });
                                 for _ in 1..w {
                                     row.push(CellJson {
                                         text: String::new(), fg: fg_str.clone(), bg: bg_str.clone(),
                                         bold: cell.bold(), italic: cell.italic(),
                                         underline: cell.underline(), inverse: cell.inverse(), dim: cell.dim(),
-                                        blink: cell.blink(), hidden: cell.hidden(), strikethrough: cell.strikethrough(),
+                                        blink: cell.blink(), hidden: cell.hidden(), strikethrough: cell.strikethrough(), overline: cell.overline(),
                                     });
                                 }
                             }
@@ -572,7 +630,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                             // No cell — default space
                             let merged = if let Some(last) = runs.last_mut() {
                                 if prev_fg_raw == Some(vt100::Color::Default) && prev_bg_raw == Some(vt100::Color::Default)
-                                    && prev_flags == 0 && prev_link == Some(0)
+                                    && prev_flags == 0 && prev_link == Some(0) && !last.ol
                                 {
                                     last.text.push(' ');
                                     last.width = last.width.saturating_add(1);
@@ -580,13 +638,13 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                                 } else { false }
                             } else { false };
                             if !merged {
-                                runs.push(CellRunJson { text: " ".to_string(), fg: "default".to_string(), bg: "default".to_string(), flags: 0, width: 1, link: None, ul: 0, ulc: None });
+                                runs.push(CellRunJson { text: " ".to_string(), fg: "default".to_string(), bg: "default".to_string(), flags: 0, width: 1, link: None, ul: 0, ulc: None, ol: false });
                             }
                             if need_full_content {
                                 row.push(CellJson {
                                     text: " ".to_string(), fg: "default".to_string(), bg: "default".to_string(),
                                     bold: false, italic: false, underline: false, inverse: false, dim: false,
-                                    blink: false, hidden: false, strikethrough: false,
+                                    blink: false, hidden: false, strikethrough: false, overline: false,
                                 });
                             }
                             (1u16, vt100::Color::Default, vt100::Color::Default, 0u8, 0u32)
@@ -610,7 +668,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                                 dim: false,
                                 blink: false,
                                 hidden: false,
-                                strikethrough: false,
+                                strikethrough: false, overline: false,
                             });
                         }
                         lines.push(row);
@@ -643,6 +701,8 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                     content: lines,
                     rows_v2,
                     title: if p.title.is_empty() { None } else { Some(p.title.clone()) },
+                    copy_hl: Vec::new(),
+                    images: vec![],
                 }
             }
         }
@@ -654,6 +714,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
         },
         None => app.active_idx,
     };
+    let emacs = app.mode_keys == "emacs";
     let win = &mut app.windows[win_idx];
     let mut path = Vec::new();
     let mut root = build(&mut win.root, &mut path, &win.active_path, in_copy_mode);
@@ -668,12 +729,14 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
         copy_pos: Option<(u16, u16)>,
         anchor_scroll: usize,
         pos_scroll: Option<usize>,
+        emacs: bool,
     ) {
         match node {
             LayoutJson::Leaf {
                 active,
                 copy_mode,
                 rows: pane_rows,
+                cols: pane_cols,
                 scroll_offset: so,
                 sel_start_row,
                 sel_start_col,
@@ -708,17 +771,20 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                             // breaks after an edge auto-scroll moved the view.
                             let a_abs = ar as i64 - anchor_scroll as i64;
                             let p_abs = pr as i64 - pos_scroll.unwrap_or(scroll_offset) as i64;
-                            let (top_abs, top_col, bot_abs, bot_col) = if a_abs <= p_abs {
+                            let (top_abs, top_col, bot_abs, bot_col) = if (a_abs, ac) <= (p_abs, pc) {
                                 (a_abs, ac, p_abs, pc)
                             } else {
                                 (p_abs, pc, a_abs, ac)
                             };
                             let last = pane_rows.saturating_sub(1) as i64;
                             let cur = scroll_offset as i64;
-                            *sel_start_row = Some((top_abs + cur).clamp(0, last) as u16);
-                            *sel_start_col = Some(top_col);
-                            *sel_end_row = Some((bot_abs + cur).clamp(0, last) as u16);
-                            *sel_end_col = Some(bot_col);
+                            let start = ((top_abs + cur).clamp(0, last) as u16, top_col);
+                            let end = ((bot_abs + cur).clamp(0, last) as u16, bot_col);
+                            let painted = crate::copy_mode::char_selection_highlight(start, end, emacs, *pane_cols);
+                            *sel_start_row = painted.map(|(s, _)| s.0);
+                            *sel_start_col = painted.map(|(s, _)| s.1);
+                            *sel_end_row = painted.map(|(_, e)| e.0);
+                            *sel_end_col = painted.map(|(_, e)| e.1);
                         } else {
                             *sel_start_row = None;
                             *sel_start_col = None;
@@ -738,7 +804,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
             LayoutJson::Split { children, .. } => {
                 if idx < path.len() {
                     if let Some(child) = children.get_mut(path[idx]) {
-                        mark_active(child, path, idx + 1, in_copy_mode, scroll_offset, copy_anchor, copy_pos, anchor_scroll, pos_scroll);
+                        mark_active(child, path, idx + 1, in_copy_mode, scroll_offset, copy_anchor, copy_pos, anchor_scroll, pos_scroll, emacs);
                     }
                 }
             }
@@ -754,7 +820,25 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
         if win_id_override.is_none() { app.copy_pos } else { None },
         if win_id_override.is_none() { app.copy_anchor_scroll_offset } else { 0 },
         if win_id_override.is_none() { app.copy_pos_scroll_offset } else { None },
+        emacs,
     );
+    if in_copy_mode && win_id_override.is_none() {
+        let hl = crate::copy_mode::copy_highlights(app);
+        if !hl.is_empty() {
+            fn set_hl(node: &mut LayoutJson, path: &[usize], hl: Vec<[u16; 4]>) {
+                match node {
+                    LayoutJson::Leaf { copy_hl, .. } => *copy_hl = hl,
+                    LayoutJson::Split { children, .. } => {
+                        if let Some((first, rest)) = path.split_first() {
+                            if let Some(child) = children.get_mut(*first) { set_hl(child, rest, hl); }
+                        }
+                    }
+                }
+            }
+            let path = app.windows[app.active_idx].active_path.clone();
+            set_hl(&mut root, &path, hl);
+        }
+    }
     Ok(root)
 }
 
@@ -763,7 +847,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
 /// allocations **and** the `serde_json::to_string` traversal.  Produces the
 /// identical JSON format that the client deserialises into `LayoutJson`.
 pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
-    let in_copy = matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. });
+    let in_copy = app.mode.in_copy();
     sync_copy_freeze(app, in_copy);
     let scroll_off = app.copy_scroll_offset;
     let anchor = app.copy_anchor;
@@ -771,6 +855,10 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
     let cpos = app.copy_pos;
     let pos_scroll = app.copy_pos_scroll_offset;
     let sel_mode = app.copy_selection_mode;
+    // mode-keys decides whether the selection's end cell is selected.
+    let emacs = app.mode_keys == "emacs";
+    // Search match and mark highlights of the focused copy-mode pane (#694).
+    let hl = if in_copy { crate::copy_mode::copy_highlights(app) } else { Vec::new() };
 
     // ── tiny helpers (no captures needed, so plain `fn` items) ───────
 
@@ -808,7 +896,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
 
     /// Close the currently-open run: closing `"` for text, then fg/bg/flags/width, then `}`.
     #[allow(clippy::too_many_arguments)]
-    fn close_run(fg: vt100::Color, bg: vt100::Color, fl: u8, w: u16, link: Option<&str>, ul: u8, ulc: vt100::Color, out: &mut String) {
+    fn close_run(fg: vt100::Color, bg: vt100::Color, fl: u8, w: u16, link: Option<&str>, ul: u8, ulc: vt100::Color, ol: bool, out: &mut String) {
         out.push_str("\",\"fg\":\"");
         push_color(fg, out);
         out.push_str("\",\"bg\":\"");
@@ -824,6 +912,10 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
             out.push_str(",\"ulc\":\"");
             push_color(ulc, out);
             out.push('"');
+        }
+        // SGR 53 overline, only when set (CellRunJson::ol).
+        if ol {
+            out.push_str(",\"ol\":true");
         }
         // OSC 8 URI (#361).  The client re-emits hyperlinks only for runs that
         // carry this field, and `CellRunJson::link` skips serialising when it is
@@ -849,6 +941,8 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
         cpos: Option<(u16, u16)>,
         pos_scroll: Option<usize>,
         sel_mode: crate::types::SelectionMode,
+        emacs: bool,
+        hl: &[[u16; 4]],
         out: &mut String,
     ) {
         match node {
@@ -867,7 +961,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                 for (i, c) in children.iter_mut().enumerate() {
                     if i > 0 { out.push(','); }
                     cur_path.push(i);
-                    write_node(c, cur_path, active_path, in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, out);
+                    write_node(c, cur_path, active_path, in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, emacs, hl, out);
                     cur_path.pop();
                 }
                 out.push_str("]}");
@@ -904,7 +998,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 "\"active\":{},\"copy_mode\":false,",
                                 "\"scroll_offset\":0,",
                                 "\"view_offset\":0,",
-                                "\"rows_v2\":[],\"content\":[],\"title\":null}}"),
+                                "\"rows_v2\":[],\"content\":[],\"images\":[],\"title\":null}}"),
                             p.id, p.last_rows, p.last_cols, is_active,
                         ));
                         return;
@@ -929,9 +1023,9 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                 // also holds p.term's mutex while processing ConPTY output).
                 // Without this, WSL echo gets starved because its output sits
                 // in the ConPTY pipe while we build the JSON string.
-                struct Run { text: String, fg: vt100::Color, bg: vt100::Color, flags: u8, width: u16, link: Option<String>, ul: u8, ulc: vt100::Color }
+                struct Run { text: String, fg: vt100::Color, bg: vt100::Color, flags: u8, width: u16, link: Option<String>, ul: u8, ulc: vt100::Color, ol: bool }
                 struct RowSnap { runs: Vec<Run> }
-                struct CopyCell { text: String, fg: vt100::Color, bg: vt100::Color, bold: bool, italic: bool, underline: bool, inverse: bool, dim: bool, blink: bool, hidden: bool, strikethrough: bool, width: u16 }
+                struct CopyCell { text: String, fg: vt100::Color, bg: vt100::Color, bold: bool, italic: bool, underline: bool, inverse: bool, dim: bool, blink: bool, hidden: bool, strikethrough: bool, overline: bool, width: u16 }
                 struct LeafSnap {
                     cr: u16, cc: u16, alt: bool,
                     wants_mouse: bool,
@@ -939,12 +1033,13 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                     view_offset: usize,
                     rows_v2: Vec<RowSnap>,
                     content: Vec<Vec<CopyCell>>,
+                    images: Vec<crate::server::helpers::ImageDesc>,
                 }
 
                 let snap = 'snap: {
                     let parser = match p.term.lock() {
                         Ok(g) => g,
-                        Err(_) => break 'snap LeafSnap { cr: 0, cc: 0, alt: false, wants_mouse: false, hide_cursor: false, view_offset: 0, rows_v2: vec![], content: vec![] },
+                        Err(_) => break 'snap LeafSnap { cr: 0, cc: 0, alt: false, wants_mouse: false, hide_cursor: false, view_offset: 0, rows_v2: vec![], content: vec![], images: vec![] },
                     };
                     let screen = parser.screen();
                     // Issue #685: this pane's OSC 4 palette, read once for the
@@ -984,6 +1079,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                         let mut prev_link: Option<u32> = None;
                         let mut prev_ul: u8 = 0;
                         let mut prev_ulc = vt100::Color::Default;
+                        let mut prev_ol = false;
 
                         while c < p.last_cols {
                             if let Some(cell) = screen.cell(r, c) {
@@ -991,8 +1087,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 let t = if t.is_empty() { " " } else { t };
                                 let cfg = pal_resolve(pal, cell.fgcolor());
                                 let cbg = pal_resolve(pal, cell.bgcolor());
-                                let mut w = vt100::str_width(t) as u16;
-                                if w == 0 { w = 1; }
+                                let w: u16 = if cell.is_wide() { 2 } else { 1 }; // #749: the grid's width
                                 let mut fl = 0u8;
                                 if cell.dim()   { fl |= FLAG_DIM; }
                                 if cell.bold()  { fl |= FLAG_BOLD; }
@@ -1008,9 +1103,10 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 let clink = cell.hyperlink_id();
                                 let cul = cell.underline_style().sgr_subparam();
                                 let culc = pal_resolve(pal, cell.underline_color());
+                                let c_ol = cell.overline();
                                 if prev_fg == Some(cfg) && prev_bg == Some(cbg) && prev_fl == fl
                                     && prev_link == Some(clink)
-                                    && prev_ul == cul && prev_ulc == culc
+                                    && prev_ul == cul && prev_ulc == culc && prev_ol == c_ol
                                 {
                                     if let Some(last) = runs.last_mut() {
                                         last.text.push_str(t);
@@ -1020,7 +1116,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                     let link = if clink != 0 {
                                         screen.hyperlink_uri(clink).map(|s| s.to_string())
                                     } else { None };
-                                    runs.push(Run { text: t.to_string(), fg: cfg, bg: cbg, flags: fl, width: w, link, ul: cul, ulc: culc });
+                                    runs.push(Run { text: t.to_string(), fg: cfg, bg: cbg, flags: fl, width: w, link, ul: cul, ulc: culc, ol: c_ol });
                                 }
                                 prev_fg = Some(cfg);
                                 prev_bg = Some(cbg);
@@ -1028,6 +1124,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 prev_link = Some(clink);
                                 prev_ul = cul;
                                 prev_ulc = culc;
+                                prev_ol = c_ol;
                                 c += w.max(1);
                             } else {
                                 let cfg = vt100::Color::Default;
@@ -1035,14 +1132,14 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 let fl  = 0u8;
                                 if prev_fg == Some(cfg) && prev_bg == Some(cbg) && prev_fl == fl
                                     && prev_link == Some(0)
-                                    && prev_ul == 0 && prev_ulc == vt100::Color::Default
+                                    && prev_ul == 0 && prev_ulc == vt100::Color::Default && !prev_ol
                                 {
                                     if let Some(last) = runs.last_mut() {
                                         last.text.push(' ');
                                         last.width += 1;
                                     }
                                 } else {
-                                    runs.push(Run { text: " ".to_string(), fg: cfg, bg: cbg, flags: fl, width: 1, link: None, ul: 0, ulc: vt100::Color::Default });
+                                    runs.push(Run { text: " ".to_string(), fg: cfg, bg: cbg, flags: fl, width: 1, link: None, ul: 0, ulc: vt100::Color::Default, ol: false });
                                 }
                                 prev_fg = Some(cfg);
                                 prev_bg = Some(cbg);
@@ -1050,6 +1147,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 prev_link = Some(0);
                                 prev_ul = 0;
                                 prev_ulc = vt100::Color::Default;
+                                prev_ol = false;
                                 c += 1;
                             }
                         }
@@ -1066,19 +1164,19 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 if let Some(cell) = screen.cell(r, c) {
                                     let t = cell.contents();
                                     let t = if t.is_empty() { " " } else { t };
-                                    let w = vt100::str_width(t).max(1) as u16;
+                                    let w: u16 = if cell.is_wide() { 2 } else { 1 }; // #749: the grid's width
                                     row_cells.push(CopyCell {
                                         // Issue #685: copy mode paints the same
                                         // cells, so it resolves the palette too.
                                         text: t.to_string(), fg: pal_resolve(pal, cell.fgcolor()), bg: pal_resolve(pal, cell.bgcolor()),
                                         bold: cell.bold(), italic: cell.italic(), underline: cell.underline(),
-                                        inverse: cell.inverse(), dim: cell.dim(), blink: cell.blink(), hidden: cell.hidden(), strikethrough: cell.strikethrough(), width: w,
+                                        inverse: cell.inverse(), dim: cell.dim(), blink: cell.blink(), hidden: cell.hidden(), strikethrough: cell.strikethrough(), overline: cell.overline(), width: w,
                                     });
                                     c += w;
                                 } else {
                                     row_cells.push(CopyCell {
                                         text: " ".to_string(), fg: vt100::Color::Default, bg: vt100::Color::Default,
-                                        bold: false, italic: false, underline: false, inverse: false, dim: false, blink: false, hidden: false, strikethrough: false, width: 1,
+                                        bold: false, italic: false, underline: false, inverse: false, dim: false, blink: false, hidden: false, strikethrough: false, overline: false, width: 1,
                                     });
                                     c += 1;
                                 }
@@ -1087,7 +1185,16 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                         }
                     }
 
-                    LeafSnap { cr, cc, alt, wants_mouse, hide_cursor, view_offset, rows_v2: snap_rows, content: snap_content }
+                    // Snapshot visible sixel image descriptors (viewport-culled,
+                    // viewport-relative rows) while the parser mutex is still
+                    // held.  Uses the same scrollback offset the leaf serialises
+                    // below (`so`): only the active copy-mode pane scrolls back.
+                    let img_scroll_off = if is_active && in_copy { scroll_off } else { 0 };
+                    let images = crate::server::helpers::visible_pane_images(
+                        screen, p.last_rows, img_scroll_off,
+                    );
+
+                    LeafSnap { cr, cc, alt, wants_mouse, hide_cursor, view_offset, rows_v2: snap_rows, content: snap_content, images }
                 };
                 // ── Parser mutex is now RELEASED ──
                 // All JSON string building below happens without holding the lock,
@@ -1140,22 +1247,27 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                         // start_col to EOL, middle full, last line to end_col).
                         // For rect mode: send min/max columns.
                         // For line mode: columns are irrelevant.
-                        let (sr, sc, er, ec) = match sel_mode {
+                        let bounds = match sel_mode {
                             crate::types::SelectionMode::Char => {
-                                let top = display_ar.min(pr);
-                                let bot = display_ar.max(pr);
-                                let (tc, bc) = if display_ar <= pr {
-                                    (ac, pc) // anchor is top, cursor is bottom
+                                // The two ends in reading order; with emacs
+                                // keys the last one is not selected, so the
+                                // painted range is the range the yank copies.
+                                let (start, end) = if (display_ar, ac) <= (pr, pc) {
+                                    ((display_ar, ac), (pr, pc))
                                 } else {
-                                    (pc, ac) // cursor is top, anchor is bottom
+                                    ((pr, pc), (display_ar, ac))
                                 };
-                                (top, tc, bot, bc)
+                                crate::copy_mode::char_selection_highlight(start, end, emacs, p.last_cols)
+                                    .map(|((sr, sc), (er, ec))| (sr, sc, er, ec))
                             }
                             crate::types::SelectionMode::Rect => {
-                                (display_ar.min(pr), ac.min(pc), display_ar.max(pr), ac.max(pc))
+                                // emacs keys leave the cursor column out when
+                                // it is right of the anchor, as the yank does.
+                                let (lc, rc) = if emacs && ac < pc { (ac, pc - 1) } else { (ac.min(pc), ac.max(pc)) };
+                                Some((display_ar.min(pr), lc, display_ar.max(pr), rc))
                             }
                             crate::types::SelectionMode::Line => {
-                                (display_ar.min(pr), 0u16, display_ar.max(pr), p.last_cols.saturating_sub(1))
+                                Some((display_ar.min(pr), 0u16, display_ar.max(pr), p.last_cols.saturating_sub(1)))
                             }
                         };
                         let mode_str = match sel_mode {
@@ -1163,10 +1275,14 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                             crate::types::SelectionMode::Line => "line",
                             crate::types::SelectionMode::Rect => "rect",
                         };
-                        let _ = std::fmt::Write::write_fmt(out, format_args!(
-                            "\"sel_start_row\":{},\"sel_start_col\":{},\"sel_end_row\":{},\"sel_end_col\":{},\"sel_mode\":\"{}\",",
-                            sr, sc, er, ec, mode_str,
-                        ));
+                        if let Some((sr, sc, er, ec)) = bounds {
+                            let _ = std::fmt::Write::write_fmt(out, format_args!(
+                                "\"sel_start_row\":{},\"sel_start_col\":{},\"sel_end_row\":{},\"sel_end_col\":{},\"sel_mode\":\"{}\",",
+                                sr, sc, er, ec, mode_str,
+                            ));
+                        } else {
+                            out.push_str("\"sel_start_row\":null,\"sel_start_col\":null,\"sel_end_row\":null,\"sel_end_col\":null,\"sel_mode\":null,");
+                        }
                     } else {
                         out.push_str("\"sel_start_row\":null,\"sel_start_col\":null,\"sel_end_row\":null,\"sel_end_col\":null,\"sel_mode\":null,");
                     }
@@ -1198,9 +1314,11 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                             out.push_str("\",\"bg\":\"");
                             push_color(cell.bg, out);
                             let _ = std::fmt::Write::write_fmt(out, format_args!(
-                                "\",\"bold\":{},\"italic\":{},\"underline\":{},\"inverse\":{},\"dim\":{},\"blink\":{},\"hidden\":{},\"strikethrough\":{}}}",
+                                "\",\"bold\":{},\"italic\":{},\"underline\":{},\"inverse\":{},\"dim\":{},\"blink\":{},\"hidden\":{},\"strikethrough\":{}",
                                 cell.bold, cell.italic, cell.underline, cell.inverse, cell.dim, cell.blink, cell.hidden, cell.strikethrough,
                             ));
+                            if cell.overline { out.push_str(",\"overline\":true"); }
+                            out.push('}');
                             // Emit width-2 filler cells
                             for _ in 1..cell.width {
                                 out.push_str(",{\"text\":\"\",\"fg\":\"");
@@ -1208,9 +1326,11 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                                 out.push_str("\",\"bg\":\"");
                                 push_color(cell.bg, out);
                                 let _ = std::fmt::Write::write_fmt(out, format_args!(
-                                    "\",\"bold\":{},\"italic\":{},\"underline\":{},\"inverse\":{},\"dim\":{},\"blink\":{},\"hidden\":{},\"strikethrough\":{}}}",
+                                    "\",\"bold\":{},\"italic\":{},\"underline\":{},\"inverse\":{},\"dim\":{},\"blink\":{},\"hidden\":{},\"strikethrough\":{}",
                                     cell.bold, cell.italic, cell.underline, cell.inverse, cell.dim, cell.blink, cell.hidden, cell.strikethrough,
                                 ));
+                                if cell.overline { out.push_str(",\"overline\":true"); }
+                                out.push('}');
                             }
                         }
                         // pad to full column width
@@ -1234,16 +1354,55 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                         if i > 0 { out.push(','); }
                         out.push_str("{\"text\":\"");
                         json_esc(&run.text, out);
-                        close_run(run.fg, run.bg, run.flags, run.width, run.link.as_deref(), run.ul, run.ulc, out);
+                        close_run(run.fg, run.bg, run.flags, run.width, run.link.as_deref(), run.ul, run.ulc, run.ol, out);
                     }
                     out.push_str("]}");
                 }
                 out.push_str("]");
+
+                // ── images (viewport-culled sixel descriptors) ──────
+                out.push_str(",\"images\":[");
+                for (ii, img) in snap.images.iter().enumerate() {
+                    if ii > 0 { out.push(','); }
+                    let _ = std::fmt::Write::write_fmt(out, format_args!(
+                        "{{\"id\":{},\"row\":{},\"col\":{},\"pw\":{},\"ph\":{},\"cw\":{},\"ch\":{}",
+                        img.id, img.row, img.col, img.pw, img.ph, img.cw, img.ch,
+                    ));
+                    if !img.erased.is_empty() {
+                        out.push_str(",\"erased\":[");
+                        for (ri, r) in img.erased.iter().enumerate() {
+                            if ri > 0 { out.push(','); }
+                            let _ = std::fmt::Write::write_fmt(out, format_args!("[{},{},{}]", r[0], r[1], r[2]));
+                        }
+                        out.push(']');
+                    }
+                    if !img.hid.is_empty() {
+                        out.push_str(",\"hid\":[");
+                        for (hi, h) in img.hid.iter().enumerate() {
+                            if hi > 0 { out.push(','); }
+                            let _ = std::fmt::Write::write_fmt(out, format_args!("{h}"));
+                        }
+                        out.push(']');
+                    }
+                    out.push('}');
+                }
+                out.push(']');
+
                 // Append pane title if set
                 if !p.title.is_empty() {
                     out.push_str(",\"title\":\"");
                     json_esc(&p.title, out);
                     out.push('"');
+                }
+                // Search match and mark highlights, only on the focused copy
+                // mode pane and only when there are any (#694).
+                if is_active && in_copy && !hl.is_empty() {
+                    out.push_str(",\"copy_hl\":[");
+                    for (i, h) in hl.iter().enumerate() {
+                        if i > 0 { out.push(','); }
+                        let _ = std::fmt::Write::write_fmt(out, format_args!("[{},{},{},{}]", h[0], h[1], h[2], h[3]));
+                    }
+                    out.push(']');
                 }
                 out.push('}');
             }
@@ -1256,27 +1415,97 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
     let mut out = String::with_capacity(32768);
     write_node(
         &mut win.root, &mut path, &active_path,
-        in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, &mut out,
+        in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, emacs, &hl, &mut out,
     );
     Ok(out)
 }
 
+/// tmux `args_string_percentage(value, 0, maxval, curval)`: `N%` is that
+/// share of `curval` (truncated), a plain number must be in 0..=maxval.
+/// None is tmux's `cause` (not a number, or out of range).
+pub fn layout_string_percentage(value: &str, maxval: u16, curval: u16) -> Option<u16> {
+    let v = value.trim();
+    if let Some(pct) = v.strip_suffix('%') {
+        let p: u32 = pct.trim().parse().ok()?;
+        if p > 100 { return None; }
+        return Some((curval as u32 * p / 100) as u16);
+    }
+    let n: u32 = v.parse().ok()?;
+    if n > maxval as u32 { return None; }
+    Some(n as u16)
+}
+
+/// tmux layout_set_tiled's grid: rows and columns grow alternately, rows
+/// first, until there is a cell for every pane.
+pub fn layout_tiled_grid(n: usize) -> (usize, usize) {
+    let (mut rows, mut cols) = (1usize, 1usize);
+    while rows * cols < n {
+        rows += 1;
+        if rows * cols < n { cols += 1; }
+    }
+    (rows, cols)
+}
+
+/// tmux `layout_spread_cell`: `n` cells sharing `size` cells less the
+/// borders, each `(size - (n - 1)) / n`, the last one taking what is left.
+/// None when there is not a cell each (tmux leaves the layout alone then).
+pub fn layout_spread_sizes(size: u16, n: usize) -> Option<Vec<u16>> {
+    if n == 0 { return Some(vec![]); }
+    let n16 = n as u16;
+    if size < n16.saturating_sub(1) { return None; }
+    let each = (size - (n16 - 1)) / n16;
+    if each == 0 { return None; }
+    let mut v = vec![each; n];
+    v[n - 1] = size.saturating_sub((each + 1) * (n16 - 1));
+    Some(v)
+}
+
+/// tmux `layout_set_main_v` / `layout_set_main_h` size arithmetic along the
+/// main axis: `total` is the window's width (height), `main_opt` the
+/// main-pane-width (height) option string, `other_opt` other-pane-width
+/// (height), `min` the narrowest cell. Returns (main, other).
+pub fn layout_main_sizes(total: u16, main_opt: &str, other_opt: &str, default_main: u16, min: u16) -> (u16, u16) {
+    // Take off one cell for the border.
+    let sx = total.saturating_sub(1);
+    let mut mainw = layout_string_percentage(main_opt, sx, sx).unwrap_or(default_main);
+    let otherw;
+    if mainw + min >= sx {
+        mainw = if sx <= min + min { min } else { sx - min };
+        otherw = min;
+    } else {
+        match layout_string_percentage(other_opt, sx, sx) {
+            None | Some(0) => { otherw = sx - mainw; }
+            Some(o) if o > sx || sx - o < mainw => { otherw = sx - mainw; }
+            Some(o) => { otherw = o; mainw = sx - o; }
+        }
+    }
+    (mainw, otherw)
+}
+
 /// Apply a named layout to the current window.
-/// Collects ALL leaf panes and rebuilds the tree structure from scratch.
+/// Collects ALL leaf panes and rebuilds the tree structure from scratch, in
+/// cells, the way tmux's layout-set.c does it, and leaves the active pane
+/// where it was: tmux's layout_set never touches `w->active`.
 pub fn apply_layout(app: &mut AppState, layout: &str) {
     // #648: main-pane-width / main-pane-height are WINDOW options, so the
     // layout this window gets comes from this window's own entries with the
     // server wide values as the parent. Resolved before the mutable borrow.
     let window_index = app.active_idx;
-    let window_main_size = |name: &str, global: u16| -> u16 {
+    let window_opt = |name: &str, global: &str| -> String {
         crate::server::options::window_local_option(app, window_index, name)
-            .and_then(crate::server::options::parse_main_pane_size)
-            .unwrap_or(global)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| global.to_string())
     };
-    let main_pane_height = window_main_size("main-pane-height", app.main_pane_height);
-    let main_pane_width = window_main_size("main-pane-width", app.main_pane_width);
+    let main_pane_height = window_opt("main-pane-height", &app.main_pane_height);
+    let main_pane_width = window_opt("main-pane-width", &app.main_pane_width);
+    let other_pane_height = window_opt("other-pane-height", app.user_options.get("other-pane-height").map(String::as_str).unwrap_or("0"));
+    let other_pane_width = window_opt("other-pane-width", app.user_options.get("other-pane-width").map(String::as_str).unwrap_or("0"));
+    let fallback_area = app.last_window_area;
     let win = &mut app.windows[app.active_idx];
-    
+    let area = if win.area.width > 0 && win.area.height > 0 { win.area } else { fallback_area };
+    let (w, h) = (if area.width > 0 { area.width } else { 120 }, if area.height > 0 { area.height } else { 30 });
+    let active_id = crate::tree::get_active_pane_id(&win.root, &win.active_path);
+
     // Collect all leaf panes from the current tree
     let old_root = std::mem::replace(&mut win.root, Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] });
     let mut leaves = crate::tree::collect_leaves(old_root);
@@ -1289,7 +1518,7 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
         return;
     }
 
-    // Helper: compute equal sizes summing to 100
+    // Equal weights, for when there is not a cell for every pane.
     fn equal_sizes(n: usize) -> Vec<u16> {
         if n == 0 { return vec![]; }
         let base = 100 / n as u16;
@@ -1298,85 +1527,83 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
         if let Some(last) = sizes.last_mut() { *last += rem; }
         sizes
     }
+    let spread = |size: u16, n: usize| layout_spread_sizes(size, n).unwrap_or_else(|| equal_sizes(n));
+    let min_cols = crate::pane::MIN_PTY_COLS;
 
-    // Determine main-pane percentage
-    let main_h_pct = if main_pane_height > 0 { main_pane_height.min(95) } else { 60 };
-    let main_v_pct = if main_pane_width > 0 { main_pane_width.min(95) } else { 60 };
+    // tmux layout_set_select records the layout for next/previous-layout.
+    let lname = layout.to_lowercase();
+    let canonical = match lname.as_str() {
+        "even-h" => "even-horizontal", "even-v" => "even-vertical",
+        "main-h" => "main-horizontal", "main-v" => "main-vertical", other => other,
+    };
+    if let Some(i) = LAYOUT_NAMES.iter().position(|n| *n == canonical) { win.layout_index = i + 1; }
 
-    match layout.to_lowercase().as_str() {
+    match lname.as_str() {
         "even-horizontal" | "even-h" => {
-            // Single horizontal split with N equal children
-            let sizes = equal_sizes(pane_count);
+            let sizes = spread(w, pane_count);
             win.root = Node::Split { kind: LayoutKind::Horizontal, sizes, children: leaves };
         }
         "even-vertical" | "even-v" => {
-            // Single vertical split with N equal children
-            let sizes = equal_sizes(pane_count);
+            let sizes = spread(h, pane_count);
             win.root = Node::Split { kind: LayoutKind::Vertical, sizes, children: leaves };
         }
         "main-horizontal" | "main-h" => {
-            // Vertical split: top pane (main) + bottom horizontal split of remaining
+            // Top pane (main), the rest spread along the bottom row
+            // (layout_set_main_h: main-pane-height, default 24).
+            let (mainh, otherh) = layout_main_sizes(h, &main_pane_height, &other_pane_height, 24, 1);
             let main_pane = leaves.remove(0);
-            if leaves.len() == 1 {
-                let other = leaves.remove(0);
-                win.root = Node::Split {
-                    kind: LayoutKind::Vertical,
-                    sizes: vec![main_h_pct, 100 - main_h_pct],
-                    children: vec![main_pane, other],
-                };
-            } else {
-                let bottom_sizes = equal_sizes(leaves.len());
-                let bottom = Node::Split { kind: LayoutKind::Horizontal, sizes: bottom_sizes, children: leaves };
-                win.root = Node::Split {
-                    kind: LayoutKind::Vertical,
-                    sizes: vec![main_h_pct, 100 - main_h_pct],
-                    children: vec![main_pane, bottom],
-                };
-            }
+            let rest = if leaves.len() == 1 { leaves.remove(0) } else {
+                let n = leaves.len();
+                Node::Split { kind: LayoutKind::Horizontal, sizes: spread(w, n), children: leaves }
+            };
+            win.root = Node::Split { kind: LayoutKind::Vertical, sizes: vec![mainh, otherh], children: vec![main_pane, rest] };
         }
         "main-vertical" | "main-v" => {
-            // Horizontal split: left pane (main) + right vertical split of remaining
+            // Left pane (main), the rest spread down the right column
+            // (layout_set_main_v: main-pane-width, default 80).
+            let (mainw, otherw) = layout_main_sizes(w, &main_pane_width, &other_pane_width, 80, min_cols);
             let main_pane = leaves.remove(0);
-            if leaves.len() == 1 {
-                let other = leaves.remove(0);
-                win.root = Node::Split {
-                    kind: LayoutKind::Horizontal,
-                    sizes: vec![main_v_pct, 100 - main_v_pct],
-                    children: vec![main_pane, other],
-                };
-            } else {
-                let right_sizes = equal_sizes(leaves.len());
-                let right = Node::Split { kind: LayoutKind::Vertical, sizes: right_sizes, children: leaves };
-                win.root = Node::Split {
-                    kind: LayoutKind::Horizontal,
-                    sizes: vec![main_v_pct, 100 - main_v_pct],
-                    children: vec![main_pane, right],
-                };
-            }
+            let rest = if leaves.len() == 1 { leaves.remove(0) } else {
+                let n = leaves.len();
+                Node::Split { kind: LayoutKind::Vertical, sizes: spread(h, n), children: leaves }
+            };
+            win.root = Node::Split { kind: LayoutKind::Horizontal, sizes: vec![mainw, otherw], children: vec![main_pane, rest] };
         }
         "tiled" => {
-            // Balanced binary tree of splits
-            fn build_tiled(mut panes: Vec<Node>) -> Node {
-                if panes.len() == 1 { return panes.remove(0); }
-                if panes.len() == 2 {
-                    return Node::Split {
-                        kind: LayoutKind::Horizontal,
-                        sizes: vec![50, 50],
-                        children: panes,
-                    };
+            // tmux layout_set_tiled: a grid of rows of columns, filled row
+            // by row. A row with one pane left is that pane at full width;
+            // the last column of each row and the last row take the cells
+            // the even division left over. (It was a balanced binary tree,
+            // which put a three pane window's lone pane on TOP.)
+            let (rows, cols) = layout_tiled_grid(pane_count);
+            let width = ((w.saturating_sub(cols as u16 - 1)) / cols as u16).max(1);
+            let height = ((h.saturating_sub(rows as u16 - 1)) / rows as u16).max(1);
+            let mut it = leaves.into_iter();
+            let mut row_nodes: Vec<Node> = Vec::new();
+            let mut row_sizes: Vec<u16> = Vec::new();
+            let mut left = pane_count;
+            for _ in 0..rows {
+                if left == 0 { break; }
+                if left == 1 || cols == 1 {
+                    row_nodes.push(it.next().unwrap());
+                    left -= 1;
+                } else {
+                    let take = left.min(cols);
+                    let mut cells: Vec<Node> = Vec::with_capacity(take);
+                    for _ in 0..take { cells.push(it.next().unwrap()); }
+                    left -= take;
+                    let mut sizes = vec![width; take];
+                    let used = (take as u16) * (width + 1) - 1;
+                    if w > used { *sizes.last_mut().unwrap() += w - used; }
+                    row_nodes.push(Node::Split { kind: LayoutKind::Horizontal, sizes, children: cells });
                 }
-                let mid = panes.len() / 2;
-                let right_panes = panes.split_off(mid);
-                let left = build_tiled(panes);
-                let right = build_tiled(right_panes);
-                // Alternate between vertical and horizontal at each level
-                Node::Split {
-                    kind: LayoutKind::Vertical,
-                    sizes: vec![50, 50],
-                    children: vec![left, right],
-                }
+                row_sizes.push(height);
             }
-            win.root = build_tiled(leaves);
+            let n_rows = row_sizes.len() as u16;
+            let used = n_rows * height + n_rows.saturating_sub(1);
+            if h > used { *row_sizes.last_mut().unwrap() += h - used; }
+            win.root = if row_nodes.len() == 1 { row_nodes.pop().unwrap() }
+                else { Node::Split { kind: LayoutKind::Vertical, sizes: row_sizes, children: row_nodes } };
         }
         _ => {
             // Unknown layout name — try to parse as tmux layout string
@@ -1390,27 +1617,39 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
             }
         }
     }
-    // Reset active_path to first leaf
-    win.active_path = crate::tree::first_leaf_path(&win.root);
+    // The active pane stays the active pane (tmux layout_set leaves
+    // w->active alone). This used to jump to the first pane on every
+    // select-layout, so the next split or key went to pane 0.
+    win.active_path = active_id
+        .and_then(|id| crate::tree::find_path_by_id(&win.root, id))
+        .unwrap_or_else(|| crate::tree::first_leaf_path(&win.root));
 }
 
 const LAYOUT_NAMES: [&str; 5] = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"];
 
-/// Cycle through available layouts (forward)
+/// Cycle through available layouts (forward): tmux layout_set_next.
+///
+/// `Window::layout_index` is the last named layout applied PLUS ONE, 0 for
+/// none yet (tmux `w->lastlayout == -1`), so the first next-layout is
+/// even-horizontal and the first previous-layout is tiled, as in tmux. It
+/// used to start on even-horizontal's slot, so the first next-layout went
+/// to even-vertical.
 pub fn cycle_layout(app: &mut AppState) {
     let win = &mut app.windows[app.active_idx];
     if matches!(win.root, Node::Leaf(_)) { return; }
-    let next_idx = (win.layout_index + 1) % LAYOUT_NAMES.len();
-    win.layout_index = next_idx;
+    let n = LAYOUT_NAMES.len();
+    let next_idx = if win.layout_index == 0 { 0 } else { win.layout_index % n };
+    win.layout_index = next_idx + 1;
     apply_layout(app, LAYOUT_NAMES[next_idx]);
 }
 
-/// Cycle through available layouts (reverse)
+/// Cycle through available layouts (reverse): tmux layout_set_previous.
 pub fn cycle_layout_reverse(app: &mut AppState) {
     let win = &mut app.windows[app.active_idx];
     if matches!(win.root, Node::Leaf(_)) { return; }
-    let prev_idx = (win.layout_index + LAYOUT_NAMES.len() - 1) % LAYOUT_NAMES.len();
-    win.layout_index = prev_idx;
+    let n = LAYOUT_NAMES.len();
+    let prev_idx = if win.layout_index == 0 { n - 1 } else { (win.layout_index - 1 + n - 1) % n };
+    win.layout_index = prev_idx + 1;
     apply_layout(app, LAYOUT_NAMES[prev_idx]);
 }
 
@@ -1479,6 +1718,24 @@ pub fn parse_tmux_layout_string(layout_str: &str, panes: &mut Vec<Node>) -> Opti
     layout_node_to_node(&layout, panes)
 }
 
+/// The split weights for a parsed split's children: each child's cell size
+/// along the split axis.  `split_with_gaps` hands out the parent's cells less
+/// the borders in proportion to the weights, and the children of a tmux
+/// layout cell add up to exactly that, so the cells come back as written
+/// (tmux layout_parse applies them as is).  Rounding them to percentages
+/// moved the split by a cell (#827).
+pub fn layout_split_weights(kind: LayoutKind, children: &[LayoutNode]) -> Vec<u16> {
+    let dims: Vec<u16> = children.iter().map(|c| match kind {
+        LayoutKind::Horizontal => c.width(),
+        LayoutKind::Vertical => c.height(),
+    }).collect();
+    if dims.iter().all(|&d| d == 0) {
+        let n = children.len().max(1) as u16;
+        return vec![100 / n; children.len()];
+    }
+    dims
+}
+
 /// Convert a LayoutNode descriptor tree into a Node tree,
 /// consuming panes from the vec in left-to-right leaf order.
 fn layout_node_to_node(layout: &LayoutNode, panes: &mut Vec<Node>) -> Option<Node> {
@@ -1488,25 +1745,7 @@ fn layout_node_to_node(layout: &LayoutNode, panes: &mut Vec<Node>) -> Option<Nod
             Some(panes.remove(0))
         }
         LayoutNode::Split { kind, children, .. } => {
-            let total_size: u32 = match kind {
-                LayoutKind::Horizontal => children.iter().map(|c| c.width() as u32).sum(),
-                LayoutKind::Vertical => children.iter().map(|c| c.height() as u32).sum(),
-            };
-            let sizes: Vec<u16> = if total_size == 0 {
-                let n = children.len().max(1) as u16;
-                vec![100 / n; children.len()]
-            } else {
-                let mut szs: Vec<u16> = children.iter().map(|c| {
-                    let dim = match kind {
-                        LayoutKind::Horizontal => c.width() as u32,
-                        LayoutKind::Vertical => c.height() as u32,
-                    };
-                    (dim * 100 / total_size) as u16
-                }).collect();
-                let sum: u16 = szs.iter().sum();
-                if sum < 100 { if let Some(last) = szs.last_mut() { *last += 100 - sum; } }
-                szs
-            };
+            let sizes = layout_split_weights(*kind, children);
             let mut nodes = Vec::with_capacity(children.len());
             for child in children {
                 nodes.push(layout_node_to_node(child, panes)?);
@@ -1599,6 +1838,10 @@ fn parse_layout_children(s: &str, closing: char) -> Option<(Vec<LayoutNode>, usi
 #[cfg(test)]
 #[path = "../tests-rs/test_layout.rs"]
 mod test_layout;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_layout_set_tmux.rs"]
+mod test_layout_set_tmux;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue361_serialize_hyperlink.rs"]

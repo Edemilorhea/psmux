@@ -21,7 +21,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 
 **`-t` is global at the CLI.** psmux scans the whole command line for `-t <target>` before the command name is even dispatched, so `psmux -t work:1 kill-pane` and `psmux kill-pane -t work:1` both work even for commands whose own parser ignores `-t`.
 
-**Combined short flags** are expanded for `new-session` (`-As main` is `-A -s main`), for `set-option` and `show-options` (`-ga`, `-gu`, `-gq`), for `set-hook` (`-ga`, `-ug`) and for the config file forms of `if-shell` (`-bF`, `-Fb`). Elsewhere flags must be given separately.
+**Combined short flags** are expanded for `new-session` (`-As main` is `-A -s main`), for `set-option` and `show-options` (`-ga`, `-gu`, `-gq`), for `set-hook` (`-ga`, `-ug`), for `set-buffer` (`-ab NAME`, `-bNAME`, `-nNEW`), for `choose-tree` (`-Zs`) and for the config file forms of `if-shell` (`-bF`, `-Fb`). Elsewhere flags must be given separately.
 
 ## Complete command table
 
@@ -33,9 +33,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `capture-pane` | `capturep` | `eJpb:E:S:t:` | CLI, SRV, CFG, CTL |
 | `choose-buffer` | `chooseb` | none | CLI, SRV, CFG |
 | `choose-client` | *(none)* | none | CLI, SRV, CFG |
-| `choose-session` | *(none)* | none | CLI, SRV, CFG |
-| `choose-tree` | *(none)* | none | CLI, SRV, CFG |
-| `choose-window` | *(none)* | none | CLI, SRV, CFG |
+| `choose-tree` | *(none)* | `sw` | CLI, SRV, CFG |
 | `clear-history` | `clearhist` | `Ht:` | CLI, SRV, CFG |
 | `clear-prompt-history` | `clearphist` | none | SRV |
 | `clock-mode` | *(none)* | none | CLI, SRV, CFG |
@@ -48,14 +46,14 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `display-menu` | `menu` | `T:x:y:` | CLI, SRV, CFG |
 | `display-message` | `display` | `pFd:I:t:` | CLI, SRV, CFG, CTL |
 | `display-panes` | `displayp` | none | CLI, SRV, CFG |
-| `display-popup` | `popup` | `EKc:d:h:w:` | CLI, SRV, CFG |
+| `display-popup` | `popup` | `BCEKNkb:c:d:e:h:s:S:t:T:w:x:y:` | CLI, SRV, CFG |
 | `dump-layout` | *(none)* | none | SRV |
 | `dump-state` | `dump` | none | CLI, SRV, CTL |
 | `find-window` | `findw` | none that take effect | CLI, SRV, CFG |
 | `has-session` | `has` | `t:` | CLI, SRV, CFG, CTL |
 | `if-shell` | `if` | `bFt:` | CLI, SRV, CFG |
 | `join-pane` | `joinp` | `dhvs:t:` | CLI, SRV, CFG |
-| `kill-pane` | `killp` | `t:` | CLI, SRV, CFG, CTL |
+| `kill-pane` | `killp` | `af:t:` | CLI, SRV, CFG, CTL |
 | `kill-server` | *(none)* | `a` (psmux extension) | CLI, SRV, CFG, CTL |
 | `kill-session` | `kill-ses` | `t:` | CLI, SRV, CFG |
 | `kill-window` | `killw` | `at:` | CLI, SRV, CFG, CTL |
@@ -94,7 +92,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `respawn-window` | `respawnw` | `kc:e:t:` plus a command | CLI, SRV, CFG |
 | `rotate-window` | `rotatew` | `UDt:` | CLI, SRV, CFG, CTL |
 | `run-command` | `runcmd` | none, takes the command line as positional arguments | SRV, CTL |
-| `run-shell` | `run` | `b` | CLI, SRV, CFG |
+| `run-shell` | `run` | `bd:` | CLI, SRV, CFG |
 | `save-buffer` | `saveb` | `ab:` | CLI, SRV, CFG |
 | `select-layout` | `selectl` | `npoEt:` plus a positional layout name | CLI, SRV, CFG, CTL |
 | `select-pane` | `selectp` | `UDLRlZmMedP:T:t:` | CLI, SRV, CFG, CTL |
@@ -103,8 +101,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `send-paste` | *(none)* | `t:` plus one base64 positional payload | CLI, SRV |
 | `send-prefix` | *(none)* | none | CLI, SRV, CFG |
 | `send-text` | *(none)* | none, takes the text as positional arguments | SRV |
-| `server-info` | `info` | none | CLI, SRV, CFG, CTL |
-| `set-buffer` | `setb` | `wb:` | CLI, SRV, CFG |
+| `set-buffer` | `setb` | `ab:t:n:w` | CLI, SRV, CFG, CTL |
 | `set-environment` | `setenv` | `grhut:` | CLI, SRV, CFG, CTL |
 | `set-hook` | *(none)* | `gua` | CLI, SRV, CFG, CTL |
 | `set-option` | `set` | `guaqopswUt:` plus `--` | CLI, SRV, CFG, CTL |
@@ -113,12 +110,12 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `show-buffer` | `showb` | `b:` | CLI, SRV, CFG, CTL |
 | `show-environment` | `showenv` | `gsht:` | CLI, SRV, CFG, CTL |
 | `show-hooks` | *(none)* | `g` | CLI, SRV, CFG, CTL |
-| `show-messages` | `showmsgs` | none | CLI, SRV, CFG |
+| `show-messages` | `showmsgs` | none | CLI, SRV, CFG, CTL |
 | `show-options` | `show`, `show-option` | `Agpqsvwt:` plus `--` | CLI, SRV, CFG, CTL |
 | `show-prompt-history` | `showphist` | none | SRV |
 | `show-window-options` | `showw`, `show-window-option` | `Agpqsvwt:` plus `--` | CLI, SRV, CFG, CTL |
-| `source-file` | `source` | `qnv` | CLI, SRV, CFG, CTL |
-| `split-window` | `splitw`, `split-pane`, `splitp` | `hvdPZc:e:F:l:p:T:t:` | CLI, SRV, CFG, CTL |
+| `source-file` | `source` | `t:Fnqv` | CLI, SRV, CFG, CTL |
+| `split-window` | `splitw` | `hvdPZc:e:F:l:p:T:t:` | CLI, SRV, CFG, CTL |
 | `start-server` | `start`, `warmup` | none | CLI, SRV, CFG |
 | `suspend-client` | `suspendc` | none | CLI, SRV, CFG |
 | `swap-pane` | `swapp` | `UDds:t:` | CLI, SRV, CFG, CTL |
@@ -138,7 +135,7 @@ The server also matches a set of internal wire commands that the client sends on
 
 Five mouse wire commands are an exception and are genuinely usable for scripting: `mouse-down`, `mouse-drag`, `mouse-up`, `mouse-down-right` and `mouse-up-right` are accepted at the CLI as well as on the socket.
 
-`select-window-index` appears in the default prefix bindings but is a client side pseudo command. `psmux select-window-index` fails with "unknown command" and it cannot be used from a config line, a hook or `run-shell`.
+`select-window-index` is a client side pseudo command. The default `Prefix + '` binding was this name before #821 and is tmux's `command-prompt` now; a key bound to the old name opens the same prompt. `psmux select-window-index` fails with "unknown command" and it cannot be used from a config line, a hook or `run-shell`.
 
 ## Flag details by command
 
@@ -194,10 +191,8 @@ Five mouse wire commands are an exception and are genuinely usable for scripting
 - See [compatibility.md](compatibility.md#kill-server-with-multiple-sockets).
 
 **start-server** (`start`, `warmup`)
-- No flags. Pre-spawns a warm server so the next `new-session` is instant.
-
-**server-info** (`info`)
-- No flags.
+- No flags. Starts the namespace's server (a warm standby, so the next `new-session` is also instant).
+- Commands queued after it (`start-server ; set-option -g exit-empty off`) run against that server, in order, stopping at the first error, as in tmux. With `exit-empty off` the empty server answers untargeted commands (`display-message -p '#{pid}'`, `show-options`, `list-sessions`) before any session exists, and the next `new-session` lands in it (issue #734).
 
 **list-clients** (`lsc`)
 - Value: `-F` (format), honored on the server and control mode layers. The CLI front end forwards a bare `list-clients`, so `psmux list-clients -F ...` silently drops the format.
@@ -287,7 +282,7 @@ Five mouse wire commands are an exception and are genuinely usable for scripting
 
 ### Pane commands
 
-**split-window** (`splitw`, `split-pane`, `splitp`)
+**split-window** (`splitw`; `split-pane` and `splitp` are default command aliases)
 - Boolean: `-h` (horizontal), `-v` (vertical), `-d` (do not switch), `-P` (print the new pane info)
 - Boolean, since PR #572: `-Z` (zoom the new pane once the split is made)
 - Value: `-p` (percentage size), `-l` (size in cells or a percentage), `-c` (start directory), `-T` (pane title), `-F` (format), `-e` (environment `KEY=VALUE`), `-t` (target, value consumed)
@@ -300,20 +295,23 @@ A psmux extension that creates a pane floating above the tiled layout.
 - Value: `-B` (border style), `-T` (title), `-c` (start directory), `-x` (width), `-y` (height), `-X` (column position), `-Y` (row position)
 
 **select-pane** (`selectp`)
-- Boolean: `-U`, `-D`, `-L`, `-R` (directional), `-l` (last pane), `-Z` (keep the zoom while navigating), `-m` (mark), `-M` (unmark), `-e` (enable input), `-d` (disable input)
+- Boolean: `-U`, `-D`, `-L`, `-R` (directional), `-l` (last pane), `-Z` (keep the zoom while navigating), `-m` (mark), `-M` (unmark), `-e` (enable input), `-d` (disable input; see below)
 - Value: `-T` (set and lock the pane title), `-P` (pane style), `-t` (target pane)
 - `-T` and `-P` without a direction flag are attribute only (#592): `select-pane -t %7 -T logs` titles pane `%7` and leaves the active window and pane exactly where they were, as tmux does. Combine with `-U`/`-D`/`-L`/`-R`/`-l` if you also want to move.
 - `-t` also accepts positional targets: `{top}`, `{bottom}`, `{left}`, `{right}`, `{top-left}`, `{top-right}`, `{bottom-left}`, `{bottom-right}`
 - A `-t` naming a pane in ANOTHER window sets that window's active pane and leaves the session's current window alone, which is what tmux does: cmd-select-pane.c:274 calls `window_set_active_pane` on the target window and the file never calls `session_select`. Before #693 psmux switched to the target window as a side effect, so `select-pane -t sess:1.0` moved the user off their window. Use `select-window` to change windows. A bare `%id` in another window follows the same rule.
 - `-l` (and `last-pane`) takes the window's last pane, falls back to the sibling when the window has exactly two panes and neither was ever visited, and otherwise fails with `no last pane` at exit 1, which is cmd-select-pane.c:165-177. Before #693 it exited 0 in silence for both of the last two.
+- `-d` disables and `-e` re-enables input to the target pane (tmux's `PANE_INPUTOFF`), and `#{pane_input_off}` reports it. Neither selects the pane: `select-pane -d -t %7` leaves the active window and pane, zoom, the last pane and `after-select-pane` alone, as in tmux. While input is off, nothing reaches the pane's program: keys typed by attached clients, every `send-keys` form (named keys, `-l`, `-H`), `send-prefix`, `paste-buffer` (which still deletes the buffer with `-d`, and is not an error) and mouse events forwarded to the program are dropped, and `synchronize-panes` leaves the pane out (a key typed INTO an input-off pane reaches none of its synchronized siblings either, as in tmux's `window_pane_key`). Copy mode and its prompts, `send-keys -X`, and psmux's own replies to the program's terminal queries still work. The flag belongs to the pane and survives `respawn-pane`. `-e` wins when both are given; with `-l` they apply to the last pane. Combined with a direction (`-U`/`-D`/`-L`/`-R`) or a relative `:.+`/`:.-` target, psmux still navigates and ignores `-e`/`-d`, where tmux would toggle the neighbour without selecting it. Flags cluster as in tmux (`select-pane -dt %7`), and a `source-file` line runs the toggle. Before this, `-d`/`-e` were parsed and ignored, and their `-t` selected the pane.
 - Not accepted: `-g`
 
 **last-pane** (`lastp`)
-- No flags. Same operation, and the same `no last pane` at exit 1, as `select-pane -l`.
+- Same operation, and the same `no last pane` at exit 1, as `select-pane -l`.
+- `-d` / `-e` disable and enable the last pane's input without selecting it, as `select-pane -l -d` / `-e` (tmux runs last-pane through the same code); `-e` wins when both are given, and `-t` names the window. Before this, both flags were dropped and `last-pane -d` selected the last pane.
 
 **kill-pane** (`killp`)
+- Boolean: `-a` keeps the target pane and kills every other pane of its window (cmd-kill-pane.c:72-93). The window is unzoomed first, a one-pane window is left alone, and with no `-t` the target is the current pane. Floating panes count as panes of the window: a tiled target closes all of them, and a floating target closes the other floats but leaves the tiled panes, since the tiled layout cannot be emptied. Clusters such as `-at %4` are split. Before #964, `-a` was ignored and the target itself was killed.
+- Value: `-f <filter>` with `-a`: only the other panes the format expands true for are killed (cmd-kill-pane.c:96-115); without `-a` it is the error `-f only valid with -a` and nothing is killed (cmd-kill-pane.c:56). Before this, `-f` was dropped: `-a -f` killed every other pane and a bare `-f` killed the current pane.
 - Value: `-t` (target pane, via the global `-t` handler)
-- Not accepted: `-a`
 
 **resize-pane** (`resizep`)
 - Boolean: `-U`, `-D`, `-L`, `-R` (directional), `-Z` (toggle zoom)
@@ -412,9 +410,9 @@ A psmux extension that creates a pane floating above the tiled layout.
 - When the buffer stack is empty, psmux falls back to the Windows clipboard.
 
 **set-buffer** (`setb`)
-- Boolean: `-w` (also write to the Windows clipboard)
-- Value: `-b` (buffer name)
-- Not accepted: `-a`, `-n`, `-t`
+- Boolean: `-a` (append to the `-b` buffer), `-w` (also write to the Windows clipboard)
+- Value: `-b` (buffer name), `-n` (rename the `-b` buffer, or the newest automatic buffer, to this name; any data is not used), `-t` (target client. tmux uses it only with `-w`. psmux keeps buffers per session, so on the CLI a `-t` that names a session picks that session's buffers, and any other value is ignored. Inside a server (the command prompt, a key binding, `if-shell`, a hook, control mode) a `-t` that names another session is refused with `set-buffer: NAME is another session`, because that server cannot reach the other session's buffers)
+- With no data the command fails with `no data specified`. Empty data changes nothing.
 
 **delete-buffer** (`deleteb`) and **show-buffer** (`showb`)
 - Value: `-b` (buffer name)
@@ -477,7 +475,7 @@ A psmux extension that creates a pane floating above the tiled layout.
 - Value: `-t` (target, value consumed)
 - Flags parse only **before** the option name, as tmux's getopt does (#583). Once the option name has been seen, everything that follows is the value, dashes included: `set @k -u` stores the literal string `-u`, where it used to consume `-u` as the unset flag and delete `@k` at exit 0. `--` ends option parsing outright, so `set -- @k -g` also stores `-g`.
 - Flags are also matched inside combined tokens such as `-ga`, `-gu` and `-gq`.
-- `-u` **restores the option's table default** on every route, and it clears the record that the user ever set it, so a following `-o` sees an unset option and applies (#619). `set -g escape-time 5` then `set -gu escape-time` reads 500 again, and `set -gu status-left` reads `[#S] `. All three unset routes (config file, server request loop, plugin drain loop) share one restore driven by the option catalog, which `tests-rs/test_option_default_parity.rs` pins to a freshly started server. Before that the server carried a hand written table of about thirty options and silently did nothing for the rest (`set -su default-terminal` left `screen-256color` in place), while the config-file parser wrote an empty value instead of the default, so the CLI and a `.tmux.conf` disagreed about what an unset means. Measured on the pre-fix build, 37 of 42 probed options did not come back to the value a fresh server reports.
+- `-u` **restores the option's table default** on every route, and it clears the record that the user ever set it, so a following `-o` sees an unset option and applies (#619). `set -g escape-time 5` then `set -gu escape-time` reads 10 again, and `set -gu status-left` reads `[#S] `. All three unset routes (config file, server request loop, plugin drain loop) share one restore driven by the option catalog, which `tests-rs/test_option_default_parity.rs` pins to a freshly started server. Before that the server carried a hand written table of about thirty options and silently did nothing for the rest (`set -su default-terminal` left `screen-256color` in place), while the config-file parser wrote an empty value instead of the default, so the CLI and a `.tmux.conf` disagreed about what an unset means. Measured on the pre-fix build, 37 of 42 probed options did not come back to the value a fresh server reports.
 - On a `@name` option `-u` removes the key outright rather than restoring anything, which is what tmux does: a user option carries no table entry, so `options_remove_or_default` takes its `options_remove` branch.
 - `-u` and `-o` in the same command is an unset, never a set: tmux skips the `-o` guard whenever `-u` is present, so `set -guo status-left NEVER` unsets `status-left` and stores nothing.
 - `-o` on an option that **is** set fails: `already set: <name>` on stderr at exit 1, matching tmux's `cmdq_error` (#619). `-q` restores tmux's silent exit 0. The value is left untouched either way. Through a config file the refusal is recorded in `~/.psmux/config-warnings.log` as `<file>:<line>: already set: <name>`, the same shape as `unknown option`, and the in-TUI command prompt shows it as a status message. Before this, every route swallowed the refusal at exit 0 with empty output, so a caller seeding a default could not tell "I set it" from "the user already had it", which is `-o`'s entire purpose.
@@ -515,8 +513,9 @@ psmux show-options -w -A -t s:one    # remain-on-exit* off
 - Value: `-t` (target session)
 
 **source-file** (`source`)
-- Boolean: `-q` (quiet), `-n` (parse only, do not execute), `-v` (verbose)
-- Not accepted: `-F`, `-t`
+- Boolean: `-F` (each path is a format), `-n` (parse only, nothing runs), `-q` (a path that does not exist is not an error), `-v` (accepted, no effect)
+- Value: `-t` (target pane)
+- One or more paths, each of which may be a glob. They are read in order.
 
 **list-commands** (`lscm`)
 - No flags.
@@ -535,8 +534,9 @@ psmux show-options -w -A -t s:one    # remain-on-exit* off
 - Menu items follow as `<label> <key> <command>` triples.
 
 **display-popup** (`popup`)
-- Boolean: `-E` (close when the command exits, which is already the default), `-K` (keep the popup open after the command exits)
-- Value: `-w` (width, cells or a percentage), `-h` (height), `-d` or `-c` (start directory)
+- Boolean: `-E` (close when the command exits, which is already the default), `-K` (keep the popup open after the command exits), `-B` (no border: the command gets the whole `-w` by `-h` area), `-C` (close the open popup)
+- Value: `-w` (width, cells or a percentage), `-h` (height), `-d` or `-c` (start directory), `-T` (frame title, expanded as a format; without it the frame has no title), `-b` (border lines, any `popup-border-lines` value), `-S` (border style, over `popup-border-style`), `-s` (content style, over `popup-style`), `-e VAR=value` (environment for the popup command)
+- Consumed and ignored: `-t`, `-x`, `-y`, `-k`, `-N`. The flags end at the first argument that is not a flag (or at `--`), so the command keeps its own flags, and one token may carry several flags (`-BE`).
 
 **confirm-before** (`confirm`)
 - Value: `-p` (prompt text)
@@ -551,11 +551,21 @@ psmux show-options -w -A -t s:one    # remain-on-exit* off
 - One token may carry several flags, as tmux writes its own `/` binding: `-kpkey` is `-k` followed by `-p key`. A flag that takes no value falls through to the next letter in the token, and the first one that does takes whatever is left of it.
 - With no `-p`, the prompt is headed with the name of the command the template will run, in brackets: `command-prompt "move-window -t '%%'"` opens a prompt headed `(move-window)`.
 
-**choose-tree**, **choose-window**, **choose-session**, **choose-client**, **choose-buffer**, **customize-mode**, **clock-mode**
-- No flags. These open client side overlays. While an overlay is open its keys are handled before any key table, so a bound key does not reach the tables until the overlay closes.
+**choose-tree** (`choose-window` and `choose-session` are default command aliases)
+- `-s` opens the session list, the chooser prefix+s opens. Without it the window tree opens, the chooser prefix+w opens, with every window collapsed. `-w` asks for that tree, and `-s` wins when both are given, as in tmux (`window-tree.c`). choose-window and choose-session are tmux's default aliases for `choose-tree -w` and `choose-tree -s`, so `choose-window -s` lists the sessions and choose-session always does.
+- One token may carry several flags: `-Zs` is `-Z -s`, as tmux's own prefix+s binding writes it. The value of `-F`, `-f`, `-K`, `-O` or `-t` is never read as a flag.
+- The choosers are drawn by the client. Run from the command prompt or a root table binding, the chooser opens on that client. Run from a hook, a menu, a copy mode binding or `psmux choose-tree` in a pane, it opens on the client the server last heard from, the one switch-client would move.
+- Accepted but ignored: `-G`, `-N`, `-r`, `-y`, `-Z`, `-F`, `-f`, `-K`, `-O`, `-t` and the template. Without `-s` or `-w`, tmux opens the tree with every window expanded to its panes; psmux opens it as `-w` does.
+- Not on the shared server's one-shot CLI, and not in control mode.
+
+**choose-client**, **choose-buffer**, **customize-mode**, **clock-mode**
+- No flags. These open client side overlays.
+
+While any of these overlays is open its keys are handled before any key table, so a bound key does not reach the tables until the overlay closes.
 
 **show-messages** (`showmsgs`)
-- No flags.
+- Prints the psmux version, the server's pid, the session, its window count, the uptime and the session's port file. tmux's default command aliases make info and server-info `show-messages -JT`; psmux keeps no message log and has no terminfo or job table to list, so every form prints this text.
+- Accepted but ignored: `-J`, `-T` and `-t`. On the CLI a `-t` that names an attached client (a tty, or `%N`) picks the session that client is on, and one that names no client is not an error, as in tmux (`CMD_CLIENT_CANFAIL`).
 
 **clear-prompt-history** (`clearphist`) and **show-prompt-history** (`showphist`)
 - No flags. Server layer only, so reach them from a key binding or a raw socket connection rather than from `psmux <command>`.
@@ -563,8 +573,10 @@ psmux show-options -w -A -t s:one    # remain-on-exit* off
 ### Shell and flow control commands
 
 **run-shell** (`run`)
-- Boolean: `-b` (background)
-- Everything else, including tokens that look like flags, is treated as part of the shell command. `-C`, `-d`, `-s`, `-c` and `-t` are **not** parsed, so passing them sends them straight to the shell.
+- Boolean: `-b` (background: start the command and do not wait for it)
+- Value: `-d` (wait this many seconds, fractions allowed, before starting the command; with no command it only waits; anything but a number is `invalid delay time`)
+- Without `-b` the command is waited for, and so are the commands after it: from the CLI, from a key binding, in a file read by `source-file`, and in the config file loaded when the server starts, where the lines after it run once it has finished.
+- The flags end at the first word that is not one of these, so a word like `-C` starts the shell command. Everything after that is the shell command. `-C`, `-s`, `-c` and `-t` are **not** parsed, so passing them sends them straight to the shell.
 
 **if-shell** (`if`)
 - Boolean: `-b` (background), `-F` (evaluate the condition as a format string instead of running a shell)
@@ -593,7 +605,7 @@ These are parsed before psmux looks at the command name.
 | `-C` | Control mode with command echo. |
 | `-CC` | Control mode without command echo. |
 | `-t <target>` | Target `session`, `session:window` or `session:window.pane` for the command that follows. |
-| `-S <path>` | Socket path, accepted and its value consumed. |
+| `-S <path>` | Selects the server for that path, and wins over `-L` as in tmux. A path inside the psmux data dir (`<dir>/<label>`, what `#{socket_path}` prints) or the `$TMUX` first field selects that label; any other path selects a private namespace keyed by a hash of the normalized absolute path, so every spelling of one path reaches one server. `#{socket_path}` and the first field of `$TMUX` in its panes report the path as given. |
 | `-h`, `--help` | Usage. |
 | `-V`, `-v`, `--version` | Version. |
 
@@ -603,4 +615,6 @@ When a command carries no `-t` at all, psmux picks the session the way tmux's `c
 
 ## User defined command aliases
 
-`set -g command-alias '<alias>=<expansion>'` defines your own command names. There is one asymmetry worth knowing: aliases resolve from key bindings and config lines, and are consulted by the config file unknown command warning, but the **CLI front end does not resolve them**. `psmux <alias>` fails with "unknown command" while the same alias in a key binding or a config line works.
+The server starts with tmux's six default aliases, which are not commands of their own: `split-pane` and `splitp` (`split-window`), `server-info` and `info` (`show-messages -JT`), `choose-window` (`choose-tree -w`) and `choose-session` (`choose-tree -s`). `show -s command-alias` lists them, and replacing the whole array or unsetting an element removes them, as in tmux; `set -su command-alias` puts them back.
+
+`set -s command-alias[N] '<alias>=<expansion>'` defines your own command names, in tmux's array form; without `[N]` the value replaces the whole array, split on `,`, and `-a` adds at the lowest free index. Aliases resolve from the CLI, key bindings, the command prompt, hooks, sourced files and control mode. The CLI front end asks the server only for a name that is not a psmux command, so an alias that shadows a real command name applies everywhere except `psmux <name>`.

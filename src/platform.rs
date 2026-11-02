@@ -282,6 +282,61 @@ pub fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+/// A SYNCHRONIZE handle on one process, so its exit can be waited on as an
+/// event instead of on a timer. Open it while the pid is known to be the
+/// process meant (a pid is only a name until a handle pins it).
+#[cfg(windows)]
+pub struct ExitWaiter(isize);
+
+#[cfg(windows)]
+impl ExitWaiter {
+    pub fn open(pid: u32) -> Option<Self> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+        }
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        // SAFETY: plain FFI call; a zero return is a failure and is not kept.
+        let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if h == 0 { None } else { Some(ExitWaiter(h)) }
+    }
+
+    /// Wait up to `ms` for the process to exit. True when it has.
+    pub fn wait(&self, ms: u32) -> bool {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+        }
+        // SAFETY: the handle is owned by self and open until Drop.
+        unsafe { WaitForSingleObject(self.0 as *mut std::ffi::c_void, ms) == 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ExitWaiter {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        // SAFETY: closes the handle this value owns, once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ExitWaiter;
+
+#[cfg(not(windows))]
+impl ExitWaiter {
+    pub fn open(_pid: u32) -> Option<Self> {
+        None
+    }
+    pub fn wait(&self, _ms: u32) -> bool {
+        false
+    }
+}
+
 #[cfg(not(windows))]
 pub fn process_is_alive(_pid: u32) -> bool {
     // Non-Windows builds do not plumb the server PID into the readiness gate;
@@ -392,23 +447,15 @@ pub fn acquire_session_mutex(_name: &str) -> Option<SessionMutex> { Some(Session
 pub fn enable_virtual_terminal_processing() {
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
-    const CP_UTF8: u32 = 65001;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
         fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
         fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
-        fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
-        fn SetConsoleCP(wCodePageID: u32) -> i32;
     }
 
     unsafe {
-        // Set console code page to UTF-8 so multi-byte Unicode characters
-        // (e.g. ▶ U+25B6, ◀ U+25C0) render correctly instead of as mojibake.
-        SetConsoleOutputCP(CP_UTF8);
-        SetConsoleCP(CP_UTF8);
-
         let handle = GetStdHandle(STD_OUTPUT_HANDLE);
         if !handle.is_null() {
             let mut mode: u32 = 0;
@@ -423,6 +470,147 @@ pub fn enable_virtual_terminal_processing() {
 pub fn enable_virtual_terminal_processing() {
     // No-op on non-Windows platforms
 }
+
+// ConPTY's compatibility HWND can have WS_VISIBLE too. Its distinct window
+// class, not desktop visibility, separates it from the classic console.
+#[cfg(any(windows, test))]
+fn classic_console_output_profile(class: &str, vt_output: bool, build: Option<u32>) -> bool {
+    class == "ConsoleWindowClass" && vt_output
+        && build.is_some_and(|build| build >= 15063) // Win10 1703 adds full RGB rendering.
+}
+
+#[cfg(windows)]
+pub(crate) fn is_classic_console_output() -> bool {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleCursorInfo, GetConsoleMode, GetConsoleWindow, GetStdHandle,
+        CONSOLE_CURSOR_INFO, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    // SAFETY: GetConsoleWindow has no arguments; its returned HWND is borrowed.
+    let window = unsafe { GetConsoleWindow() };
+    let mut class = [0u16; 64];
+    // SAFETY: class is writable for the supplied UTF-16 count. The API rejects
+    // invalid HWNDs and bounds a successful length to the supplied buffer.
+    let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    if len <= 0 { return false; }
+    // SAFETY: STD_OUTPUT_HANDLE is a valid selector; the returned handle is borrowed.
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let mut mode = 0;
+    let mut cursor = CONSOLE_CURSOR_INFO::default();
+    // GetConsoleMode also accepts input handles, whose 0x4 bit means echo.
+    // The cursor query verifies stdout is an output screen buffer instead.
+    // SAFETY: cursor is a writable, correctly laid-out output structure. The
+    // API validates the handle and does not retain the pointer after returning.
+    let vt_output = unsafe { GetConsoleCursorInfo(handle, &mut cursor) } != 0
+        // SAFETY: mode is writable for the call; the API validates the handle
+        // and does not retain the pointer after returning.
+        && unsafe { GetConsoleMode(handle, &mut mode) } != 0
+        && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0;
+    classic_console_output_profile(
+        &String::from_utf16_lossy(&class[..len as usize]), vt_output,
+        crate::ssh_input::windows_build_number(),
+    )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_classic_console_output() -> bool { false }
+
+#[cfg(test)]
+mod terminal_feature_console_tests {
+    use super::classic_console_output_profile;
+
+    #[test]
+    fn classic_console_requires_positive_supported_output_evidence() {
+        for (class, vt_output, build, expected) in [
+            ("ConsoleWindowClass", true, Some(15063), true),
+            ("ConsoleWindowClass", true, Some(22631), true),
+            ("PseudoConsoleWindow", true, Some(22631), false),
+            ("", true, Some(22631), false),
+            ("OtherWindowClass", true, Some(22631), false),
+            ("ConsoleWindowClass", false, Some(22631), false),
+            ("ConsoleWindowClass", true, None, false),
+            ("ConsoleWindowClass", true, Some(15062), false),
+        ] {
+            assert_eq!(classic_console_output_profile(class, vt_output, build), expected,
+                "{class} vt_output={vt_output} build={build:?}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct ControlConsoleReader {
+    high_surrogate: Option<u16>,
+}
+
+#[cfg(windows)]
+impl ControlConsoleReader {
+    pub(crate) fn read(&mut self, buf: &mut [u8; 4096]) -> std::io::Result<usize> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(id: u32) -> *mut std::ffi::c_void;
+            fn ReadConsoleW(
+                handle: *mut std::ffi::c_void,
+                buf: *mut u16,
+                len: u32,
+                read: *mut u32,
+                reserved: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        self.read_with(buf, |wide| {
+            let mut read = 0;
+            let ok = unsafe {
+                ReadConsoleW(
+                    GetStdHandle(-10i32 as u32),
+                    wide.as_mut_ptr(),
+                    wide.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(read as usize)
+        })
+    }
+
+    fn read_with(
+        &mut self,
+        buf: &mut [u8; 4096],
+        mut read: impl FnMut(&mut [u16]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        loop {
+            // Each UTF-16 unit needs at most three UTF-8 bytes, including replacement characters.
+            let mut wide = [0u16; 4096 / 3];
+            let offset = if let Some(high) = self.high_surrogate {
+                wide[0] = high;
+                1
+            } else {
+                0
+            };
+            let read = read(&mut wide[offset..])?;
+            let mut len = offset + read;
+            self.high_surrogate = None;
+            if read != 0 && (0xD800..=0xDBFF).contains(&wide[len - 1]) {
+                len -= 1;
+                self.high_surrogate = Some(wide[len]);
+            }
+            let text = String::from_utf16_lossy(&wide[..len]);
+            if read == 0 || !text.is_empty() {
+                let bytes = text.as_bytes();
+                buf[..bytes.len()].copy_from_slice(bytes);
+                return Ok(bytes.len());
+            }
+            // A high surrogate alone is incomplete input, not EOF. Read its next batch.
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_control_console_reader.rs"]
+mod tests_control_console_reader;
 
 /// Issue #473: query the HOST terminal for its colors (OSC 10/11 fg/bg, the
 /// OSC 4 16-color palette, and the CSI ?996n light/dark scheme) at client
@@ -531,6 +719,20 @@ fn query_host_terminal_colors_impl() -> Option<String> {
             queries.push_str(&format!("\x1b]4;{};?\x1b\\", i));
         }
         queries.push_str("\x1b[?996n");
+        // What the cursor's blinking is set to right now, so teardown can put
+        // it back if `cursor-blink` is going to change it. DEC private mode 12
+        // has no "back to the terminal's default", only the two states, so the
+        // state it had has to be read rather than assumed. Measured on Windows
+        // Terminal: `\x1b[?12$p` is answered with `\x1b[?12;1$y`.
+        queries.push_str("\x1b[?12$p");
+        // And what the cursor's shape is, for the same reason: the reset that
+        // takes a shape back, `ESC [ 0 q`, goes to the TERMINAL's default and
+        // not to what the user had. Measured on Windows Terminal:
+        // `ESC P $ q SP q ESC \` is answered with `ESC P 1 $ r 0 SP q ESC \`.
+        queries.push_str("\x1bP$q q\x1b\\");
+        // The cell size in pixels, to draw pane sixel images at
+        // (sixel::host::parse_cell_size).
+        queries.push_str("\x1b[16t\x1b[14t");
         queries.push_str("\x1b[c"); // DA1 sentinel: always answered, marks the end
         {
             let mut out = std::io::stdout();
@@ -612,6 +814,11 @@ fn query_host_terminal_colors_impl() -> Option<String> {
         }
         SetConsoleMode(h_in, orig_mode);
 
+        crate::rendering::note_host_blink_before(parse_decrqm_blink(&buf));
+        crate::rendering::note_host_shape_before(parse_decrqss_cursor_style(&buf));
+        crate::sixel::host::note_host_sixel(crate::sixel::host::parse_da1_sixel(&buf));
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((0, 0));
+        crate::sixel::host::note_host_cell_px(crate::sixel::host::parse_cell_size(&buf, cols, rows));
         let hc = parse_host_color_replies(&buf);
         if hc.has_any() || hc.dark.is_some() {
             Some(hc.to_spec())
@@ -619,6 +826,45 @@ fn query_host_terminal_colors_impl() -> Option<String> {
             None
         }
     }
+}
+
+/// What the terminal answered about DEC private mode 12, the cursor's
+/// blinking, in a DECRQM reply: `CSI ? 12 ; Ps $ y`.
+///
+/// `Ps` is 1 set and 3 permanently set, 2 reset and 4 permanently reset, and 0
+/// for a mode the terminal does not recognise. Anything else, or no reply at
+/// all, is `None`: nobody said, and teardown must not pretend otherwise.
+pub(crate) fn parse_decrqm_blink(buf: &[u8]) -> Option<bool> {
+    let needle = b"\x1b[?12;";
+    let at = buf.windows(needle.len()).position(|w| w == needle)?;
+    let rest = &buf[at + needle.len()..];
+    let end = rest.iter().position(|&b| b == b'$')?;
+    if rest.get(end + 1) != Some(&b'y') {
+        return None;
+    }
+    match std::str::from_utf8(&rest[..end]).ok()?.trim() {
+        "1" | "3" => Some(true),
+        "2" | "4" => Some(false),
+        _ => None,
+    }
+}
+
+/// What the terminal answered about its cursor shape in a DECRQSS reply:
+/// `DCS 1 $ r Ps SP q ST`, where `Ps` is the DECSCUSR code it would report for
+/// the cursor it is drawing now, and an empty `Ps` means 0.
+///
+/// A terminal that will not say answers `DCS 0 $ r ST` instead, which is a
+/// refusal and comes back as `None`, the same as no reply at all.
+pub(crate) fn parse_decrqss_cursor_style(buf: &[u8]) -> Option<u8> {
+    let needle = b"\x1bP1$r";
+    let at = buf.windows(needle.len()).position(|w| w == needle)?;
+    let rest = &buf[at + needle.len()..];
+    let end = rest.windows(2).position(|w| w == b" q")?;
+    let digits = std::str::from_utf8(&rest[..end]).ok()?.trim();
+    if digits.is_empty() {
+        return Some(0);
+    }
+    digits.parse::<u8>().ok().filter(|code| *code <= 6)
 }
 
 /// How long the colour drain keeps reading after the DA1 sentinel lands, for a
@@ -649,7 +895,10 @@ fn query_host_terminal_colors_impl() -> Option<String> {
 /// `needs_vt_input()` is exactly the population where DA1 was measured arriving
 /// first: WezTerm (via `TERM_PROGRAM` / `WEZTERM_PANE`), JediTerm, SSH.  Should
 /// another host turn out to answer DA1 first, widen this on a measurement of
-/// that host, not on a hunch.
+/// that host, not on a hunch.  Alacritty (via `ALACRITTY_LOG`) joined on one:
+/// under Alacritty 0.17.0 without the window, the client's input pump read the
+/// tail of a reply, `55` and `ESC \`, 8ms after it started, and typed it into
+/// the pane.
 ///
 /// 75ms, not the 30ms the report proposed: the DA1 reply lands within 2ms, so a
 /// 30ms window closes at ~31ms and still lost the race to the 26ms to 40ms
@@ -841,6 +1090,161 @@ pub fn disable_vti_on_stdin() {
     // No-op on non-Windows platforms
 }
 
+/// One console handle's mode before and after `RawVtConsole::enable`.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsoleModeChange {
+    pub before: u32,
+    pub after: u32,
+    pub set_ok: bool,
+}
+
+/// The console set up for a client that moves VT bytes in both directions
+/// itself (control mode, passthrough): stdin without line input, echo and
+/// Ctrl+C processing and with VT input, so keys arrive as the bytes a
+/// terminal sends; stdout with VT processing and without the carriage return
+/// conhost adds to a line feed. A handle that is not a console is left
+/// alone. `restore` (also run on drop) puts the modes back.
+pub struct RawVtConsole {
+    pub stdin: Option<ConsoleModeChange>,
+    pub stdout: Option<ConsoleModeChange>,
+    restored: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+mod raw_vt_console {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetStdHandle(n: u32) -> *mut std::ffi::c_void;
+        pub fn GetConsoleMode(h: *mut std::ffi::c_void, m: *mut u32) -> i32;
+        pub fn SetConsoleMode(h: *mut std::ffi::c_void, m: u32) -> i32;
+    }
+    pub const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    pub const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    pub const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    pub const ENABLE_LINE_INPUT: u32 = 0x0002;
+    pub const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    pub const DISABLE_NEWLINE_AUTO_RETURN: u32 = 0x0008;
+
+    pub fn switch(std_handle: u32, mode: impl Fn(u32) -> u32) -> Option<super::ConsoleModeChange> {
+        unsafe {
+            let h = GetStdHandle(std_handle);
+            let mut before: u32 = 0;
+            if GetConsoleMode(h, &mut before) == 0 {
+                return None;
+            }
+            let after = mode(before);
+            let set_ok = SetConsoleMode(h, after) != 0;
+            Some(super::ConsoleModeChange { before, after, set_ok })
+        }
+    }
+
+    pub fn put_back(std_handle: u32, change: &Option<super::ConsoleModeChange>) {
+        if let Some(c) = change {
+            unsafe {
+                SetConsoleMode(GetStdHandle(std_handle), c.before);
+            }
+        }
+    }
+}
+
+impl RawVtConsole {
+    #[cfg(windows)]
+    pub fn enable() -> Self {
+        use raw_vt_console::*;
+        let stdin = switch(STD_INPUT_HANDLE, |m| {
+            (m & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT
+        });
+        let stdout = switch(STD_OUTPUT_HANDLE, |m| {
+            m | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN
+        });
+        RawVtConsole { stdin, stdout, restored: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    #[cfg(not(windows))]
+    pub fn enable() -> Self {
+        RawVtConsole { stdin: None, stdout: None, restored: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Put the console modes back. Only the first call does anything.
+    pub fn restore(&self) {
+        if self.restored.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use raw_vt_console::*;
+            put_back(STD_INPUT_HANDLE, &self.stdin);
+            put_back(STD_OUTPUT_HANDLE, &self.stdout);
+        }
+    }
+}
+
+impl Drop for RawVtConsole {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Drop an "ignore Ctrl+C" state inherited from whatever launched psmux
+/// (issue #668).
+///
+/// `RTL_USER_PROCESS_PARAMETERS.ConsoleFlags` bit 0 is the process's "Ctrl+C is
+/// disabled" state.  `SetConsoleCtrlHandler(NULL, TRUE)` sets it, so does
+/// `CreateProcess` with `CREATE_NEW_PROCESS_GROUP`, and (this is the part that
+/// makes it a psmux problem) it is INHERITED by every child, including across
+/// `CREATE_NEW_CONSOLE` (measured: a child created with
+/// `CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP` from a clean parent reads
+/// clear, and the same child from a parent holding the bit reads set).  Windows
+/// offers no API to read it back.
+///
+/// So when anything above psmux holds that bit (a launcher that backgrounds a
+/// shell with `CREATE_NEW_PROCESS_GROUP` (Node's `spawn({detached:true})` does
+/// exactly this), a build/CI harness, a wrapper that called
+/// `SetConsoleCtrlHandler(NULL, TRUE)` and did not restore it), the psmux CLI
+/// inherits it, `spawn_server_hidden` hands it to the server, and the server
+/// hands it to every ConPTY pane shell and thereby to every program the user
+/// runs in a pane.  `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` then still
+/// returns success, the pane child is still on the console it was broadcast to,
+/// and conhost still skips it: `send-keys C-c` becomes a silent no-op for the
+/// whole session, for its whole life, with nothing anywhere to say so.
+///
+/// tmux has the same hazard on Unix and answers it the same way: pane children
+/// get default signal dispositions (`proc_clear_signals`), so a tmux started
+/// with SIGINT ignored still gives its panes a working interrupt.  A pane's
+/// interrupt belongs to the pane, not to whatever shell happened to start the
+/// server, so the bit is cleared once at server startup, before any pane, warm
+/// spare or child server is spawned, so all of them are born able to hear it.
+///
+/// The server's own protection against the broadcasts it relays does not depend
+/// on this bit: `install_console_ctrl_handler` returns TRUE for CTRL_C_EVENT,
+/// and `send_ctrl_c_event` re-raises the bit for the duration of each broadcast
+/// and clears it again afterwards.
+#[cfg(windows)]
+pub fn clear_inherited_ctrl_c_ignore() {
+    type HandlerRoutine = unsafe extern "system" fn(u32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
+    }
+
+    // Passing a NULL routine with add=0 clears ConsoleFlags bit 0.  It is a
+    // plain write to this process's parameter block: it works with no console
+    // attached (measured: ok=1 with the process detached), and it does not
+    // touch any real handler this process has installed.
+    unsafe {
+        SetConsoleCtrlHandler(None, 0);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clear_inherited_ctrl_c_ignore() {
+    // No-op on non-Windows platforms: tmux's own proc_clear_signals covers it.
+}
+
 /// Install a console control handler on Windows to prevent termination on client detach.
 #[cfg(windows)]
 pub fn install_console_ctrl_handler() {
@@ -960,11 +1364,13 @@ pub fn take_client_ctrl_break() -> bool {
 // The solution: use WriteConsoleInput to inject native MOUSE_EVENT records
 // directly into the child's console input buffer.
 //
-// Flow:
-//   1. On first mouse event targeting a pane, lazily acquire the console handle:
-//      FreeConsole() → AttachConsole(child_pid) → CreateFileW("CONIN$") → FreeConsole()
-//   2. The handle remains valid after FreeConsole on modern Windows (real kernel handles).
-//   3. Use WriteConsoleInputW(handle, MOUSE_EVENT record) for each mouse event.
+// Flow, per injection, under portable_pty::console_state_lock():
+//   FreeConsole() → AttachConsole(child_pid) → CreateFileW("CONIN$")
+//   → WriteConsoleInputW(handle, records) → CloseHandle → FreeConsole()
+// The CONIN$ handle does NOT outlive the attach: once this process has
+// detached, WriteConsoleInputW on it fails with ERROR_INVALID_HANDLE
+// (measured on 26200 while moving the paste injection off the server
+// thread), so every write happens while attached, inside the lock.
 // ---------------------------------------------------------------------------
 
 pub(crate) fn modified_key_u_char(
@@ -976,7 +1382,11 @@ pub(crate) fn modified_key_u_char(
     if let Some(value) = u_char_override {
         return Some(value);
     }
-    let base_char = if shift && !ctrl { ch.to_ascii_uppercase() } else { ch };
+    let base_char = if shift && !ctrl {
+        ch.to_ascii_uppercase()
+    } else {
+        ch
+    };
     if ctrl {
         Some((base_char.to_ascii_lowercase() as u16) & 0x1F)
     } else {
@@ -985,7 +1395,6 @@ pub(crate) fn modified_key_u_char(
         (encoded.len() == 1).then_some(encoded[0])
     }
 }
-
 #[cfg(windows)]
 pub mod mouse_inject {
     use std::ffi::c_void;
@@ -999,6 +1408,24 @@ pub mod mouse_inject {
 
     const MOUSE_EVENT: u16 = 0x0002;
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFFFFFF;
+
+    /// Set once on entry to `server::run_server`.  The server must not re-attach to
+    /// its parent's console after an injection: for a cold server the parent
+    /// is the client that spawned it, and over ssh that console is the ssh
+    /// channel's, so when the client disconnects the server is torn down with
+    /// it.  `spawn_server_hidden` gives the server a hidden console of its
+    /// own, so `had_console` is true and "server mode: leave detached" did not
+    /// hold.
+    pub static SERVER_PROCESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Re-attach to the parent's console after an injection, except in the
+    /// server, which stays detached.
+    unsafe fn reattach_parent_console() {
+        if !SERVER_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 
     // dwButtonState flags
     pub const FROM_LEFT_1ST_BUTTON_PRESSED: u32 = 0x0001;
@@ -1401,7 +1828,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "query_vti_enabled") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return None;
             }
 
@@ -1422,7 +1849,7 @@ pub mod mouse_inject {
             if handle == INVALID_HANDLE || handle == 0 {
                 debug_log("query_vti_enabled: CreateFileW(CONIN$) FAILED");
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return None;
             }
 
@@ -1435,7 +1862,7 @@ pub mod mouse_inject {
 
             CloseHandle(handle);
             FreeConsole();
-            if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+            if had_console { reattach_parent_console(); }
 
             if ok == 0 {
                 debug_log("query_vti_enabled: GetConsoleMode FAILED");
@@ -1470,7 +1897,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "ensure_vti_enabled") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1491,7 +1918,7 @@ pub mod mouse_inject {
             if handle == INVALID_HANDLE || handle == 0 {
                 debug_log("ensure_vti_enabled: CreateFileW(CONIN$) FAILED");
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1515,7 +1942,7 @@ pub mod mouse_inject {
 
             CloseHandle(handle);
             FreeConsole();
-            if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+            if had_console { reattach_parent_console(); }
 
             ok
         }
@@ -1559,7 +1986,7 @@ pub mod mouse_inject {
 
             // Detach from the current console and attach to the child's.
             if !free_and_attach(child_pid, "send_mouse_event") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1582,7 +2009,7 @@ pub mod mouse_inject {
                 let err = GetLastError();
                 debug_log(&format!("send_mouse_event: CreateFileW(CONIN$) FAILED err={}", err));
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1633,7 +2060,7 @@ pub mod mouse_inject {
             // Only re-attach if we had our own console (app/standalone mode)
             // Server mode: leave detached to avoid conhost cycling
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             result != 0
@@ -1666,7 +2093,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "query_console_input_mode") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return None;
             }
 
@@ -1687,7 +2114,7 @@ pub mod mouse_inject {
             if handle == INVALID_HANDLE || handle == 0 {
                 debug_log("query_console_input_mode: CreateFileW(CONIN$) FAILED");
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return None;
             }
 
@@ -1700,7 +2127,7 @@ pub mod mouse_inject {
 
             CloseHandle(handle);
             FreeConsole();
-            if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+            if had_console { reattach_parent_console(); }
 
             if ok == 0 {
                 debug_log("query_console_input_mode: GetConsoleMode FAILED");
@@ -1730,7 +2157,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "send_vt_sequence") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1750,7 +2177,7 @@ pub mod mouse_inject {
 
             if handle == INVALID_HANDLE || handle == 0 {
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1855,7 +2282,7 @@ pub mod mouse_inject {
             CloseHandle(handle);
             FreeConsole();
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             result != 0
@@ -1907,7 +2334,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "send_vt_response") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1929,7 +2356,7 @@ pub mod mouse_inject {
                 let err = GetLastError();
                 debug_log(&format!("send_vt_response: CreateFileW(CONIN$) FAILED err={}", err));
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -1950,7 +2377,7 @@ pub mod mouse_inject {
                     ));
                     CloseHandle(handle);
                     FreeConsole();
-                    if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                    if had_console { reattach_parent_console(); }
                     return false;
                 }
             }
@@ -2064,11 +2491,127 @@ pub mod mouse_inject {
             CloseHandle(handle);
             FreeConsole();
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             last_result != 0 && offset == records.len()
         }
+    }
+
+    /// Deliver a bracketed paste (`ESC[200~` + `text` + `ESC[201~`) into
+    /// `child_pid`'s console input as `KEY_EVENT` records: the injection route
+    /// of issue #684.  Called on the pane writer thread
+    /// (`pane::spawn_pane_write_queue_with`), never on the server thread.
+    ///
+    /// `AttachConsole` is per PROCESS, so the attach is serialised with every
+    /// other console identity change and ConPTY spawn by the process wide
+    /// `portable_pty::console_state_lock`, like every dance in this module.
+    /// The synchronous injection this replaces held that lock for the whole
+    /// paste (2048 records, then a 5 ms pause, 650 times for 1.3 MB), so a
+    /// mouse injection, a terminal query reply, a spawn or the next paste's
+    /// route probe on the server thread waited for seconds behind it.  Here
+    /// the lock is held for ONE chunk at a time: attach, open `CONIN$`, write
+    /// at most 2048 records, close, detach, release, and the pause between
+    /// chunks runs outside it.  The attach cannot be kept across the pause:
+    /// a `CONIN$` handle opened while attached is refused by
+    /// `WriteConsoleInputW` with ERROR_INVALID_HANDLE once the process has
+    /// detached (measured on 26200), so the handle cannot outlive the lock.
+    ///
+    /// Streams the records a chunk at a time (`pane::drive_paste_inject`), so
+    /// no record array the size of the paste is built.  Stops at the next chunk
+    /// once `abort` is set (the pane dropped its writer).  A chunk whose attach
+    /// fails ends the injection with the offset reached, and the caller sends
+    /// the rest through the pipe.
+    pub fn inject_paste(
+        child_pid: u32,
+        text: &str,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> crate::pane::PasteInjectResult {
+        const KEY_EVENT: u16 = 0x0001;
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct KEY_EVENT_RECORD {
+            key_down: i32,
+            repeat_count: u16,
+            virtual_key_code: u16,
+            virtual_scan_code: u16,
+            u_char: u16,
+            control_key_state: u32,
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct KEY_INPUT_RECORD {
+            event_type: u16,
+            _padding: u16,
+            event: KEY_EVENT_RECORD,
+        }
+        let mut records: Vec<KEY_INPUT_RECORD> = Vec::with_capacity(crate::pane::INJECT_CHUNK);
+        let mut last_err = 0u32;
+        let r = crate::pane::drive_paste_inject(text, abort, crate::pane::INJECT_PAUSE, |units| {
+            records.clear();
+            records.extend(units.iter().map(|&wch| KEY_INPUT_RECORD {
+                event_type: KEY_EVENT,
+                _padding: 0,
+                event: KEY_EVENT_RECORD {
+                    key_down: 1,
+                    repeat_count: 1,
+                    virtual_key_code: 0,
+                    virtual_scan_code: 0,
+                    u_char: wch,
+                    control_key_state: 0,
+                },
+            }));
+            // One attach per chunk, under the console lock, released before
+            // the pause that follows.
+            let _console_guard = portable_pty::console_state_lock();
+            unsafe {
+                let had_console = GetConsoleWindow() != 0;
+                if !free_and_attach(child_pid, "inject_paste") {
+                    last_err = GetLastError();
+                    if had_console { reattach_parent_console(); }
+                    return None;
+                }
+                let conin: [u16; 7] = [
+                    'C' as u16, 'O' as u16, 'N' as u16,
+                    'I' as u16, 'N' as u16, '$' as u16, 0,
+                ];
+                let handle = CreateFileW(
+                    conin.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null(),
+                );
+                let mut result = None;
+                if handle == INVALID_HANDLE || handle == 0 {
+                    last_err = GetLastError();
+                    debug_log(&format!("inject_paste: CreateFileW(CONIN$) FAILED err={}", last_err));
+                } else {
+                    let mut written: u32 = 0;
+                    if WriteConsoleInputW(
+                        handle,
+                        records.as_ptr() as *const INPUT_RECORD,
+                        records.len() as u32,
+                        &mut written,
+                    ) != 0 {
+                        result = Some(written as usize);
+                    } else {
+                        last_err = GetLastError();
+                    }
+                    CloseHandle(handle);
+                }
+                FreeConsole();
+                if had_console { reattach_parent_console(); }
+                result
+            }
+        });
+        debug_log(&format!(
+            "inject_paste: pid={} text_len={} consumed={} complete={} last_err={}",
+            child_pid, text.len(), r.consumed, r.complete, last_err
+        ));
+        r
     }
 
     /// Issue #597: record a reply psmux had to answer a pane's query with and
@@ -2088,13 +2631,20 @@ pub mod mouse_inject {
         ));
     }
 
-    pub(crate) fn should_skip_raw_ctrl_c_signal(
-        processed_input_enabled: bool,
-        force: bool,
-    ) -> bool {
-        !processed_input_enabled && !force
+    /// Log a batch of a pane's output that asked more queries than the pane
+    /// captures between two drains (`vt100::MAX_PENDING_QUERIES`): the ones
+    /// past the bound were left unanswered.  No real program asks that many,
+    /// so a missing reply with this line next to it was dropped on purpose.
+    pub fn log_query_bound(pane_id: usize, bound: usize) {
+        debug_log(&format!(
+            "pane {} asked {} or more queries in one batch; any past {} were not answered",
+            pane_id, bound, bound
+        ));
     }
 
+pub(crate) fn should_skip_raw_ctrl_c_signal(processed_input_enabled: bool, force: bool) -> bool {
+    !processed_input_enabled && !force
+}
     /// Send a CTRL_C_EVENT to all processes on the child's console.
     ///
     /// TUI applications (pstop, btop, etc.) often disable ENABLE_PROCESSED_INPUT
@@ -2160,7 +2710,6 @@ pub mod mouse_inject {
         // established interrupt behavior (#338 line-cancel, #346 ping).  This
         // process-tree walk does not touch our console, so it is done before
         // the FreeConsole/AttachConsole dance below.
-        //
         let fg_is_shell = crate::platform::process_info::foreground_is_shell(child_pid)
             .unwrap_or(true);
 
@@ -2204,7 +2753,7 @@ pub mod mouse_inject {
             unsafe {
                 let had_console = GetConsoleWindow() != 0;
                 if !free_and_attach(child_pid, "strip_processed_input") {
-                    if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                    if had_console { reattach_parent_console(); }
                     return;
                 }
                 // A plain native app on the console (ping under Git Bash) is
@@ -2215,7 +2764,7 @@ pub mod mouse_inject {
                 if n > 0 && crate::platform::process_info::console_has_plain_native_app(&pids[..n.min(64)]) {
                     log("plain native app on pane console: keep PROCESSED_INPUT so its interrupt still fires");
                     FreeConsole();
-                    if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                    if had_console { reattach_parent_console(); }
                     return;
                 }
                 let conin: [u16; 7] = [
@@ -2242,7 +2791,7 @@ pub mod mouse_inject {
                     CloseHandle(handle);
                 }
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
             }
         }
 
@@ -2319,7 +2868,7 @@ pub mod mouse_inject {
             log(&format!("called: pid={} reattach={} had_console={}", child_pid, reattach, had_console));
 
             if !free_and_attach(child_pid, "ctrl_c") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2384,7 +2933,7 @@ pub mod mouse_inject {
                     }
                 }
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2424,7 +2973,7 @@ pub mod mouse_inject {
                     fg_leaf_pid, child_pid
                 ));
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2456,6 +3005,7 @@ pub mod mouse_inject {
             // line and every subsequent press is silently dropped (repeated-Ctrl+C
             // regression).
             let mut restore_mode: Option<(isize, u32)> = None;
+
             if handle != INVALID_HANDLE && handle != 0 {
                 let mut mode: u32 = 0;
                 if GetConsoleMode(handle as *mut c_void, &mut mode) != 0 {
@@ -2470,7 +3020,7 @@ pub mod mouse_inject {
                             log(&format!("raw-mode foreground pid={}: deliver raw 0x03, skip CTRL_C_EVENT", child_pid));
                             CloseHandle(handle);
                             FreeConsole();
-                            if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                            if had_console { reattach_parent_console(); }
                             return false;
                         }
                         // A forced interrupt must signal a raw-mode foreground
@@ -2498,10 +3048,7 @@ pub mod mouse_inject {
             let ok = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
             let err = GetLastError();
 
-            log(&format!(
-                "GenerateConsoleCtrlEvent => ok={} err={}",
-                ok, err
-            ));
+            log(&format!("GenerateConsoleCtrlEvent => ok={} err={}", ok, err));
 
             // GenerateConsoleCtrlEvent dispatches asynchronously via a system
             // thread pool.  Sleep while still attached so the signal has time
@@ -2509,7 +3056,7 @@ pub mod mouse_inject {
             // psmux is protected by the preceding SetConsoleCtrlHandler(None, 1).
             std::thread::sleep(std::time::Duration::from_millis(5));
 
-            // Restore the foreground program's original raw console input mode
+            // Restore the foreground program's original raw console input mode now that the
             // signal has been delivered.  This is what keeps *repeated* Ctrl+C
             // working: PSReadLine left PROCESSED_INPUT cleared so it could read
             // Ctrl+C as a key, and the next press must still arrive that way.
@@ -2530,7 +3077,7 @@ pub mod mouse_inject {
             SetConsoleCtrlHandler(None, 0);
 
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             ok != 0
@@ -2599,7 +3146,7 @@ pub mod mouse_inject {
             log(&format!("called: pid={} reattach={} had_console={}", child_pid, reattach, had_console));
 
             if !free_and_attach(child_pid, "ctrl_break") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2623,7 +3170,7 @@ pub mod mouse_inject {
             SetConsoleCtrlHandler(Some(survive_break), 0);
 
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             ok != 0
@@ -2649,7 +3196,10 @@ pub mod mouse_inject {
 
     /// Map a virtual key code to its scan code.
     pub fn vk_to_scan(vk: u16) -> u16 {
-        #[link(name = "kernel32")]
+        // User32, not kernel32: `MapVirtualKeyW` is documented under User32.lib
+        // / User32.dll, and it is not in kernel32.lib. The other declaration of
+        // it in this file, in `caret`, already says user32.
+        #[link(name = "user32")]
         extern "system" {
             fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
         }
@@ -2671,14 +3221,7 @@ pub mod mouse_inject {
     /// For Ctrl+key: `u_char` = control character (ch & 0x1F); for Alt+key:
     /// `u_char` = the plain char; for Ctrl+Alt: `u_char` = control character.
     /// Sends both key-down and key-up events for proper event pairing.
-    pub fn send_modified_key_event(
-        child_pid: u32,
-        ch: char,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        u_char_override: Option<u16>,
-    ) -> bool {
+    pub fn send_modified_key_event(child_pid: u32, ch: char, ctrl: bool, alt: bool, shift: bool, u_char_override: Option<u16>) -> bool {
         let Some(u_char_value) = super::modified_key_u_char(ch, ctrl, shift, u_char_override) else {
             return false;
         };
@@ -2690,7 +3233,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "send_modified_key_event") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2711,7 +3254,7 @@ pub mod mouse_inject {
             if handle == INVALID_HANDLE || handle == 0 {
                 debug_log(&format!("send_modified_key_event: CreateFileW(CONIN$) FAILED"));
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2787,7 +3330,7 @@ pub mod mouse_inject {
             CloseHandle(handle);
             FreeConsole();
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             result != 0 && written >= 1
@@ -2810,7 +3353,7 @@ pub mod mouse_inject {
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             if !free_and_attach(child_pid, "send_modified_enter_event") {
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2831,7 +3374,7 @@ pub mod mouse_inject {
             if handle == INVALID_HANDLE || handle == 0 {
                 debug_log(&format!("send_modified_enter_event: CreateFileW(CONIN$) FAILED"));
                 FreeConsole();
-                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                if had_console { reattach_parent_console(); }
                 return false;
             }
 
@@ -2921,7 +3464,7 @@ pub mod mouse_inject {
             CloseHandle(handle);
             FreeConsole();
             if had_console {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                reattach_parent_console();
             }
 
             result != 0 && written >= 1
@@ -2949,20 +3492,199 @@ pub mod mouse_inject {
     pub fn query_mouse_input_enabled(_pid: u32) -> Option<bool> { None }
     pub fn query_console_input_mode(_pid: u32) -> Option<u32> { None }
     pub fn send_vt_response(_pid: u32, _text: &str) -> bool { false }
+    pub fn inject_paste(_pid: u32, _text: &str, _abort: &std::sync::atomic::AtomicBool) -> crate::pane::PasteInjectResult {
+        crate::pane::PasteInjectResult { consumed: 0, complete: false }
+    }
     pub fn send_vt_reply(_pid: u32, _text: &str) -> bool { false }
     pub fn log_lost_reply(_pid: Option<u32>, _kind: &str, _len: usize) {}
-    pub fn send_modified_key_event(
-        _pid: u32,
-        _ch: char,
-        _ctrl: bool,
-        _alt: bool,
-        _shift: bool,
-        _u_char_override: Option<u16>,
-    ) -> bool { false }
+    pub fn log_query_bound(_pane_id: usize, _bound: usize) {}
+    pub fn send_modified_key_event(_pid: u32, _ch: char, _ctrl: bool, _alt: bool, _shift: bool, _u_char_override: Option<u16>) -> bool { false }
     pub fn send_alt_key_event(_pid: u32, _ch: char) -> bool { false }
     pub fn send_modified_enter_event(_pid: u32, _ctrl: bool, _alt: bool, _shift: bool) -> bool { false }
     pub fn char_to_vk(_ch: char) -> u16 { 0 }
     pub fn vk_to_scan(_vk: u16) -> u16 { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Process tree walks that a recycled parent pid cannot fool
+// ---------------------------------------------------------------------------
+
+/// The one place psmux follows a Toolhelp `ParentProcessId` link.
+///
+/// Windows reuses pids, and `ParentProcessId` is a number recorded when the
+/// child was created, never updated.  Once the real parent exits, its pid can
+/// be handed to an unrelated process, and every survivor that still names the
+/// old pid now LOOKS like a child of the newcomer.  A desktop is full of such
+/// survivors at any moment: `explorer.exe` (userinit exited), `vctip.exe`
+/// (the MSVC linker that started it exited), every orphan of a short lived
+/// launcher.  When a pane process is created with one of those recycled pids,
+/// a walk that trusts the number adopts the survivor (and its whole subtree)
+/// into the pane.  That is how `#{pane_current_command}` named `vctip` for a
+/// pane running a completely different program (test_issue657, sweep
+/// 2026-10-02), and how a tree kill once walked into session 0 and
+/// terminated svchost (the BSOD behind `process_kill::is_protected_image`).
+///
+/// tmux never has this problem because it asks the kernel: `osdep_get_name`
+/// reads the tty's foreground process group (`tcgetpgrp`), which no pid
+/// recycling can forge.  Windows has no such answer for a console, so the
+/// ordering of creation times is the guard: a genuine child is always created
+/// at or after its parent, a survivor of a recycled pid is always older than
+/// the newcomer.  Every walk below validates each edge it FOLLOWS (never the
+/// whole table) with [`edge_is_genuine`], and gets creation times from an
+/// injected source so the walks stay pure and testable.
+#[cfg(windows)]
+pub(crate) mod proc_tree {
+    /// A row of a process table: what a walk needs from it.
+    pub(crate) trait ProcRow {
+        fn pid(&self) -> u32;
+        fn ppid(&self) -> u32;
+    }
+
+    /// The kill path's table: `(pid, ppid)`.
+    impl ProcRow for (u32, u32) {
+        fn pid(&self) -> u32 { self.0 }
+        fn ppid(&self) -> u32 { self.1 }
+    }
+
+    /// The process_info table: `(pid, ppid, lowercased exe name)`.
+    impl ProcRow for (u32, u32, String) {
+        fn pid(&self) -> u32 { self.0 }
+        fn ppid(&self) -> u32 { self.1 }
+    }
+
+    /// Creation time (FILETIME ticks) of a pid, `None` when it cannot be read.
+    pub(crate) type CreationOf<'a> = &'a mut dyn FnMut(u32) -> Option<u64>;
+
+    /// A parent to child edge in a Toolhelp snapshot is only trustworthy if
+    /// the child was created at or after the parent (see the module doc).
+    /// Equal stamps are accepted: process creation times are taken from the
+    /// system clock at tick granularity, so a shell and the command it starts
+    /// at once routinely share one.  An unknown time on either side is NOT
+    /// genuine: a process psmux cannot query is never walked into.  Every pane
+    /// descendant runs under the server's own token in the server's own
+    /// session, where `PROCESS_QUERY_LIMITED_INFORMATION` succeeds (elevated
+    /// same session targets included, measured for #650), so "unknown" in a
+    /// pane walk means the process has already exited or is not the pane's.
+    pub(crate) fn edge_is_genuine(parent_creation: Option<u64>, child_creation: Option<u64>) -> bool {
+        match (parent_creation, child_creation) {
+            (Some(parent), Some(child)) => child >= parent,
+            _ => false,
+        }
+    }
+
+    /// Bound on how deep a single chain walk goes.  With every edge validated
+    /// a cycle needs equal creation stamps all the way round, but the bound
+    /// costs nothing and keeps any table, however malformed, finite.
+    pub(crate) const MAX_CHAIN: usize = 64;
+
+    /// The highest pid child of `parent` that `keep` accepts AND whose edge is
+    /// genuine.  Highest pid is psmux's long standing "most recently created"
+    /// heuristic; candidates are tried in descending pid order and only until
+    /// one validates, so a walk pays one creation lookup per level in the
+    /// common case, not one per process on the machine.
+    pub(crate) fn highest_genuine_child<'r, R: ProcRow>(
+        rows: &'r [R],
+        parent: u32,
+        creation_of: CreationOf<'_>,
+        keep: &dyn Fn(&R) -> bool,
+    ) -> Option<&'r R> {
+        let mut candidates: Vec<&R> = rows
+            .iter()
+            .filter(|r| r.ppid() == parent && r.pid() != parent && keep(r))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // An unqueryable parent has no genuine children (see edge_is_genuine);
+        // bail before paying for any child lookups.
+        let parent_created = creation_of(parent)?;
+        candidates.sort_unstable_by_key(|r| std::cmp::Reverse(r.pid()));
+        candidates
+            .into_iter()
+            .find(|r| edge_is_genuine(Some(parent_created), creation_of(r.pid())))
+    }
+
+    /// Follow [`highest_genuine_child`] from `root` down to the deepest
+    /// descendant.  `None` when the root has no genuine child at all.
+    pub(crate) fn deepest_genuine_descendant<'r, R: ProcRow>(
+        rows: &'r [R],
+        root: u32,
+        creation_of: CreationOf<'_>,
+        keep: &dyn Fn(&R) -> bool,
+    ) -> Option<&'r R> {
+        let mut cur = root;
+        let mut leaf = None;
+        for _ in 0..MAX_CHAIN {
+            match highest_genuine_child(rows, cur, &mut *creation_of, keep) {
+                Some(r) => {
+                    cur = r.pid();
+                    leaf = Some(r);
+                }
+                None => break,
+            }
+        }
+        leaf
+    }
+
+    /// Breadth first walk of `root`'s genuine descendants.  `visit` sees each
+    /// accepted row as it is discovered and returns `true` to stop the walk.
+    /// Returns the pids discovered, in discovery order.
+    pub(crate) fn genuine_descendants<R: ProcRow>(
+        rows: &[R],
+        root: u32,
+        creation_of: CreationOf<'_>,
+        visit: &mut dyn FnMut(&R) -> bool,
+    ) -> Vec<u32> {
+        let mut descendants = Vec::new();
+        let mut queue: Vec<u32> = vec![root];
+        let mut head = 0;
+        while head < queue.len() {
+            let parent = queue[head];
+            head += 1;
+            for r in rows {
+                let pid = r.pid();
+                if r.ppid() == parent && pid != root && !queue.contains(&pid)
+                    && edge_is_genuine(creation_of(parent), creation_of(pid))
+                {
+                    queue.push(pid);
+                    descendants.push(pid);
+                    if visit(r) {
+                        return descendants;
+                    }
+                }
+            }
+        }
+        descendants
+    }
+
+    /// Is `pid` a genuine descendant of `root`?  Walks UP from `pid`, so the
+    /// cost is the depth of `pid`, and every step validates the edge it climbs.
+    /// `pid == root` is not answered here (a pid is not its own descendant).
+    pub(crate) fn is_genuine_descendant<R: ProcRow>(
+        rows: &[R],
+        root: u32,
+        pid: u32,
+        creation_of: CreationOf<'_>,
+    ) -> bool {
+        let mut cur = pid;
+        for _ in 0..MAX_CHAIN {
+            let Some(row) = rows.iter().find(|r| r.pid() == cur) else {
+                return false;
+            };
+            let ppid = row.ppid();
+            if ppid == 0 || ppid == cur {
+                return false;
+            }
+            if !edge_is_genuine(creation_of(ppid), creation_of(cur)) {
+                return false;
+            }
+            if ppid == root {
+                return true;
+            }
+            cur = ppid;
+        }
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3059,52 +3781,15 @@ pub mod process_kill {
 
     /// Collect all descendant PIDs of `root_pid` (children, grandchildren, etc.).
     /// Uses a breadth-first traversal of the process tree snapshot.
+    ///
+    /// Every edge is validated against process creation time before being
+    /// followed (`proc_tree::genuine_descendants`): a stale ParentProcessId
+    /// link (the parent PID has been reused by an unrelated process since the
+    /// real parent exited) is not traversed, which is what keeps this BFS
+    /// from walking out of the pane's process tree into the OS process
+    /// hierarchy.
     fn collect_descendants(root_pid: u32) -> Vec<u32> {
-        let mut descendants = Vec::new();
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE || snap == 0 { return descendants; }
-
-            // Build full process table from snapshot
-            let mut entries: Vec<(u32, u32)> = Vec::with_capacity(256); // (pid, parent_pid)
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-            if Process32FirstW(snap, &mut pe) != 0 {
-                entries.push((pe.th32_process_id, pe.th32_parent_process_id));
-                while Process32NextW(snap, &mut pe) != 0 {
-                    entries.push((pe.th32_process_id, pe.th32_parent_process_id));
-                }
-            }
-            CloseHandle(snap);
-
-            // BFS from root_pid. Every edge is validated against process
-            // creation time before being followed: a stale ParentProcessId
-            // link (the parent PID has been reused by an unrelated process
-            // since the real parent exited) fails `edge_is_genuine` and is
-            // not traversed, which is what keeps this BFS from walking out
-            // of the pane's process tree into the OS process hierarchy.
-            let mut creation_cache: std::collections::HashMap<u32, Option<u64>> =
-                std::collections::HashMap::new();
-            let mut creation_of = |pid: u32| -> Option<u64> {
-                *creation_cache.entry(pid).or_insert_with(|| process_creation_filetime(pid))
-            };
-            let mut queue: Vec<u32> = vec![root_pid];
-            let mut head = 0;
-            while head < queue.len() {
-                let parent = queue[head];
-                head += 1;
-                for &(pid, ppid) in &entries {
-                    if ppid == parent && pid != root_pid && !queue.contains(&pid)
-                        && edge_is_genuine(creation_of(parent), creation_of(pid))
-                    {
-                        queue.push(pid);
-                        descendants.push(pid);
-                    }
-                }
-            }
-        }
-        descendants
+        collect_descendants_from_table(&snapshot_process_table(), root_pid)
     }
 
     /// Executable base names (no extension, lowercase) that must never be
@@ -3122,22 +3807,11 @@ pub mod process_kill {
         PROTECTED.contains(&stripped)
     }
 
-    /// A parent→child edge in the Toolhelp32 snapshot is only trustworthy if
-    /// the child was actually created after the parent. Windows reuses PIDs;
-    /// once a real parent process exits, its PID can be handed to an
-    /// unrelated process, and any process that still lists the old (now
-    /// reused) PID as its `ParentProcessId` produces a stale edge that BFS
-    /// would otherwise happily walk into the OS process hierarchy. A real
-    /// child is always created strictly after its parent, so this is a
-    /// necessary (not just heuristic) property of a genuine edge. Either
-    /// creation time being unknown fails safe to "not genuine" so an
-    /// unqueryable process is never traversed into.
-    pub(crate) fn edge_is_genuine(parent_creation: Option<u64>, child_creation: Option<u64>) -> bool {
-        match (parent_creation, child_creation) {
-            (Some(parent), Some(child)) => child >= parent,
-            _ => false,
-        }
-    }
+    /// The creation time ordering guard every tree walk shares; it lives in
+    /// `platform::proc_tree` with the walks themselves.  Re-exported here
+    /// because the kill path is where it was born (the BSOD) and its tests
+    /// reach it as `process_kill::edge_is_genuine`.
+    pub(crate) use super::proc_tree::edge_is_genuine;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -3246,7 +3920,7 @@ pub mod process_kill {
     /// found (extremely unlikely).  Used by `detach-client -P` (issue #275).
     pub fn current_parent_pid() -> Option<u32> {
         unsafe {
-            let cur_pid = GetCurrentProcessIdSafe();
+            let cur_pid = GetCurrentProcessId();
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE || snap == 0 { return None; }
             let mut pe: PROCESSENTRY32W = std::mem::zeroed();
@@ -3269,8 +3943,7 @@ pub mod process_kill {
 
     #[link(name = "kernel32")]
     extern "system" {
-        #[link_name = "GetCurrentProcessId"]
-        fn GetCurrentProcessIdSafe() -> u32;
+        fn GetCurrentProcessId() -> u32;
     }
 
     /// Forcefully terminate the calling process's parent.  Used to implement
@@ -3281,6 +3954,16 @@ pub mod process_kill {
         if let Some(ppid) = current_parent_pid() {
             // Sanity check: don't terminate PID 0 / 4 (System / kernel).
             if ppid == 0 || ppid == 4 { return false; }
+            // The recorded parent may have exited and its pid been handed to
+            // an unrelated process since (the same stale edge every tree walk
+            // guards against, see `proc_tree`).  Only a process created no
+            // later than this one can be the parent that started it.
+            if !edge_is_genuine(
+                process_creation_filetime(ppid),
+                process_creation_filetime(std::process::id()),
+            ) {
+                return false;
+            }
             // detach-client -P intentionally targets the caller's own parent
             // shell; there is no snapshot cutoff to verify against, so kill
             // unconditionally.
@@ -3431,22 +4114,7 @@ pub mod process_kill {
         root_pid: u32,
         creation_of: &mut dyn FnMut(u32) -> Option<u64>,
     ) -> Vec<u32> {
-        let mut descendants = Vec::new();
-        let mut queue: Vec<u32> = vec![root_pid];
-        let mut head = 0;
-        while head < queue.len() {
-            let parent = queue[head];
-            head += 1;
-            for &(pid, ppid) in entries {
-                if ppid == parent && pid != root_pid && !queue.contains(&pid)
-                    && edge_is_genuine(creation_of(parent), creation_of(pid))
-                {
-                    queue.push(pid);
-                    descendants.push(pid);
-                }
-            }
-        }
-        descendants
+        super::proc_tree::genuine_descendants(entries, root_pid, creation_of, &mut |_| false)
     }
 
     // ── Orphaned-server reaper support (issue #448) ───────────────────────
@@ -3484,28 +4152,37 @@ pub mod process_kill {
     /// sockets are returned — a psmux *client* never listens, so clients can never
     /// appear here and are structurally safe from the reaper.
     pub fn loopback_listener_pids() -> Vec<(u32, u16)> {
+        loopback_tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)
+            .into_iter()
+            .map(|r| (r.pid, r.local_port))
+            .collect()
+    }
+
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+
+    /// One IPv4 TCP table row whose local address is 127.0.0.1.
+    struct LoopbackTcpRow { local_port: u16, remote_port: u16, pid: u32 }
+
+    fn loopback_tcp_rows(table_class: u32) -> Vec<LoopbackTcpRow> {
         let mut out = Vec::new();
         unsafe {
             let mut size: u32 = 0;
             // First call sizes the buffer.
             let _ = GetExtendedTcpTable(
-                std::ptr::null_mut(), &mut size, 0, AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER, 0,
+                std::ptr::null_mut(), &mut size, 0, AF_INET, table_class, 0,
             );
             if size == 0 { return out; }
             let mut buf = vec![0u8; size as usize];
             let mut attempts = 0;
             let mut ret = GetExtendedTcpTable(
-                buf.as_mut_ptr(), &mut size, 0, AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER, 0,
+                buf.as_mut_ptr(), &mut size, 0, AF_INET, table_class, 0,
             );
             // The table can grow between the sizing and filling calls; retry a
             // couple of times on ERROR_INSUFFICIENT_BUFFER with the new size.
             while ret == ERROR_INSUFFICIENT_BUFFER && attempts < 3 {
                 buf.resize(size as usize, 0);
                 ret = GetExtendedTcpTable(
-                    buf.as_mut_ptr(), &mut size, 0, AF_INET,
-                    TCP_TABLE_OWNER_PID_LISTENER, 0,
+                    buf.as_mut_ptr(), &mut size, 0, AF_INET, table_class, 0,
                 );
                 attempts += 1;
             }
@@ -3517,19 +4194,35 @@ pub mod process_kill {
             let base = buf.as_ptr();
             let num = (base as *const u32).read_unaligned() as usize;
             const ROW: usize = 24;
+            // dwLocalPort / dwRemotePort are network byte order in the low 16 bits.
+            let port_of = |raw: u32| (((raw & 0xff) << 8) | ((raw >> 8) & 0xff)) as u16;
             for i in 0..num {
                 let row = base.add(4 + i * ROW);
                 if 4 + i * ROW + ROW > buf.len() { break; }
                 let local_addr = (row.add(4) as *const u32).read_unaligned();
                 if local_addr != LOOPBACK_ADDR { continue; }
-                let local_port_raw = (row.add(8) as *const u32).read_unaligned();
-                // dwLocalPort is network byte order in the low 16 bits.
-                let port = (((local_port_raw & 0xff) << 8) | ((local_port_raw >> 8) & 0xff)) as u16;
-                let pid = (row.add(20) as *const u32).read_unaligned();
-                out.push((pid, port));
+                out.push(LoopbackTcpRow {
+                    local_port: port_of((row.add(8) as *const u32).read_unaligned()),
+                    remote_port: port_of((row.add(16) as *const u32).read_unaligned()),
+                    pid: (row.add(20) as *const u32).read_unaligned(),
+                });
             }
         }
         out
+    }
+
+    /// The process that owns the CLIENT end of a loopback connection: the row
+    /// whose local port is the peer's port and whose remote port is ours.
+    ///
+    /// This is how a server learns `#{client_pid}` (issue #724). It needs
+    /// nothing from the client, so it is right for every kind of client (a TUI
+    /// attach, `attach -r`, `-CC`) and for a client built before the field
+    /// existed.
+    pub fn loopback_peer_pid(peer_port: u16, our_port: u16) -> Option<u32> {
+        loopback_tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS)
+            .into_iter()
+            .find(|r| r.local_port == peer_port && r.remote_port == our_port && r.pid != 0)
+            .map(|r| r.pid)
     }
 
     /// Current system time as a FILETIME (100ns ticks). Callers capture this
@@ -3582,6 +4275,7 @@ pub mod process_kill {
 
     // Orphaned-server reaper stubs (issue #448) — no-ops off Windows.
     pub fn loopback_listener_pids() -> Vec<(u32, u16)> { Vec::new() }
+    pub fn loopback_peer_pid(_peer_port: u16, _our_port: u16) -> Option<u32> { None }
     pub fn now_process_filetime() -> u64 { 0 }
     pub fn process_creation_time(_pid: u32) -> Option<u64> { None }
     pub fn terminate_server_pid(_pid: u32, _max_creation_ft: Option<u64>) {}
@@ -3619,6 +4313,14 @@ pub mod process_info {
         Length: u16,
         MaximumLength: u16,
         Buffer: isize, // pointer to wide string
+    }
+
+    #[allow(non_snake_case)]
+    #[repr(C)]
+    struct UNICODE_STRING32 {
+        Length: u16,
+        MaximumLength: u16,
+        Buffer: u32,
     }
 
     #[repr(C)]
@@ -3763,58 +4465,27 @@ pub mod process_info {
     }
 
     /// Read CWD from a process handle via NtQueryInformationProcess + ReadProcessMemory.
+    ///
+    /// A WOW64 (32-bit) process has two PEBs, and only the 32-bit one tracks
+    /// its live current directory: the 64-bit copy reads `C:\Windows\` no
+    /// matter where it was started. Every scoop shim is x86, so a pane running
+    /// `nvim` through `~/scoop/shims/nvim.exe` reported `C:\Windows` until the
+    /// 32-bit PEB was preferred (issue #807).
     unsafe fn read_process_cwd(h: isize) -> Option<String> {
-        // Step 1: Get PEB address
-        let mut pbi: PROCESS_BASIC_INFORMATION = std::mem::zeroed();
-        let mut ret_len: u32 = 0;
-        let status = NtQueryInformationProcess(
-            h,
-            0, // ProcessBasicInformation
-            &mut pbi as *mut _ as *mut u8,
-            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
-            &mut ret_len,
-        );
-        if status != 0 { return None; }
-        let peb_addr = pbi.PebBaseAddress;
-        if peb_addr == 0 { return None; }
+        let (buffer, length) = match wow64_peb_address(h) {
+            Some(peb32) => wow64_cwd_string(h, peb32)?,
+            None => native_cwd_string(h)?,
+        };
+        if length == 0 || buffer == 0 { return None; }
 
-        // Step 2: Read ProcessParameters pointer from PEB.
-        // PEB layout (x64): offset 0x20 = ProcessParameters pointer
-        // PEB layout (x86): offset 0x10 = ProcessParameters pointer
-        let params_ptr_offset = if std::mem::size_of::<usize>() == 8 { 0x20 } else { 0x10 };
-        let mut process_params_ptr: isize = 0;
+        let char_count = (length / 2) as usize;
+        let mut wchars: Vec<u16> = vec![0u16; char_count];
         let mut bytes_read: usize = 0;
         let ok = ReadProcessMemory(
             h,
-            peb_addr + params_ptr_offset,
-            &mut process_params_ptr as *mut isize as *mut u8,
-            std::mem::size_of::<isize>(),
-            &mut bytes_read,
-        );
-        if ok == 0 || process_params_ptr == 0 { return None; }
-
-        // Step 3: Read CurrentDirectory.DosPath (UNICODE_STRING) from RTL_USER_PROCESS_PARAMETERS.
-        // x64 offset: 0x38 = CurrentDirectory.DosPath
-        // x86 offset: 0x24 = CurrentDirectory.DosPath
-        let cwd_offset = if std::mem::size_of::<usize>() == 8 { 0x38 } else { 0x24 };
-        let mut cwd_ustr: UNICODE_STRING = std::mem::zeroed();
-        let ok = ReadProcessMemory(
-            h,
-            process_params_ptr + cwd_offset,
-            &mut cwd_ustr as *mut UNICODE_STRING as *mut u8,
-            std::mem::size_of::<UNICODE_STRING>(),
-            &mut bytes_read,
-        );
-        if ok == 0 || cwd_ustr.Length == 0 || cwd_ustr.Buffer == 0 { return None; }
-
-        // Step 4: Read the actual CWD wide string
-        let char_count = (cwd_ustr.Length / 2) as usize;
-        let mut wchars: Vec<u16> = vec![0u16; char_count];
-        let ok = ReadProcessMemory(
-            h,
-            cwd_ustr.Buffer,
+            buffer,
             wchars.as_mut_ptr() as *mut u8,
-            cwd_ustr.Length as usize,
+            char_count * 2,
             &mut bytes_read,
         );
         if ok == 0 { return None; }
@@ -3831,6 +4502,70 @@ pub mod process_info {
         } else {
             Some(trimmed.to_string())
         }
+    }
+
+    unsafe fn read_remote<T>(h: isize, address: isize) -> Option<T> {
+        let mut value: T = std::mem::zeroed();
+        let mut bytes_read: usize = 0;
+        let ok = ReadProcessMemory(
+            h,
+            address,
+            &mut value as *mut T as *mut u8,
+            std::mem::size_of::<T>(),
+            &mut bytes_read,
+        );
+        if ok == 0 { None } else { Some(value) }
+    }
+
+    /// Address of the 32-bit PEB, or `None` for a process that is not WOW64.
+    unsafe fn wow64_peb_address(h: isize) -> Option<isize> {
+        let mut peb32: isize = 0;
+        let mut ret_len: u32 = 0;
+        let status = NtQueryInformationProcess(
+            h,
+            26, // ProcessWow64Information
+            &mut peb32 as *mut isize as *mut u8,
+            std::mem::size_of::<isize>() as u32,
+            &mut ret_len,
+        );
+        if status != 0 || peb32 == 0 { None } else { Some(peb32) }
+    }
+
+    /// `(Buffer, Length)` of `CurrentDirectory.DosPath` from the 32-bit PEB.
+    /// PEB32: offset 0x10 = ProcessParameters (u32).
+    /// RTL_USER_PROCESS_PARAMETERS32: offset 0x24 = CurrentDirectory.DosPath.
+    unsafe fn wow64_cwd_string(h: isize, peb32: isize) -> Option<(isize, u16)> {
+        let params: u32 = read_remote(h, peb32 + 0x10)?;
+        if params == 0 { return None; }
+        let ustr: UNICODE_STRING32 = read_remote(h, params as isize + 0x24)?;
+        Some((ustr.Buffer as isize, ustr.Length))
+    }
+
+    /// `(Buffer, Length)` of `CurrentDirectory.DosPath` from the PEB that
+    /// matches psmux's own bitness.
+    unsafe fn native_cwd_string(h: isize) -> Option<(isize, u16)> {
+        let mut pbi: PROCESS_BASIC_INFORMATION = std::mem::zeroed();
+        let mut ret_len: u32 = 0;
+        let status = NtQueryInformationProcess(
+            h,
+            0, // ProcessBasicInformation
+            &mut pbi as *mut _ as *mut u8,
+            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            &mut ret_len,
+        );
+        if status != 0 || pbi.PebBaseAddress == 0 { return None; }
+
+        // PEB layout (x64): offset 0x20 = ProcessParameters pointer
+        // PEB layout (x86): offset 0x10 = ProcessParameters pointer
+        let params_ptr_offset = if std::mem::size_of::<usize>() == 8 { 0x20 } else { 0x10 };
+        let params: isize = read_remote(h, pbi.PebBaseAddress + params_ptr_offset)?;
+        if params == 0 { return None; }
+
+        // RTL_USER_PROCESS_PARAMETERS CurrentDirectory.DosPath:
+        // x64 offset 0x38, x86 offset 0x24
+        let cwd_offset = if std::mem::size_of::<usize>() == 8 { 0x38 } else { 0x24 };
+        let ustr: UNICODE_STRING = read_remote(h, params + cwd_offset)?;
+        Some((ustr.Buffer, ustr.Length))
     }
 
     /// Append a line to ~/.psmux/autorename.log (first 100 entries only).
@@ -3940,7 +4675,8 @@ pub mod process_info {
 
     /// Shared tail of both `get_deepest_foreground_process_name` variants.
     fn resolve_deepest_foreground(pid: u32, entries: ProcTable) -> Option<String> {
-        let (leaf_pid, snapshot_name) = deepest_descendant(&entries, pid)?;
+        let (leaf_pid, snapshot_name) =
+            deepest_descendant(&entries, pid, &mut |p| entries.creation_of(p))?;
         // The snapshot name is lowercased and carries `.exe`; the live query
         // gives the real casing. Fall back to the snapshot when the leaf is
         // gone or unopenable (an elevated process) rather than reporting the
@@ -3956,27 +4692,26 @@ pub mod process_info {
     ///
     /// Highest PID is this module's established "most recently created"
     /// heuristic (Windows exposes no console foreground process group, and
-    /// Toolhelp32 carries no creation time). The iteration guard stops a
-    /// pathological loop from PID reuse inside one snapshot.
+    /// Toolhelp32 carries no creation time). Each level only considers
+    /// GENUINE children (`proc_tree`): a survivor whose dead parent's pid was
+    /// recycled into this pane (the `vctip.exe` an MSVC link leaves behind,
+    /// `explorer.exe`) is older than the pane process and is not followed.
+    /// An unknown creation time is not followed either: a pane descendant
+    /// runs under the server's token, so "unknown" means it already exited,
+    /// and the parent is then the honest answer.  `MAX_CHAIN` stops a
+    /// pathological loop.
     fn deepest_descendant(
-        entries: &[(u32, u32, String)],
+        entries: &[ProcRowT],
         root_pid: u32,
+        creation_of: super::proc_tree::CreationOf<'_>,
     ) -> Option<(u32, String)> {
-        let mut cur = root_pid;
-        let mut leaf: Option<(u32, String)> = None;
-        for _ in 0..64 {
-            let next = entries.iter()
-                .filter(|(pid, ppid, name)| *ppid == cur && *pid != cur && !is_system_exe(name))
-                .max_by_key(|(pid, _, _)| *pid);
-            match next {
-                Some((pid, _, name)) => {
-                    cur = *pid;
-                    leaf = Some((*pid, name.clone()));
-                }
-                None => break,
-            }
-        }
-        leaf
+        super::proc_tree::deepest_genuine_descendant(
+            entries,
+            root_pid,
+            creation_of,
+            &|r: &ProcRowT| !is_system_exe(&r.2),
+        )
+        .map(|r| (r.0, r.2.clone()))
     }
 
     /// Is a VT bridge (`wsl.exe`, `wslhost.exe`, `ssh.exe`, a distro launcher)
@@ -3999,21 +4734,32 @@ pub mod process_info {
             Some(t) => t,
             None => return false,
         };
-        let mut queue: Vec<u32> = vec![root_pid];
-        let mut head = 0;
-        while head < queue.len() {
-            let parent = queue[head];
-            head += 1;
-            for (pid, ppid, name) in entries.iter() {
-                if *ppid == parent && *pid != root_pid && !queue.contains(pid) {
-                    if is_vt_bridge_exe(name) {
-                        return true;
-                    }
-                    queue.push(*pid);
-                }
-            }
-        }
-        false
+        tree_has_vt_bridge(&entries, root_pid, &mut |p| entries.creation_of(p))
+    }
+
+    /// The walk both bridge questions share (`tree_has_vt_bridge_cached` on
+    /// the render path, `has_vt_bridge_descendant` for Ctrl+C and mouse
+    /// transport): breadth first over the pane's GENUINE descendants only.
+    ///
+    /// A stale edge here is not a cosmetic error.  `explorer.exe` always
+    /// carries the pid of the long dead userinit as its parent; a pane shell
+    /// that is handed that pid would otherwise adopt every program on the
+    /// desktop, and any `wsl.exe` / `ssh.exe` among them would make this pane
+    /// trust OSC 7 over its own PEB, route its mouse as VT, and drop the
+    /// CTRL_C_EVENT that a plain shell needs.  An unknown creation time is not
+    /// followed: a bridge the pane started runs under the server's token and
+    /// is always queryable, so an unqueryable one has exited or is not ours.
+    fn tree_has_vt_bridge(
+        entries: &[ProcRowT],
+        root_pid: u32,
+        creation_of: super::proc_tree::CreationOf<'_>,
+    ) -> bool {
+        let mut found = false;
+        super::proc_tree::genuine_descendants(entries, root_pid, creation_of, &mut |r| {
+            found = is_vt_bridge_exe(&r.2);
+            found
+        });
+        found
     }
 
     /// Get the CWD of the foreground process in the pane.
@@ -4072,47 +4818,47 @@ pub mod process_info {
         };
 
         autorename_log(&format!("root={} snapshot_entries={}", root_pid, entries.len()));
+        foreground_child_in(&entries, root_pid, &mut |p| entries.creation_of(p))
+    }
 
-        // Immediate children of root_pid, skipping system processes.
-        let direct: Vec<(u32, String)> = entries.iter()
-            .filter(|(_, ppid, name)| *ppid == root_pid && !is_system_exe(name))
-            .map(|(pid, _, name)| (*pid, name.clone()))
-            .collect();
-
-        for (pid, name) in &direct {
-            autorename_log(&format!("  direct_child: pid={} name={}", pid, name));
-        }
-
-        if direct.is_empty() {
+    /// The pure core of [`find_foreground_child_pid`], creation time source
+    /// injected.  Only GENUINE children count (`proc_tree`): a survivor whose
+    /// dead parent's pid was recycled into this pane is older than the pane
+    /// process, and adopting it named the window after it (automatic-rename),
+    /// reported ITS working directory as `#{pane_current_path}` (so
+    /// `split-window -c` opened in the wrong folder), and fed the wheel's
+    /// legacy pager check the wrong name.  Unknown creation time: not followed
+    /// (an exited child), the same rule as every other walk in this module.
+    fn foreground_child_in(
+        entries: &[ProcRowT],
+        root_pid: u32,
+        creation_of: super::proc_tree::CreationOf<'_>,
+    ) -> Option<u32> {
+        let not_system = |r: &ProcRowT| !is_system_exe(&r.2);
+        // Pick the immediate child.  When several exist, prefer the largest
+        // PID (most recently created) among the genuine ones.
+        let Some(direct) = super::proc_tree::highest_genuine_child(
+            entries, root_pid, &mut *creation_of, &not_system,
+        ) else {
             autorename_log(&format!("root={} no_direct_children", root_pid));
             return None;
-        }
-
-        // Pick the immediate child.  When multiple exist, prefer the
-        // largest PID (most recently created).
-        let (mut chosen_pid, chosen_name) = direct.iter()
-            .max_by_key(|(pid, _)| *pid)
-            .map(|(pid, name)| (*pid, name.clone()))
-            .unwrap();
+        };
+        let mut chosen_pid = direct.0;
+        let chosen_name = &direct.2;
 
         autorename_log(&format!("root={} immediate_child={} name={}", root_pid, chosen_pid, chosen_name));
 
         // If the immediate child is a known wrapper (cmd, bash, npx, ...),
         // look one level deeper for the real program.
-        if is_wrapper_exe(&chosen_name) {
-            let grandchildren: Vec<(u32, String)> = entries.iter()
-                .filter(|(_, ppid, name)| *ppid == chosen_pid && !is_system_exe(name))
-                .map(|(pid, _, name)| (*pid, name.clone()))
-                .collect();
-
-            if let Some((gc_pid, gc_name)) = grandchildren.iter()
-                .max_by_key(|(pid, _)| *pid)
-            {
+        if is_wrapper_exe(chosen_name) {
+            if let Some(gc) = super::proc_tree::highest_genuine_child(
+                entries, chosen_pid, &mut *creation_of, &not_system,
+            ) {
                 autorename_log(&format!(
                     "root={} wrapper={} skip_to_grandchild={} name={}",
-                    root_pid, chosen_name, gc_pid, gc_name
+                    root_pid, chosen_name, gc.0, gc.2
                 ));
-                chosen_pid = *gc_pid;
+                chosen_pid = gc.0;
             }
         }
 
@@ -4121,7 +4867,67 @@ pub mod process_info {
     }
 
     /// One `(pid, ppid, lowercased_exe_name)` row per process on the machine.
-    type ProcTable = std::sync::Arc<Vec<(u32, u32, String)>>;
+    type ProcRowT = (u32, u32, String);
+
+    /// A process table plus the creation times its walks have looked up.
+    ///
+    /// Every walk validates the edges it follows by creation time
+    /// (`proc_tree`), and the render path walks the same cached table up to
+    /// several times per frame.  A pid's creation time cannot change while
+    /// one table is the truth, so the lookups are memoised HERE, on the table:
+    /// the memo is created empty with each walk and dropped with the table
+    /// when a refresh replaces it, so it can never outlive the snapshot it
+    /// describes.  A render path walk over a warm table therefore costs hash
+    /// lookups, not `OpenProcess` calls, and the first walk after a refresh
+    /// pays one lookup per edge actually followed (a handful per pane).
+    pub(crate) struct ProcSnapshot {
+        rows: Vec<ProcRowT>,
+        creation: std::sync::Mutex<std::collections::HashMap<u32, Option<u64>>>,
+    }
+
+    impl ProcSnapshot {
+        /// Creation time of `pid`, memoised for the life of this table.
+        pub(crate) fn creation_of(&self, pid: u32) -> Option<u64> {
+            if let Some(hit) = self
+                .creation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid)
+            {
+                return *hit;
+            }
+            // Query outside the lock; a racing duplicate query is harmless
+            // (same pid, same answer).
+            let created = super::process_kill::process_creation_time(pid);
+            self.creation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid, created);
+            created
+        }
+
+        /// How many creation times this table has memoised (tests and the
+        /// micro benchmark read it).
+        #[cfg(test)]
+        pub(crate) fn memo_len(&self) -> usize {
+            self.creation.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    impl From<Vec<ProcRowT>> for ProcSnapshot {
+        fn from(rows: Vec<ProcRowT>) -> Self {
+            ProcSnapshot { rows, creation: std::sync::Mutex::new(std::collections::HashMap::new()) }
+        }
+    }
+
+    impl std::ops::Deref for ProcSnapshot {
+        type Target = Vec<ProcRowT>;
+        fn deref(&self) -> &Self::Target {
+            &self.rows
+        }
+    }
+
+    type ProcTable = std::sync::Arc<ProcSnapshot>;
 
     static PROC_TABLE_CACHE: std::sync::LazyLock<
         std::sync::Mutex<Option<(std::time::Instant, ProcTable)>>,
@@ -4311,7 +5117,7 @@ pub mod process_info {
             entries
         };
 
-        let table: ProcTable = std::sync::Arc::new(entries);
+        let table: ProcTable = std::sync::Arc::new(ProcSnapshot::from(entries));
         // Publish even for a ZERO-max_age caller: it paid for the walk, so a
         // later render-path caller may as well reuse it. Recover a poisoned lock
         // here too (see the read site above) so a panic elsewhere cannot leave
@@ -4403,7 +5209,7 @@ pub mod process_info {
     /// case the caller falls back to the pane's root child pid.
     pub fn foreground_leaf_pid(root_pid: u32) -> Option<u32> {
         let entries = process_table(std::time::Duration::ZERO)?;
-        deepest_descendant(&entries, root_pid).map(|(pid, _)| pid)
+        deepest_descendant(&entries, root_pid, &mut |p| entries.creation_of(p)).map(|(pid, _)| pid)
     }
 
     /// Is `pid` the pane root itself or one of its descendants (issue #613)?
@@ -4419,24 +5225,15 @@ pub mod process_info {
         let Some(entries) = process_table(std::time::Duration::from_millis(250)) else {
             return false;
         };
-        let mut cur = pid;
-        // Same iteration guard as `deepest_descendant`: a snapshot taken across
-        // PID reuse can contain a parent cycle, and this must terminate.
-        for _ in 0..64 {
-            match entries.iter().find(|(p, _, _)| *p == cur) {
-                Some((_, ppid, _)) => {
-                    if *ppid == root_pid {
-                        return true;
-                    }
-                    if *ppid == 0 || *ppid == cur {
-                        return false;
-                    }
-                    cur = *ppid;
-                }
-                None => return false,
-            }
-        }
-        false
+        // Every step up validates its edge (`proc_tree::is_genuine_descendant`).
+        // Without that, the reuse this function exists to catch came straight
+        // back one level up: an unrelated process holding the owner's recycled
+        // pid, whose own dead parent's pid had been recycled into this pane,
+        // kept the latch alive.  Unknown creation time: not in the tree (the
+        // owner exited, which is exactly when the latch must expire).
+        super::proc_tree::is_genuine_descendant(&entries, root_pid, pid, &mut |p| {
+            entries.creation_of(p)
+        })
     }
 
     /// True when the pane's deepest foreground process is a VT bridge
@@ -4462,7 +5259,8 @@ pub mod process_info {
 
         // Descend to the deepest foreground leaf, skipping system processes
         // (see `deepest_descendant`).
-        let leaf_name = deepest_descendant(&entries, root_pid).map(|(_, name)| name);
+        let leaf_name = deepest_descendant(&entries, root_pid, &mut |p| entries.creation_of(p))
+            .map(|(_, name)| name);
 
         // The process whose Ctrl+C behavior matters is the deepest
         // foreground leaf.  If the root has no children, classify the root
@@ -4487,9 +5285,27 @@ pub mod process_info {
             Some(t) => t,
             None => return false,
         };
-        !entries.iter().any(|(pid, ppid, name)| {
-            *ppid == root_pid && *pid != root_pid && !is_system_exe(name)
-        })
+        fell_back_to_root_in(&entries, root_pid, &mut |p| entries.creation_of(p))
+    }
+
+    /// Pure core of [`foreground_fell_back_to_root`].  It must count children
+    /// exactly the way `deepest_descendant` does, genuine edges only: a
+    /// survivor whose dead parent's pid was recycled into the pane shell would
+    /// otherwise make a childless shell look busy, and the #579 boot window
+    /// guard (which only runs on the childless fallback) would stand down
+    /// while a booting wsl.exe is exposed to the CTRL_C_EVENT broadcast.
+    fn fell_back_to_root_in(
+        entries: &[ProcRowT],
+        root_pid: u32,
+        creation_of: super::proc_tree::CreationOf<'_>,
+    ) -> bool {
+        super::proc_tree::highest_genuine_child(
+            entries,
+            root_pid,
+            creation_of,
+            &|r: &ProcRowT| !is_system_exe(&r.2),
+        )
+        .is_none()
     }
 
     /// True when a VT bridge CLIENT executable (wsl.exe, ssh.exe,
@@ -4811,25 +5627,7 @@ pub mod process_info {
             Some(t) => t,
             None => return false,
         };
-
-        // BFS from root_pid to check all descendants
-        let mut queue: Vec<u32> = vec![root_pid];
-        let mut head = 0;
-        while head < queue.len() {
-            let parent = queue[head];
-            head += 1;
-            for (pid, ppid, name) in entries.iter() {
-                if *ppid == parent && *pid != root_pid
-                    && !queue.contains(pid)
-                {
-                    if is_vt_bridge_exe(name) {
-                        return true;
-                    }
-                    queue.push(*pid);
-                }
-            }
-        }
-        false
+        tree_has_vt_bridge(&entries, root_pid, &mut |p| entries.creation_of(p))
     }
 
     // Path is relative to src/platform/process_info/ — an inline module inside a
@@ -4844,12 +5642,20 @@ pub mod process_info {
     mod tests_issue579_any_vt_bridge;
 
     #[cfg(test)]
+    #[path = "../../../tests-rs/test_proc_tree_pid_reuse.rs"]
+    mod tests_proc_tree_pid_reuse;
+
+    #[cfg(test)]
     #[path = "../../../tests-rs/test_ctrlc_bridge_recency.rs"]
     mod tests_ctrlc_bridge_recency;
 
     #[cfg(test)]
     #[path = "../../../tests-rs/test_issue638_nvim_terminal_ctrlc.rs"]
     mod tests_issue638_nvim_terminal_ctrlc;
+
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_issue807_wow64_cwd.rs"]
+    mod tests_issue807_wow64_cwd;
 }
 
 #[cfg(not(windows))]
@@ -5662,6 +6468,262 @@ pub mod caret {
     pub fn destroy() {}
 }
 
+/// Ctrl+Wheel font zoom for the hosting Windows Terminal.
+///
+/// While an app has VT mouse reporting on, Windows Terminal sends Ctrl+Wheel
+/// to the app as a mouse event instead of zooming (`_canSendVTMouseInput` only
+/// lets Shift bypass it), and psmux always has mouse reporting on.  There is no
+/// VT sequence that changes the font size, so the zoom is handed back as the
+/// key Windows Terminal binds to the same action by default:
+///
+/// ```text
+///   { "keys": "ctrl+numpad_plus",  "id": "Terminal.IncreaseFontSize" }   delta  1
+///   { "keys": "ctrl+numpad_minus", "id": "Terminal.DecreaseFontSize" }   delta -1
+/// ```
+///
+/// Its own wheel zoom also moves the size by 1 per notch.  The numpad keys are
+/// used instead of `ctrl+plus` / `ctrl+minus` because their virtual keys do not
+/// depend on the keyboard layout.
+pub mod terminal_zoom {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+    /// The zoom a wheel event asks for: `Some(true)` in, `Some(false)` out,
+    /// `None` for every event that keeps its old meaning.  Only a wheel notch
+    /// with exactly Ctrl held counts: Ctrl+Alt is also how AltGr arrives, and
+    /// Ctrl+Shift is Windows Terminal's opacity gesture, so both stay scrolls.
+    pub fn wheel_zoom_direction(me: &MouseEvent) -> Option<bool> {
+        if me.modifiers != KeyModifiers::CONTROL {
+            return None;
+        }
+        match me.kind {
+            MouseEventKind::ScrollUp => Some(true),
+            MouseEventKind::ScrollDown => Some(false),
+            _ => None,
+        }
+    }
+
+    pub use imp::request;
+
+    /// The `settings.json` of the Windows Terminal running from `exe`: a
+    /// portable install keeps it beside the executable, the Store and Preview
+    /// packages in their package folder, and an unpackaged install under
+    /// `%LOCALAPPDATA%\Microsoft\Windows Terminal`.
+    pub fn wt_settings_path(exe: &std::path::Path, local_app_data: &std::path::Path) -> std::path::PathBuf {
+        let dir = exe.parent().unwrap_or(exe);
+        if dir.join(".portable").exists() {
+            return dir.join("settings").join("settings.json");
+        }
+        let exe_lower = exe.to_string_lossy().to_ascii_lowercase();
+        let package = if exe_lower.contains("\\microsoft.windowsterminalpreview_") {
+            Some("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe")
+        } else if exe_lower.contains("\\microsoft.windowsterminal_") {
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+        } else {
+            None
+        };
+        match package {
+            Some(p) => local_app_data.join("Packages").join(p).join("LocalState").join("settings.json"),
+            None => local_app_data.join("Microsoft").join("Windows Terminal").join("settings.json"),
+        }
+    }
+
+    /// Whether a Windows Terminal `settings.json` leaves Ctrl+Wheel zoom on.
+    /// Windows Terminal zooms on Ctrl+Wheel unless the user sets
+    /// `"experimental.scrollToZoom": false` (measured on 1.24: a settings file
+    /// without the key zooms), so only an explicit `false` turns it off.  The
+    /// opt in is psmux's own `ctrl-wheel-zoom` option; this only respects a
+    /// user who switched the terminal's wheel zoom off.
+    pub fn scroll_to_zoom_enabled(settings: &str) -> bool {
+        scroll_to_zoom_setting(settings) != Some(false)
+    }
+
+    /// The value of `"experimental.scrollToZoom"` in a Windows Terminal
+    /// `settings.json`, or `None` when the key is absent.  The file is JSON
+    /// with comments, so comments outside strings are dropped before looking
+    /// for the key.
+    pub fn scroll_to_zoom_setting(settings: &str) -> Option<bool> {
+        let mut text = String::with_capacity(settings.len());
+        let mut chars = settings.chars().peekable();
+        let mut in_str = false;
+        while let Some(c) = chars.next() {
+            if in_str {
+                text.push(c);
+                if c == '\\' {
+                    if let Some(n) = chars.next() { text.push(n); }
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                while chars.peek().map_or(false, |&n| n != '\n') {
+                    chars.next();
+                }
+            } else if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                let mut prev = '\0';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' { break; }
+                    prev = n;
+                }
+                text.push(' ');
+            } else {
+                if c == '"' { in_str = true; }
+                text.push(c);
+            }
+        }
+        const KEY: &str = "\"experimental.scrollToZoom\"";
+        let mut value = None;
+        let mut rest = text.as_str();
+        while let Some(i) = rest.find(KEY) {
+            rest = &rest[i + KEY.len()..];
+            if let Some(v) = rest.trim_start().strip_prefix(':') {
+                // The last occurrence wins, as for a repeated JSON key.
+                let v = v.trim_start();
+                if v.starts_with("true") {
+                    value = Some(true);
+                } else if v.starts_with("false") {
+                    value = Some(false);
+                }
+            }
+        }
+        value
+    }
+
+    #[cfg(not(windows))]
+    mod imp {
+        pub fn request(_zoom_in: bool) -> bool { false }
+    }
+
+    #[cfg(windows)]
+    mod imp {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> isize;
+            fn GetClassNameW(hWnd: isize, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+            fn GetAncestor(hwnd: isize, gaFlags: u32) -> isize;
+            fn GetAsyncKeyState(vKey: i32) -> i16;
+            fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+            fn keybd_event(bVk: u8, bScan: u8, dwFlags: u32, dwExtraInfo: usize);
+            fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> isize;
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+            fn QueryFullProcessImageNameW(hProcess: isize, dwFlags: u32, lpExeName: *mut u16, lpdwSize: *mut u32) -> i32;
+            fn CloseHandle(hObject: isize) -> i32;
+        }
+
+        const WT_WINDOW_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+        const GA_ROOTOWNER: u32 = 3;
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+        const VK_CONTROL: u8 = 0x11;
+        const VK_ADD: u8 = 0x6B;
+        const VK_SUBTRACT: u8 = 0x6D;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        /// Whether the foreground window is the Windows Terminal hosting this
+        /// client.  The pseudo console window is owned by its terminal window on
+        /// current Windows Terminal builds, and that link is required: without
+        /// it the foreground terminal could be another Windows Terminal window
+        /// (the wheel reaches an unfocused window under the pointer), and the
+        /// synthesized zoom key would land there.  Returns that window.
+        fn hosting_terminal_foreground() -> Option<isize> {
+            // A client reached over SSH must never type into the local desktop.
+            if std::env::var_os("WT_SESSION").is_none()
+                || std::env::var_os("SSH_CONNECTION").is_some()
+                || std::env::var_os("SSH_CLIENT").is_some()
+            {
+                return None;
+            }
+            unsafe {
+                let fg = GetForegroundWindow();
+                if fg == 0 {
+                    return None;
+                }
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+                if n <= 0 || String::from_utf16_lossy(&buf[..n as usize]) != WT_WINDOW_CLASS {
+                    return None;
+                }
+                let console = GetConsoleWindow();
+                if console == 0 || GetAncestor(console, GA_ROOTOWNER) != fg {
+                    return None;
+                }
+                Some(fg)
+            }
+        }
+
+        /// Full path of the executable that owns `hwnd`.
+        fn window_exe(hwnd: isize) -> Option<std::path::PathBuf> {
+            unsafe {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == 0 {
+                    return None;
+                }
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h == 0 {
+                    return None;
+                }
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(h);
+                if ok == 0 {
+                    return None;
+                }
+                Some(String::from_utf16_lossy(&buf[..len as usize]).into())
+            }
+        }
+
+        /// Whether the Windows Terminal that owns `hwnd` still has its
+        /// Ctrl+Wheel zoom on (`experimental.scrollToZoom` not set to false).
+        /// A settings file psmux cannot find or read means the terminal's
+        /// default, which is on.  Read on every notch, so toggling it in the
+        /// settings applies without a restart.
+        fn scroll_to_zoom_on(hwnd: isize) -> bool {
+            let Some(exe) = window_exe(hwnd) else { return true };
+            let Some(local) = std::env::var_os("LOCALAPPDATA") else { return true };
+            let path = super::wt_settings_path(&exe, std::path::Path::new(&local));
+            std::fs::read_to_string(path)
+                .map_or(true, |text| super::scroll_to_zoom_enabled(&text))
+        }
+
+        fn tap(vk: u8, up: bool) {
+            unsafe {
+                let scan = MapVirtualKeyW(vk as u32, 0) as u8;
+                keybd_event(vk, scan, if up { KEYEVENTF_KEYUP } else { 0 }, 0);
+            }
+        }
+
+        /// Ask the hosting Windows Terminal to zoom in or out by one step.
+        /// Returns false, sending nothing, when the client is not running in the
+        /// foreground Windows Terminal window or that terminal does not have
+        /// Ctrl+Wheel zoom turned on, so the caller keeps treating the wheel as
+        /// a scroll.
+        pub fn request(zoom_in: bool) -> bool {
+            let Some(fg) = hosting_terminal_foreground() else { return false };
+            if !scroll_to_zoom_on(fg) {
+                return false;
+            }
+            let vk = if zoom_in { VK_ADD } else { VK_SUBTRACT };
+            // The wheel event carried Ctrl, but it may be released by now; press
+            // it only in that case, or releasing it would cut the user's Ctrl hold
+            // and turn the next notch into a plain scroll.
+            let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0;
+            if !ctrl_held { tap(VK_CONTROL, false); }
+            tap(vk, false);
+            tap(vk, true);
+            if !ctrl_held { tap(VK_CONTROL, true); }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests-rs/test_ctrl_wheel_zoom.rs"]
+mod tests_ctrl_wheel_zoom;
+
 /// Last-resort modifier recovery for Enter on terminals that cannot encode one.
 ///
 /// VT has no encoding for a modified Return, so a terminal that has nothing
@@ -5788,6 +6850,11 @@ pub fn ime_restore() {
 }
 
 #[cfg(test)]
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_issue761_server_console_detach.rs"]
+mod tests_issue761_server_console_detach;
+
+#[cfg(test)]
 #[cfg(windows)]
 #[path = "../tests-rs/test_issue265_argv_backslash.rs"]
 mod tests_issue265_argv_backslash;
@@ -5834,6 +6901,9 @@ pub fn pipe_term_size() -> Option<(u16, u16)> {
 }
 
 /// Maps a ratatui colour onto the crossterm colour crossterm 0.29 writes.
+/// Only the tests use it now, to prove `write_sgr_color` writes the bytes
+/// crossterm would.
+#[cfg(test)]
 fn to_crossterm_color(c: ratatui::style::Color) -> crossterm::style::Color {
     use crossterm::style::Color as C;
     use ratatui::style::Color as R;
@@ -5951,10 +7021,7 @@ where
 {
     use crossterm::cursor::MoveTo;
     use crossterm::queue;
-    use crossterm::style::{
-        Attribute as CtAttribute, Color as CtColor, Print, SetAttribute,
-        SetBackgroundColor, SetForegroundColor,
-    };
+    use crossterm::style::{Attribute as CtAttribute, Print, SetAttribute};
     use ratatui::style::Modifier;
 
     let mut fg = ratatui::style::Color::Reset;
@@ -5962,6 +7029,7 @@ where
     let mut underline_color = ratatui::style::Color::Reset;
     let mut modifier = Modifier::empty();
     let mut ul_style: u8 = 0;
+    let mut overline = false;
     let mut last_pos: Option<(u16, u16)> = None;
     for (x, y, cell) in content {
         if !matches!(last_pos, Some((px, py)) if x == px + 1 && y == py) {
@@ -5996,12 +7064,20 @@ where
             ul_style = cell_ul;
         }
 
+        // SGR 53 overline, from its smuggled bit (crate::rendering). The
+        // modifier diff never writes `0`, so it cannot have cleared it.
+        let cell_overline = crate::rendering::overline_of(cell.modifier);
+        if cell_overline != overline {
+            w.write_all(if cell_overline { b"\x1b[53m" } else { b"\x1b[55m" })?;
+            overline = cell_overline;
+        }
+
         if cell.fg != fg {
-            queue!(*w, SetForegroundColor(to_crossterm_color(cell.fg)))?;
+            write_sgr_color(w, 38, cell.fg)?;
             fg = cell.fg;
         }
         if cell.bg != bg {
-            queue!(*w, SetBackgroundColor(to_crossterm_color(cell.bg)))?;
+            write_sgr_color(w, 48, cell.bg)?;
             bg = cell.bg;
         }
         if cell.underline_color != underline_color {
@@ -6012,13 +7088,63 @@ where
         queue!(*w, Print(cell.symbol()))?;
     }
 
-    queue!(
-        *w,
-        SetForegroundColor(CtColor::Reset),
-        SetBackgroundColor(CtColor::Reset),
-    )?;
+    write_sgr_color(w, 38, ratatui::style::Color::Reset)?;
+    write_sgr_color(w, 48, ratatui::style::Color::Reset)?;
     write_underline_color(w, ratatui::style::Color::Reset)?;
     queue!(*w, SetAttribute(CtAttribute::Reset))
+}
+
+/// Writes an SGR 38 (foreground) or 48 (background) colour, byte for byte
+/// what crossterm's `SetForegroundColor` / `SetBackgroundColor` write.
+///
+/// Not through crossterm on purpose: crossterm's `Colored` writes NOTHING
+/// when `NO_COLOR` is set in the environment (crossterm 0.29
+/// `style/types/colored.rs`, `ansi_color_disabled_memoized`), so a user who
+/// exported `NO_COLOR` got a client that drew every pane, border and status
+/// line without colour.  `NO_COLOR` asks a program not to colour its own
+/// output; a multiplexer relaying its panes' colours is not that, and tmux
+/// has no `NO_COLOR` handling at all.  The panes still inherit `NO_COLOR`
+/// and honour it themselves.
+fn write_sgr_color<W: std::io::Write>(
+    w: &mut W,
+    base: u8,
+    color: ratatui::style::Color,
+) -> std::io::Result<()> {
+    use ratatui::style::Color as R;
+    match color {
+        R::Reset => write!(w, "\x1b[{}m", base + 1),
+        R::Rgb(r, g, b) => write!(w, "\x1b[{base};2;{r};{g};{b}m"),
+        other => match ansi_index(other) {
+            Some(idx) => write!(w, "\x1b[{base};5;{idx}m"),
+            None => Ok(()),
+        },
+    }
+}
+
+/// The 256 colour palette index of a named or indexed ratatui colour, the
+/// same numbers crossterm writes for them.
+fn ansi_index(color: ratatui::style::Color) -> Option<u8> {
+    use ratatui::style::Color as R;
+    Some(match color {
+        R::Black => 0,
+        R::Red => 1,
+        R::Green => 2,
+        R::Yellow => 3,
+        R::Blue => 4,
+        R::Magenta => 5,
+        R::Cyan => 6,
+        R::Gray => 7,
+        R::DarkGray => 8,
+        R::LightRed => 9,
+        R::LightGreen => 10,
+        R::LightYellow => 11,
+        R::LightBlue => 12,
+        R::LightMagenta => 13,
+        R::LightCyan => 14,
+        R::White => 15,
+        R::Indexed(i) => i,
+        R::Reset | R::Rgb(..) => return None,
+    })
 }
 
 /// Writes the SGR 58 underline colour in the COLON subparameter form, and SGR
@@ -6042,29 +7168,10 @@ fn write_underline_color<W: std::io::Write>(
         R::Rgb(r, g, b) => {
             write!(w, "\x1b[58:2::{r}:{g}:{b}m")
         }
-        other => {
-            let idx = match other {
-                R::Black => 0,
-                R::Red => 1,
-                R::Green => 2,
-                R::Yellow => 3,
-                R::Blue => 4,
-                R::Magenta => 5,
-                R::Cyan => 6,
-                R::Gray => 7,
-                R::DarkGray => 8,
-                R::LightRed => 9,
-                R::LightGreen => 10,
-                R::LightYellow => 11,
-                R::LightBlue => 12,
-                R::LightMagenta => 13,
-                R::LightCyan => 14,
-                R::White => 15,
-                R::Indexed(i) => i,
-                _ => return Ok(()),
-            };
-            write!(w, "\x1b[58:5:{idx}m")
-        }
+        other => match ansi_index(other) {
+            Some(idx) => write!(w, "\x1b[58:5:{idx}m"),
+            None => Ok(()),
+        },
     }
 }
 
@@ -6100,6 +7207,11 @@ impl<W: std::io::Write> PsmuxBackend<W> {
         if let Some(p) = pos {
             self.cursor.request(Some(p));
         }
+    }
+
+    /// Ask for the hidden cursor to rest at `pos` (0-based) when the frame ends.
+    pub fn park_cursor(&mut self, pos: (u16, u16)) {
+        self.cursor.request_park(pos);
     }
 
     /// Bytes that must follow the frame content inside the same write but do
@@ -6158,13 +7270,16 @@ pub struct HostCursor {
     want: Option<(u16, u16)>,
     /// ratatui asked for show_cursor without a position yet.
     want_show_here: bool,
+    /// Where a hidden cursor should rest when the frame ends (tmux moves the
+    /// cursor even with DECTCEM off, and IME composition anchors to it).
+    park: Option<(u16, u16)>,
 }
 
 impl Default for HostCursor {
     fn default() -> Self {
         // Unknown host state: assume visible and unplaced so the first frame
         // hides before drawing and positions explicitly.
-        Self { shown: true, at: None, in_frame: false, want: None, want_show_here: false }
+        Self { shown: true, at: None, in_frame: false, want: None, want_show_here: false, park: None }
     }
 }
 
@@ -6173,6 +7288,12 @@ impl HostCursor {
         self.in_frame = true;
         self.want = None;
         self.want_show_here = false;
+        self.park = None;
+    }
+
+    /// Where the cursor rests while hidden at the end of this frame.
+    pub fn request_park(&mut self, pos: (u16, u16)) {
+        self.park = Some(pos);
     }
 
     pub fn in_frame(&self) -> bool {
@@ -6239,9 +7360,18 @@ impl HostCursor {
                         out.extend_from_slice(b"\x1b[?25h");
                         self.shown = true;
                     }
-                } else if self.shown {
-                    out.extend_from_slice(b"\x1b[?25l");
-                    self.shown = false;
+                } else {
+                    if self.shown {
+                        out.extend_from_slice(b"\x1b[?25l");
+                        self.shown = false;
+                    }
+                    if let Some((x, y)) = self.park {
+                        if self.at != Some((x, y)) {
+                            use std::io::Write as _;
+                            let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+                            self.at = Some((x, y));
+                        }
+                    }
                 }
             }
         }
@@ -6376,8 +7506,20 @@ impl<W: std::io::Write> ratatui::backend::Backend for PsmuxBackend<W> {
 mod tests_issue697_cursor_flicker;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue726_hidden_cursor_ime_park.rs"]
+mod tests_issue726_hidden_cursor_ime_park;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue589_undercurl.rs"]
 mod tests_issue589_undercurl;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_sgr_bold_dim_overline.rs"]
+mod tests_sgr_bold_dim_overline;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_no_color_client.rs"]
+mod tests_no_color_client;
 
 #[cfg(all(test, windows))]
 #[path = "../tests-rs/test_issue599_data_root_mutex.rs"]

@@ -125,9 +125,6 @@ const ARGS_TEMPLATES: &[(&str, &str, &str)] = &[
     // psmux-only commands.  tmux has no cmd_entry for these, so the templates
     // come from psmux's own handlers (docs/tmux_args_reference.md is the
     // per-command flag list psmux actually parses).
-    ("choose-session",        "",           "F:f:K:kNO:rt:yZ"),
-    ("choose-window",         "",           "F:f:K:kNO:rt:yZ"),
-    ("server-info",           "info",       ""),
     ("send-paste",            "",           "t:"),
 ];
 
@@ -146,8 +143,6 @@ const PSMUX_EXTRA_FLAGS: &[(&str, &str)] = &[
 /// Aliases psmux accepts that tmux does not define, mapped to the canonical
 /// command whose template they share (docs/tmux_args_reference.md).
 const EXTRA_ALIASES: &[(&str, &str)] = &[
-    ("split-pane", "split-window"),
-    ("splitp", "split-window"),
     ("kill-ses", "kill-session"),
     ("a", "attach-session"),
     ("at", "attach-session"),
@@ -185,6 +180,12 @@ fn args_entry(command: &str) -> Option<&'static (&'static str, &'static str, &'s
     ARGS_TEMPLATES
         .iter()
         .find(|(name, alias, _)| *name == canonical || (!alias.is_empty() && *alias == canonical))
+}
+
+/// The full name of `command`, resolving aliases (`display` is
+/// `display-message`), as tmux's cmd_find gives entry->name.
+pub fn full_command_name(command: &str) -> Option<&'static str> {
+    args_entry(command).map(|(name, _, _)| *name)
 }
 
 /// The tmux `.args` template for `command`, resolving aliases.
@@ -307,6 +308,213 @@ pub fn validate_flag_arguments<S: AsRef<str>>(command: &str, args: &[S]) -> Resu
     Ok(())
 }
 
+/// The first flag letter in `args` (the tokens after the command name) that
+/// `command`'s template does not declare, read the way tmux's args_parse
+/// reads them: only the flag region counts (it ends at `--`, a bare `-` and
+/// the first operand), a value-taking letter ends its cluster and takes the
+/// rest of the token or the next token. tmux refuses such a command with
+/// "unknown flag -X"; psmux used to print the token as message text
+/// (`display -p -x hello` printed `-x hello`). `None` for a command the table
+/// does not know.
+pub fn unknown_flag<S: AsRef<str>>(command: &str, args: &[S]) -> Option<char> {
+    let template = args_template(command)?;
+    let extra = psmux_extra_flags(command);
+    let known = |flag: char| flag.is_ascii_alphanumeric() && (template.contains(flag) || extra.contains(flag));
+    let kind_of = |flag: char| match flag_value_kind(template, flag) {
+        FlagValue::None => flag_value_kind(extra, flag),
+        kind => kind,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_ref();
+        if !token.starts_with('-') || token == "-" || token == "--" {
+            return None;
+        }
+        i += 1;
+        let letters: Vec<char> = token.chars().skip(1).collect();
+        for (k, &flag) in letters.iter().enumerate() {
+            if !known(flag) {
+                return Some(flag);
+            }
+            let kind = kind_of(flag);
+            if kind == FlagValue::None {
+                continue;
+            }
+            if k + 1 == letters.len() {
+                if let Some(next) = args.get(i).map(|a| a.as_ref()) {
+                    if !(kind == FlagValue::Optional && looks_like_another_flag(next)) {
+                        i += 1;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// `display-message` arguments read the way tmux's args_parse reads them with
+/// the template `aCc:d:lINpt:F:v` (cmd-display-message.c).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DisplayMessageArgs {
+    /// `-a`: list the format variables and their values.
+    pub list_all: bool,
+    /// `-C`: keep updating the pane while the message shows (psmux never
+    /// freezes a pane for a message, so this is what it always does).
+    pub no_freeze: bool,
+    /// `-I`: forward stdin to an empty pane.
+    pub input: bool,
+    /// `-l`: print the message unchanged, no format expansion.
+    pub literal: bool,
+    /// `-N`: key presses do not close the message.
+    pub ignore_keys: bool,
+    /// `-p`: print to stdout instead of the status line.
+    pub print: bool,
+    /// `-v`: log the format expansion.
+    pub verbose: bool,
+    pub client: Option<String>,
+    pub delay: Option<String>,
+    pub target: Option<String>,
+    /// `-F format`: the template given as a flag instead of an argument.
+    pub format: Option<String>,
+    /// The operands. tmux takes at most one; psmux has always joined extra
+    /// words with a space, which is kept.
+    pub message: Vec<String>,
+}
+
+impl DisplayMessageArgs {
+    /// The template to expand: the argument, else `-F`, else `None` for the
+    /// default (cmd-display-message.c: `template = args_string(args, 0)` /
+    /// `args_get(args, 'F')`).
+    pub fn template(&self) -> Option<String> {
+        if !self.message.is_empty() {
+            Some(self.message.join(" "))
+        } else {
+            self.format.clone()
+        }
+    }
+}
+
+/// The server's error in a `display-message -p` reply, if the reply is one
+/// (#865). The one shot reply carries output and errors as the same text, so
+/// a printed message that starts with "ERROR" used to exit 1 with the text on
+/// stderr, where tmux prints it and exits 0. The CLI parses the flags and
+/// checks the target before it sends, so the only errors the server can still
+/// answer here are a target that went away in between (one line,
+/// `ERROR: can't find ...`) and the few refusals listed below. Anything else
+/// is output. A template the server
+/// prints as written (no `#`, or `-l`) is output even when it reads like that
+/// error, since the reply is exactly that text.
+pub fn display_reply_error(reply: &str, template: &str, literal: bool) -> Option<String> {
+    let line = reply.trim_end_matches(['\r', '\n']);
+    if line.contains('\n') {
+        return None;
+    }
+    let message = line.trim_start().strip_prefix("ERROR:")?.trim();
+    // What the server's target check (connection.rs validate_target) and
+    // its AUTH step can answer before the command runs.
+    const SERVER_ERRORS: &[&str] = &[
+        "can't find ",
+        "server is shutting down",
+        "no response from server",
+        "Authentication required",
+        "Invalid session key",
+    ];
+    if !SERVER_ERRORS.iter().any(|p| message.starts_with(p)) {
+        return None;
+    }
+    if (literal || !template.contains('#'))
+        && line == crate::util::visual_escape_message(template)
+    {
+        return None;
+    }
+    Some(message.to_string())
+}
+
+/// Parse `display-message` arguments (everything after the command name).
+/// Errors are tmux's: "unknown flag -X", "-X expects an argument", and "only
+/// one of -F or argument must be given".
+pub fn parse_display_message_args<S: AsRef<str>>(args: &[S]) -> Result<DisplayMessageArgs, String> {
+    if let Some(flag) = unknown_flag("display-message", args) {
+        return Err(format!("unknown flag -{}", flag));
+    }
+    validate_flag_arguments("display-message", args)?;
+    let mut out = DisplayMessageArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_ref();
+        if token == "--" {
+            i += 1;
+            break;
+        }
+        if !token.starts_with('-') || token == "-" {
+            break;
+        }
+        i += 1;
+        let body = &token[1..];
+        for (pos, flag) in body.char_indices() {
+            let rest = &body[pos + flag.len_utf8()..];
+            let mut take_value = || -> String {
+                if !rest.is_empty() {
+                    rest.to_string()
+                } else {
+                    let v = args.get(i).map(|a| a.as_ref().to_string()).unwrap_or_default();
+                    i += 1;
+                    v
+                }
+            };
+            match flag {
+                'a' => out.list_all = true,
+                'C' => out.no_freeze = true,
+                'I' => out.input = true,
+                'l' => out.literal = true,
+                'N' => out.ignore_keys = true,
+                'p' => out.print = true,
+                'v' => out.verbose = true,
+                'c' => { out.client = Some(take_value()); break; }
+                'd' => { out.delay = Some(take_value()); break; }
+                't' => { out.target = Some(take_value()); break; }
+                'F' => { out.format = Some(take_value()); break; }
+                _ => {}
+            }
+        }
+    }
+    out.message = args[i.min(args.len())..].iter().map(|a| a.as_ref().to_string()).collect();
+    if out.format.is_some() && !out.message.is_empty() {
+        return Err("only one of -F or argument must be given".to_string());
+    }
+    Ok(out)
+}
+
+/// The format variables `display-message -a` lists, sorted like tmux's: the
+/// names tmux 3.4 prints for `display -p -a` (measured) that psmux's format
+/// expander also knows. Each is printed as `name=value`.
+pub const DISPLAY_ALL_VARIABLES: &[&str] = &[
+    "alternate_on", "alternate_saved_x", "alternate_saved_y", "command", "config_files",
+    "cursor_character", "cursor_flag", "cursor_x", "cursor_y", "history_bytes", "history_limit",
+    "history_size", "host", "host_short", "insert_flag", "keypad_cursor_flag", "keypad_flag",
+    "mouse_all_flag", "mouse_any_flag", "mouse_button_flag", "mouse_sgr_flag",
+    "mouse_standard_flag", "mouse_utf8_flag", "origin_flag", "pane_active", "pane_at_bottom",
+    "pane_at_left", "pane_at_right", "pane_at_top", "pane_bg", "pane_bottom",
+    "pane_current_command", "pane_current_path", "pane_dead", "pane_fg", "pane_format",
+    "pane_height", "pane_id", "pane_in_mode", "pane_index", "pane_input_off", "pane_last",
+    "pane_left", "pane_marked", "pane_marked_set", "pane_path", "pane_pid", "pane_pipe",
+    "pane_right", "pane_search_string", "pane_start_command", "pane_start_path",
+    "pane_synchronized", "pane_tabs", "pane_title", "pane_top", "pane_tty",
+    "pane_unseen_changes", "pane_width", "pid", "scroll_region_lower", "scroll_region_upper",
+    "server_sessions", "session_activity", "session_alerts", "session_attached",
+    "session_created", "session_format", "session_grouped", "session_id",
+    "session_last_attached", "session_many_attached", "session_name", "session_path",
+    "session_stack", "session_windows", "socket_path", "start_time", "user", "version",
+    "window_active", "window_activity", "window_activity_flag", "window_bell_flag",
+    "window_cell_height", "window_cell_width", "window_end_flag", "window_flags",
+    "window_format", "window_height", "window_id", "window_index", "window_last_flag",
+    "window_layout", "window_linked", "window_linked_sessions", "window_linked_sessions_list",
+    "window_name", "window_panes", "window_raw_flags", "window_silence_flag",
+    "window_stack_index", "window_start_flag", "window_visible_layout", "window_width",
+    "window_zoomed_flag", "wrap_flag",
+];
+
 /// Same check for a whole command LINE (command name first), used by the
 /// config-file and key-binding routes where the command arrives as a string.
 pub fn validate_command_line_flags<S: AsRef<str>>(tokens: &[S]) -> Result<(), String> {
@@ -333,38 +541,294 @@ pub fn flag_takes_value(command: &str, flag: char) -> bool {
     kind != FlagValue::None
 }
 
-/// Normalize `-x=VALUE` short-flag forms into `["-x", "VALUE"]`.
+/// The first operand of `command` in `args` (the tokens after the command
+/// name), read the way tmux's getopt reads them (arguments.c:207): flags end at
+/// `--`, at a bare `-` or at the first token that does not start with `-`, a
+/// value-taking flag consumes the rest of its token or the token after it, and
+/// one token can carry several flags.
 ///
-/// tmux accepts both `-t VALUE` (space) and `-t=VALUE` (equals) for
-/// single-character flags.  psmux's parsers only handled the space form.
-/// This function expands the equals form so every downstream comparison
-/// (`arg == "-t"`, `args.windows(2)`, etc.) works without changes.
+/// `rename-window -- '%%'` is the shape that needs it: tmux names the window
+/// after the operand, where reading the first token named it `--`.
+pub fn first_operand<'a>(command: &str, args: &[&'a str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i];
+        if token == "--" {
+            return args.get(i + 1).copied();
+        }
+        let Some(rest) = token.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            return Some(token);
+        };
+        for (at, flag) in rest.char_indices() {
+            if flag_takes_value(command, flag) {
+                if at + flag.len_utf8() == rest.len() {
+                    i += 1;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split clustered short flags into one token per flag, as tmux's getopt
+/// reads them: `-dt %1` becomes `-d -t %1`, and `-t%1` becomes `-t %1`.
 ///
-/// Rules:
+/// For the client arms that rebuild a command line from exact tokens
+/// (`select-pane`, `last-pane`), which otherwise drop a cluster without a word
+/// (`select-pane -dt %2` reached the server as a bare `select-pane`).  A
+/// value-taking flag ends its cluster and takes the rest of the word or the
+/// next argument; `--` and the first non-option end the flags, and what follows
+/// is passed through untouched.  Only for commands whose templates have no
+/// OPTIONAL (`::`) values, which both callers satisfy.
+/// Commands whose arms (CLI, server handler and the in server route of hooks
+/// and bindings) read flags as exact tokens, so a cluster has to be split
+/// before them (#938): `new-window -dt :1` ran `:1` as the shell command,
+/// `kill-window -at :1` killed the ACTIVE window and `list-windows -aF`
+/// dropped its format.  `kill-pane -at %4` is `-a -t %4` (#964).  The other
+/// commands keep reading what they read.
+pub fn splits_flag_clusters(command: &str) -> bool {
+    matches!(
+        canonical_command(command),
+        "select-pane" | "selectp" | "last-pane" | "lastp"
+            | "new-window" | "neww" | "split-window" | "splitw"
+            | "select-window" | "selectw" | "kill-window" | "killw"
+            | "list-windows" | "lsw" | "kill-pane" | "killp"
+    )
+}
+
+/// [`expand_flag_clusters`] for a command [`splits_flag_clusters`] names;
+/// `None` when the command is another one or nothing changes.
+pub fn split_command_flag_clusters<S: AsRef<str>>(command: &str, args: &[S]) -> Option<Vec<String>> {
+    if !splits_flag_clusters(command) {
+        return None;
+    }
+    let split = expand_flag_clusters(command, args);
+    let same = split.len() == args.len()
+        && split.iter().zip(args).all(|(a, b)| a == b.as_ref());
+    (!same).then_some(split)
+}
+
+pub fn expand_flag_clusters<S: AsRef<str>>(command: &str, args: &[S]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_ref();
+        if a == "--" || !a.starts_with('-') || a.len() < 2 {
+            out.extend(args[i..].iter().map(|s| s.as_ref().to_string()));
+            break;
+        }
+        for (pos, c) in a.char_indices().skip(1) {
+            out.push(format!("-{}", c));
+            if flag_takes_value(command, c) {
+                let rest = &a[pos + c.len_utf8()..];
+                if !rest.is_empty() {
+                    out.push(rest.to_string());
+                } else if let Some(v) = args.get(i + 1) {
+                    out.push(v.as_ref().to_string());
+                    i += 1;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Normalize `-x=VALUE` short-flag forms into `["-x", "VALUE"]`, in FLAG
+/// position only.
+///
+/// psmux accepts `-t=VALUE` as a spelling of `-t VALUE` (issue #196:
+/// `has-session -t=NAME`).  The split applies only where tmux's `args_parse`
+/// would read a flag: the global options before the subcommand, and each
+/// command's flag region, which ends at `--`, at a bare `-`, or at the first
+/// operand (arguments.c).  A value-taking flag's own value is never touched
+/// either (`new-window -n -x=foo` names the window `-x=foo`).  Everything
+/// from the first operand on is data: `set @k -x=foo` stores `-x=foo`
+/// verbatim, as tmux does (issue #795; before it the value was rewritten to
+/// `-x foo` at rc 0).
+///
+/// Shape of `args`: either argv (binary name first, then global flags, then
+/// the subcommand) or a command line whose first token is the command.  The
+/// first token is taken as the command when [`args_template`] knows it.
+///
+/// Token rules (unchanged from #196):
 ///   - Only tokens starting with a single `-` (not `--`) are split.
 ///   - The flag letter must be ASCII alphabetic (`-t=foo` yes, `-1=bar` no).
-///   - Long flags (`--name=value`) pass through unchanged.
-///   - Positional tokens without a leading `-` pass through unchanged.
-///   - Bare `-` and degenerate `-=` pass through unchanged.
+///   - Long flags (`--name=value`), bare `-` and degenerate `-=` pass through.
 pub fn normalize_flag_equals(args: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        // Must start with exactly one dash, followed by a single ASCII letter,
-        // then `=`, then at least one character of value.
-        if arg.len() >= 4
-            && arg.starts_with('-')
-            && !arg.starts_with("--")
-        {
-            let bytes = arg.as_bytes();
-            if bytes[1].is_ascii_alphabetic() && bytes[2] == b'=' {
-                out.push(format!("-{}", bytes[1] as char));
-                out.push(arg[3..].to_string());
+    normalize_argv_flags(args, true, false)
+}
+
+/// The flag letter of a `-X=value` token, when `token` has that shape.
+fn equals_flag_letter(token: &str) -> Option<char> {
+    let b = token.as_bytes();
+    (b.len() >= 4 && b[0] == b'-' && b[1].is_ascii_alphabetic() && b[2] == b'=')
+        .then(|| b[1] as char)
+}
+
+/// Does `token` end a command in an argv command list (`a \; b`)?  tmux's
+/// `cmd_parse_from_arguments` ends a command at an argument that ends in `;`
+/// unless the `;` is escaped (cmd-parse.y).  A lone `\;` is a separator too,
+/// as in [`split_command_queue`]: a Windows shell passes it through unchanged.
+fn ends_command(token: &str) -> bool {
+    token == "\\;" || (token.ends_with(';') && !token.ends_with("\\;"))
+}
+
+/// Shared walker for [`normalize_flag_equals`] and
+/// [`normalize_attached_target_flag`]: rewrites only flag-position tokens.
+fn normalize_argv_flags(args: Vec<String>, equals: bool, attached_t: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    // argv shape: a first token that is neither a flag nor a known command is
+    // the binary name.
+    if let Some(first) = args.first() {
+        if !first.starts_with('-') && args_template(first).is_none() {
+            out.push(first.clone());
+            i = 1;
+        }
+    }
+    // Global region: the flags before the subcommand.
+    while i < args.len() {
+        let tok = &args[i];
+        if !tok.starts_with('-') || tok == "-" {
+            break;
+        }
+        if tok == "--" {
+            out.push(tok.clone());
+            i += 1;
+            break;
+        }
+        i += 1;
+        if equals {
+            if let Some(c) = equals_flag_letter(tok) {
+                out.push(format!("-{}", c));
+                out.push(tok[3..].to_string());
                 continue;
             }
         }
-        out.push(arg);
+        out.push(tok.clone());
+        // A detached value of a value-taking global option is not the
+        // subcommand (`-L ns`).
+        if tok.len() == 2 && matches!(tok.as_bytes()[1], b'L' | b'f' | b'S' | b't') {
+            if let Some(v) = args.get(i) {
+                out.push(v.clone());
+                i += 1;
+            }
+        }
+    }
+    // Commands: each runs to the end of argv or to a `;` terminator.
+    while i < args.len() {
+        let command = args[i].clone();
+        out.push(command.clone());
+        i += 1;
+        if ends_command(&command) {
+            continue;
+        }
+        let end = args[i..]
+            .iter()
+            .position(|t| ends_command(t))
+            .map(|p| i + p + 1)
+            .unwrap_or(args.len());
+        normalize_command_flags(&command, &args[i..end], equals, attached_t, &mut out);
+        i = end;
     }
     out
+}
+
+/// Rewrite one command's flag region (`args` is everything after the command
+/// name, up to its terminator).  See [`normalize_flag_equals`].
+fn normalize_command_flags(
+    command: &str,
+    args: &[String],
+    equals: bool,
+    attached_t: bool,
+    out: &mut Vec<String>,
+) {
+    let Some(template) = args_template(command) else {
+        // A command the flag table does not know (user alias, typo): its
+        // operands cannot be told apart, so keep the #196 behaviour up to
+        // `--`.  The command itself errors as unknown anyway.
+        let mut literal = false;
+        for tok in args {
+            if tok == "--" {
+                literal = true;
+            }
+            if !literal {
+                if equals {
+                    if let Some(c) = equals_flag_letter(tok) {
+                        out.push(format!("-{}", c));
+                        out.push(tok[3..].to_string());
+                        continue;
+                    }
+                }
+                if attached_t && tok.len() > 2 && tok.starts_with("-t") && !tok.starts_with("--") {
+                    out.push("-t".to_string());
+                    out.push(tok[2..].to_string());
+                    continue;
+                }
+            }
+            out.push(tok.clone());
+        }
+        return;
+    };
+    let extra = psmux_extra_flags(command);
+    let kind_of = |flag: char| match flag_value_kind(template, flag) {
+        FlagValue::None => flag_value_kind(extra, flag),
+        kind => kind,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" || tok == "-" || !tok.starts_with('-') {
+            break; // end of options, or the first operand: the rest is data
+        }
+        i += 1;
+        if equals {
+            // Only a value-taking letter is split: `-u=1` for a boolean `-u`
+            // (or a letter the command does not have) would otherwise turn
+            // into a flag plus a stray operand. Left whole, the command's
+            // parser sees the token as written.
+            if let Some(c) = equals_flag_letter(tok).filter(|c| kind_of(*c) != FlagValue::None) {
+                out.push(format!("-{}", c));
+                out.push(tok[3..].to_string());
+                continue;
+            }
+        }
+        if attached_t
+            && tok.len() > 2
+            && tok.starts_with("-t")
+            && !tok.starts_with("--")
+            && kind_of('t') != FlagValue::None
+        {
+            out.push("-t".to_string());
+            out.push(tok[2..].to_string());
+            continue;
+        }
+        out.push(tok.to_string());
+        // Walk the cluster: a value-taking letter ends it and takes the rest
+        // of the token, or the NEXT token verbatim (tmux consumes a required
+        // value whatever it looks like: `-n -x=foo` names a window `-x=foo`).
+        let rest = &tok[1..];
+        for (pos, flag) in rest.char_indices() {
+            let kind = kind_of(flag);
+            if kind == FlagValue::None {
+                continue;
+            }
+            if pos + flag.len_utf8() == rest.len() {
+                if let Some(next) = args.get(i) {
+                    if !(kind == FlagValue::Optional && looks_like_another_flag(next)) {
+                        out.push(next.clone());
+                        i += 1;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out.extend(args[i..].iter().cloned());
 }
 
 /// Split tmux-style ATTACHED short-option arguments in the GLOBAL (pre
@@ -436,61 +900,28 @@ pub fn normalize_attached_global_args(args: Vec<String>) -> Vec<String> {
 ///
 /// tmux's command parser (arguments.c args_parse_flag_argument: the
 /// `if (*string != '\0')` branch) treats characters left attached after a
-/// value-taking flag letter as that flag's argument, for EVERY command.
-/// psmux's exact-match command parsers ignored such tokens, and the global
-/// routing fallback then picked the most recent session — reproduced:
-/// `kill-session -tvictimA` killed victimB.  `-t` is value-taking in every
-/// tmux and psmux command, so it is the one letter that can be rewritten
-/// generically without a per-command flag table (`-L`, `-T`, `-s`, ... are
-/// boolean in some commands and value-taking in others).
+/// value-taking flag letter as that flag's argument.  psmux's exact-match
+/// command parsers ignored such tokens, and the global routing fallback then
+/// picked the most recent session: `kill-session -tvictimA` killed victimB.
 ///
 /// Rules:
-///   - Only tokens after the first non-flag token (the subcommand) are
-///     candidates; the global region is `normalize_attached_global_args`'s
-///     job and is left alone here.
-///   - Rewriting stops at a literal `--`: everything after it is payload
-///     (send-keys literals, direct-exec argv), exactly like tmux.
-///   - Only `-t<value>` is split.  A bare `-t` (detached form) and every
-///     other flag pass through unchanged.
-///   - tmux parses a token like `-tfoo` as a target in every command, so
-///     this rewrite is parity even where the token was meant as text; the
-///     tmux-blessed way to pass literal `-t...` text is after `--`.
+///   - Only the command's FLAG REGION is rewritten, read from its tmux flag
+///     template: it ends at `--`, at a bare `-` and at the first operand, and
+///     a value-taking flag's value is skipped.  tmux's `args_parse` stops at
+///     the first operand too, so `set @k -tfoo` stores `-tfoo` and
+///     `send-keys -t a -- -tliteral` sends `-tliteral` (issue #795; this pass
+///     used to split every `-t...` token up to `--`).
+///   - The global region is `normalize_attached_global_args`'s job.
+///   - A bare `-t` (detached form) and every other flag pass through.
 pub fn normalize_attached_target_flag(args: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut seen_subcommand = false;
-    let mut seen_dashdash = false;
-    for (idx, arg) in args.into_iter().enumerate() {
-        if idx == 0 {
-            out.push(arg); // binary name
-            continue;
-        }
-        if arg == "--" {
-            seen_dashdash = true;
-            out.push(arg);
-            continue;
-        }
-        if !seen_subcommand {
-            if !arg.starts_with('-') || arg == "-" {
-                seen_subcommand = true;
-            }
-            out.push(arg);
-            continue;
-        }
-        if !seen_dashdash && arg.len() > 2 && arg.starts_with("-t") && !arg.starts_with("--") {
-            out.push("-t".to_string());
-            out.push(arg[2..].to_string());
-            continue;
-        }
-        out.push(arg);
-    }
-    out
+    normalize_argv_flags(args, false, true)
 }
 
 pub fn deferred_command_start<S: AsRef<str>>(command: &str, args: &[S]) -> Option<usize> {
     let value_options: &[&str] = match command {
-        "bind-key" | "bind" => &["-T"],
-        "set-hook" => &["-t"],
-        "confirm-before" | "confirm" => &["-p", "-t"],
+        "bind-key" | "bind" => &["-T", "-N"],
+        "set-hook" | "pipe-pane" | "pipep" => &["-t"],
+        "confirm-before" | "confirm" => &["-c", "-p", "-t"],
         _ => return None,
     };
 
@@ -509,7 +940,7 @@ pub fn deferred_command_start<S: AsRef<str>>(command: &str, args: &[S]) -> Optio
 
     match command {
         "bind-key" | "bind" | "set-hook" => (i < args.len()).then_some(i + 1),
-        "confirm-before" | "confirm" => (i < args.len()).then_some(i),
+        "confirm-before" | "confirm" | "pipe-pane" | "pipep" => (i < args.len()).then_some(i),
         _ => None,
     }
 }
@@ -522,25 +953,320 @@ pub fn outer_target_scan_end<S: AsRef<str>>(command: &str, args: &[S]) -> usize 
         .unwrap_or(args.len())
 }
 
+/// Split a command line that is already in argv form into its commands, the
+/// way tmux's `cmd_parse_from_arguments` does (cmd-parse.y:1063-1130): an
+/// argument ending in `;` ends the current command, the text before the `;`
+/// (if any) staying its last argument, and `\;` at the end of an argument is a
+/// literal `;`. Empty commands are dropped. Used for the queue a
+/// `start-server` carries (issue #734).
+pub fn split_command_queue<S: AsRef<str>>(args: &[S]) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for arg in args {
+        let mut copy = arg.as_ref().to_string();
+        let mut end = false;
+        if copy == "\\;" {
+            // A lone `\;` is the separator a Windows shell passes through
+            // unchanged where a POSIX shell would have removed the
+            // backslash; psmux's own command splitter reads it the same way.
+            commands.push(std::mem::take(&mut current));
+            continue;
+        }
+        if copy.ends_with(';') {
+            copy.pop();
+            if copy.ends_with('\\') {
+                copy.pop();
+                copy.push(';');
+            } else {
+                end = true;
+            }
+        }
+        if !end || !copy.is_empty() {
+            current.push(copy);
+        }
+        if end {
+            commands.push(std::mem::take(&mut current));
+        }
+    }
+    commands.push(current);
+    // The first group is kept even when empty (it belongs to the command
+    // the caller already dispatched on); later empty ones are dropped.
+    let mut out = Vec::with_capacity(commands.len());
+    for (i, c) in commands.into_iter().enumerate() {
+        if i == 0 || !c.is_empty() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split a one-shot CLI command list (`argv` from the command name on) into
+/// its first command and the commands after it, or `None` when the argv is to
+/// be dispatched whole, exactly as before command lists were recognised.
+///
+/// tmux runs `tmux cmd1 \; cmd2` as one command list. psmux's CLI dispatches
+/// on the FIRST command's name, and most of those arms rebuild the request
+/// from the flags they know, so everything after the separator was silently
+/// dropped (`select-pane -t p \; set-option ...` never set the option) or read
+/// as the first command's own arguments. The caller sends the whole list to
+/// the server as one line instead (see [`command_list_wire_line`]).
+///
+/// Only a lone `;` or `\;` argument separates, the same whole-token rule
+/// [`crate::config::split_chained_commands_pub`] applies to the line the
+/// server reads; an argument that merely ends in `;` stays data, as it always
+/// has on this route. Commands that hand their arguments, separators and
+/// all, to the server's own splitter (`bind-key`, `set-hook` and the
+/// prompts), that run their own queue (`start-server`, #734), or that never
+/// hand control back (an attaching client) keep their whole argv.
+/// `new-session`, `run-shell` and `if-shell` are split: the caller runs them
+/// through their own arm first (see [`command_list_runs_alone`]).
+pub fn split_cli_command_list<S: AsRef<str>>(
+    argv: &[S],
+) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let command = argv.first()?.as_ref();
+    let keeps_whole_line = matches!(
+        command,
+        // The server splits these lines itself, as it always has.
+        "bind-key" | "bind" | "set-hook" | "confirm-before" | "confirm"
+        | "command-prompt" | "display-menu" | "menu"
+        // Runs its own queue against the server it starts (#734).
+        | "start-server" | "start" | "warmup"
+        // An attaching client does not come back until it detaches.
+        | "attach-session" | "attach" | "at" | "a" | "server"
+    );
+    if keeps_whole_line {
+        return None;
+    }
+    let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+    for arg in argv {
+        let arg = arg.as_ref();
+        if arg == ";" || arg == "\\;" {
+            groups.push(Vec::new());
+        } else if let Some(last) = groups.last_mut() {
+            last.push(arg.to_string());
+        }
+    }
+    let mut groups = groups.into_iter();
+    let first = groups.next().unwrap_or_default();
+    let queued: Vec<Vec<String>> = groups.filter(|g| !g.is_empty()).collect();
+    if first.is_empty() || queued.is_empty() {
+        return None;
+    }
+    Some((first, queued))
+}
+
+/// Commands whose new pane process takes the PATH of the one-shot client that
+/// ran them (issue #829). tmux's spawn_pane (spawn.c) replaces the session's
+/// PATH with the issuing client's when that client is not attached
+/// (`c->session == NULL`), "because otherwise running tmux new myprogram
+/// wouldn't work if myprogram isn't in the session's path". Every pane spawn
+/// goes through spawn_pane there: new-window, split-window (and its new-pane
+/// form) and respawn-pane/respawn-window. run-shell and display-popup build
+/// their environment from the session alone (job.c), so they are not here.
+pub fn spawns_pane_with_client_path(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "new-window" | "neww"
+            | "split-window" | "splitw"
+            | "new-pane" | "newp"
+            | "respawn-pane" | "respawnp" | "resp"
+            | "respawn-window" | "respawnw"
+    )
+}
+
+/// Does this spawning command's own `-e` already set PATH? Only the options
+/// before a `--` are read; what follows it is the pane's command.
+fn has_own_path_env<S: AsRef<str>>(args: &[S]) -> bool {
+    let is_path = |kv: &str| {
+        kv.trim_matches('"')
+            .split_once('=')
+            .map_or(false, |(k, _)| k.eq_ignore_ascii_case("PATH"))
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_ref();
+        if a == "--" {
+            break;
+        }
+        if a == "-e" {
+            if args.get(i + 1).map_or(false, |v| is_path(v.as_ref())) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("-e") {
+            if is_path(v) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The `KEY=VALUE` operand of the `-e` a one-shot CLI adds to a spawning
+/// command so its pane gets the caller's PATH (issue #829), or None.
+///
+/// `args` is the whole command, `args[0]` its name. None when the command
+/// spawns nothing, the caller has no PATH, or the caller's own `-e` already
+/// names PATH: an explicit `-e PATH=...` keeps working as it always has.
+/// `-e` is the carrier because every server that knows these commands already
+/// applies it to the new pane, so a newer CLI talking to an older running
+/// server still gets the caller's PATH into the pane. The server drops it
+/// again when it equals what the pane inherits anyway, so the warm pane pool
+/// stays usable in the common case (see `pane::client_path_override`).
+pub fn client_path_env_value<S: AsRef<str>>(args: &[S], path: Option<&std::ffi::OsStr>) -> Option<String> {
+    let cmd = args.first()?.as_ref();
+    if !spawns_pane_with_client_path(cmd) || has_own_path_env(&args[1..]) {
+        return None;
+    }
+    let path = path?.to_string_lossy();
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("PATH={}", path))
+}
+
+/// `command` with the caller's PATH added as `-e PATH=...` right after the
+/// command name when [`client_path_env_value`] asks for it.
+pub fn with_client_path(command: &[String], path: Option<&std::ffi::OsStr>) -> Vec<String> {
+    match client_path_env_value(command, path) {
+        Some(kv) => {
+            let mut out = Vec::with_capacity(command.len() + 2);
+            out.push(command[0].clone());
+            out.push("-e".to_string());
+            out.push(kv);
+            out.extend(command[1..].iter().cloned());
+            out
+        }
+        None => command.to_vec(),
+    }
+}
+
+/// The one line a CLI command list goes to the server as: each command's
+/// arguments quoted where the server's tokenizer needs it (the same
+/// [`crate::util::quote_arg_if_needed`] rule the CLI arms use, so a value such
+/// as `a ; b` stays one quoted argument), commands joined by ` ; `. The
+/// server's connection loop splits it back with
+/// [`crate::config::split_chained_commands_pub`] and runs the commands in
+/// order, stopping at the first that fails.
+pub fn command_list_wire_line(first: &[String], queued: &[Vec<String>]) -> String {
+    std::iter::once(first)
+        .chain(queued.iter().map(Vec::as_slice))
+        .map(|command| {
+            command
+                .iter()
+                .map(|arg| crate::util::quote_arg_if_needed(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" ; ")
+}
+
+/// Commands of a CLI command list that run as their own invocation of the
+/// CLI rather than on the connection of the session the list is routed to:
+/// their arm does its work on the client or across every server of the
+/// namespace (`list-sessions`, `kill-server`, `has-session`, `kill-session`,
+/// `run-shell`, `if-shell`'s condition), routes in its own way
+/// (`switch-client`, `detach-client`), or creates or attaches a session.
+/// Sent down one session's connection instead, `ls` listed that session
+/// alone and `kill-server` ended only it.
+pub fn command_list_runs_alone(command: &str) -> bool {
+    matches!(
+        command,
+        "list-sessions" | "ls" | "kill-server" | "has-session" | "has"
+        | "kill-session" | "kill-ses" | "run-shell" | "run" | "if-shell" | "if"
+        | "new-session" | "new" | "attach-session" | "attach" | "at" | "a"
+        | "start-server" | "start" | "warmup" | "switch-client" | "switchc"
+        | "detach-client" | "detach" | "server"
+    )
+}
+
+/// The values a command's `-t` and `-s` flags name, spelled apart (`-t x`),
+/// attached (`-tx`) or ending a cluster (`-dt x`). Scanning stops at `--`.
+/// Reading too much is harmless: the caller only uses these to decide that a
+/// command must be routed on its own.
+pub fn command_list_target_values(command: &[String]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut i = 1;
+    while i < command.len() {
+        let arg = command[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(letters) = arg.strip_prefix('-') {
+            if let Some(at) = letters.find(|c| c == 't' || c == 's') {
+                let rest = &letters[at + 1..];
+                if rest.is_empty() {
+                    if let Some(value) = command.get(i + 1) {
+                        values.push(value.clone());
+                    }
+                    i += 1;
+                } else {
+                    values.push(rest.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    values
+}
+
+/// Whether a later command of a CLI command list can go down the same
+/// connection as the commands before it, to the session `routed_base` (a
+/// registry base name) the list is routed to.
+///
+/// psmux runs one server per session, so a command naming another session
+/// sent down this connection acted on THIS one: `set -t x @a 1 \; set -t y
+/// @b 2` set both on x, and `send-keys -t y ...` typed into x. Anything that
+/// names a session other than this one, an id that may live elsewhere
+/// (`%N`, `@N`, `$N`: the CLI resolves their owner, #627), a command outside
+/// the tmux catalog (whose CLI arm decides if it exists), or a command that
+/// runs alone ([`command_list_runs_alone`]) is not shared.
+pub fn command_list_shares_session(command: &[String], ns: Option<&str>, routed_base: &str) -> bool {
+    let Some(name) = command.first() else { return false };
+    if command_list_runs_alone(name) || !crate::server::connection::is_catalog_command(name) {
+        return false;
+    }
+    command_list_target_values(command).iter().all(|value| {
+        let value = value.trim_start_matches('=');
+        if value.is_empty() || value.starts_with(':') || value.starts_with('.') {
+            return true;
+        }
+        if value.starts_with(['%', '@', '$']) {
+            return false;
+        }
+        match parse_target(value).session {
+            Some(session) => crate::session::same_session_identity(ns, &session, routed_base),
+            None => true,
+        }
+    })
+}
+
+/// Split a command list's reply into what its commands printed, verbatim,
+/// and their error messages: a line starting with `ERROR` (`ERROR: msg`, or
+/// switch-client's `ERROR msg`) is a failed command, the server's one-shot
+/// reply convention every CLI arm reads.
+pub fn command_list_reply(reply: &str) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut errors = Vec::new();
+    for line in reply.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("ERROR") {
+            errors.push(rest.strip_prefix(':').unwrap_or(rest).trim().to_string());
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, errors)
+}
+
 /// Same as [`normalize_flag_equals`] but operates on `Vec<&str>`, returning
 /// owned strings (needed where the caller already has borrowed slices).
 pub fn normalize_flag_equals_borrowed(args: &[&str]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        if arg.len() >= 4
-            && arg.starts_with('-')
-            && !arg.starts_with("--")
-        {
-            let bytes = arg.as_bytes();
-            if bytes[1].is_ascii_alphabetic() && bytes[2] == b'=' {
-                out.push(format!("-{}", bytes[1] as char));
-                out.push(arg[3..].to_string());
-                continue;
-            }
-        }
-        out.push(arg.to_string());
-    }
-    out
+    normalize_flag_equals(args.iter().map(|a| a.to_string()).collect())
 }
 
 pub fn get_program_name() -> String {
@@ -585,7 +1311,8 @@ SESSION COMMANDS:
         -s <session>        Detach all clients of a specific session
         -a                  Detach all other clients (or all from CLI)
         -P                  Also kill the parent shell on detach
-    server-info, info       Show server information
+    show-messages, showmsgs Show server information (info and server-info
+                            are its default aliases)
 
 WINDOW COMMANDS:
     new-window, neww        Create a new window in current session
@@ -613,6 +1340,8 @@ PANE COMMANDS:
         -p <percent>        Size as percentage
         -c <dir>            Start directory
     kill-pane, killp        Close the current pane
+        -a                  Close every other pane of the window instead
+        -f <filter>         With -a, close only the panes the format is true for
     select-pane, selectp    Select a pane
         -U / -D / -L / -R  Direction (up/down/left/right)
         -t <id>             Target pane (e.g. %3)
@@ -760,7 +1489,7 @@ SET OPTIONS (use with: set -g <option> <value>):
     prefix              Key  Prefix key (default: C-b)
     base-index          Int  First window number (default: 1)
     pane-base-index     Int  First pane number (default: 0)
-    escape-time         Int  Escape delay in ms (default: 500)
+    escape-time         Int  Escape delay in ms (default: 10)
     repeat-time         Int  Repeat key timeout in ms (default: 500)
     history-limit       Int  Scrollback lines (default: 2000)
     display-time        Int  Message display time in ms (default: 750)
@@ -778,16 +1507,27 @@ SET OPTIONS (use with: set -g <option> <value>):
     monitor-activity    Bool Flag windows with new output (default: off)
     monitor-silence     Int  Seconds before silence flag (default: 0)
     synchronize-panes   Bool Send input to all panes (default: off)
-    remain-on-exit      Bool Keep panes after process exits (default: off)
+    remain-on-exit      Keep panes after process exits: off, on, failed, key, failed-key (default: off)
     aggressive-resize   Bool Resize to smallest client (default: off)
     set-titles          Bool Update terminal title (default: off)
     set-titles-string   Str  Terminal title format
     default-shell       Str  Shell to launch (default: pwsh)
     default-command     Str  Alias for default-shell
-    word-separators     Str  Copy-mode word delimiters (default: " -_@")
+    word-separators     Str  Copy-mode word delimiters (default: ASCII punctuation but _)
     prediction-dimming  Bool Dim predictive text (default: on)
-    cursor-style        Str  Cursor shape: block, underline, bar
-    cursor-blink        Bool Cursor blinking (default: off)
+    cursor-style        Str  Cursor shape asked of the terminal. "block",
+                             "underline" and "bar" are steady;
+                             "blinking-block", "blinking-underline" and
+                             "blinking-bar" blink. "default" asks for no
+                             shape, so the cursor you had before starting
+                             psmux is the one you keep, and with neither
+                             option set that is what you get
+                             (default: default)
+    cursor-blink        Bool Adds or removes the blink of the shape above:
+                             "on" makes a steady shape blink, "off" stops a
+                             blinking one. Set on its own, with no shape
+                             named, it asks for the blink alone and leaves
+                             the shape as it was (default: off)
     bell-action         Str  Bell handling: any, none, current, other
     visual-bell         Bool Visual bell indicator (default: off)
 
@@ -795,11 +1535,11 @@ SET OPTIONS (use with: set -g <option> <value>):
     status-left         Str  Left status content (default: "[#S] ")
     status-right        Str  Right status content
     status-style        Str  Status bar style (default: bg=green,fg=black)
-    status-bg           Str  Status background color (deprecated, use status-style)
-    status-fg           Str  Status foreground color (deprecated, use status-style)
+    status-bg           Str  Status background colour, over status-style (default: default; deprecated)
+    status-fg           Str  Status foreground colour, over status-style (default: default; deprecated)
     status-left-style   Str  Left status area style
     status-right-style  Str  Right status area style
-    status-justify      Str  Tab alignment: left, centre, right
+    status-justify      Str  Tab alignment: left, centre, right, absolute-centre
     message-style       Str  Message bar style
     message-command-style Str Command prompt style
     mode-style          Str  Copy-mode highlight style
@@ -892,8 +1632,10 @@ COPY MODE KEYS (prefix + [):
 ENVIRONMENT VARIABLES:
     PSMUX_SESSION_NAME       Default session name
     PSMUX_DEFAULT_SESSION    Fallback default session name
-    PSMUX_CURSOR_STYLE       Cursor style (block, underline, bar)
-    PSMUX_CURSOR_BLINK       Cursor blinking (1/0)
+    PSMUX_CURSOR_STYLE       Cursor style (default, block, underline, bar,
+                             blinking-block, blinking-underline, blinking-bar)
+    PSMUX_CURSOR_BLINK       Cursor blinking (1/on/true, else off; unset
+                             is not the same as 0)
     PSMUX_DIM_PREDICTIONS    Prediction dimming (1 to enable)
     TMUX                     Set inside psmux panes (tmux-compatible)
     TMUX_PANE                Current pane ID (e.g. %1)
@@ -1025,6 +1767,85 @@ pub fn strip_exact_match_prefix(target: &str) -> &str {
     target.strip_prefix('=').unwrap_or(target)
 }
 
+/// A target with its empty pane part dropped: `s:1.` is `s:1`, `=s:two.` is
+/// `=s:two`, `s:.` is `s:`, `:1.` is `:1` and `@2.` is `@2`. None when there
+/// is nothing to drop.
+///
+/// tmux splits a target at the colon and at the first period after it, then
+/// reads an empty part as no part at all (cmd-find.c, "Empty is the same as
+/// NULL"), so `s:1.` names window 1 of `s` and that window's active pane.
+/// psmux's resolvers each split the pane off themselves and only when it is
+/// non-empty, so `s:1.` was looked up as a window named `1.` ("can't find
+/// window: 1."). A choose-tree template's `%%` for a window row is exactly
+/// that shape (`=s:1.`, window_tree_get_target), which is why it matters.
+/// Only the shape tmux defines is touched: the first period after the colon
+/// (or after a bare `@id`) has to be the last character.
+pub fn drop_empty_pane_part(target: &str) -> Option<String> {
+    let after = match target.find(':') {
+        Some(colon) => colon + 1,
+        None if strip_exact_match_prefix(target).starts_with('@') => 0,
+        None => return None,
+    };
+    let dot = after + target[after..].find('.')?;
+    (dot + 1 == target.len()).then(|| target[..dot].to_string())
+}
+
+/// Does `-s` name a target (a source pane or window) for this command, as
+/// tmux's `cmd_entry.source` does, rather than something else (`new-session
+/// -s` is a session NAME)?
+fn source_flag_is_target(command: &str) -> bool {
+    matches!(
+        command,
+        "join-pane" | "joinp" | "move-pane" | "movep" | "swap-pane" | "swapp"
+            | "move-window" | "movew" | "swap-window" | "swapw" | "link-window" | "linkw"
+            | "break-pane" | "breakp"
+    )
+}
+
+/// Drop the empty pane part ([`drop_empty_pane_part`]) from every target value
+/// in a command's flag region: `-t`, and `-s` where it is a source target.
+/// `tokens[0]` is the command name. The flag region ends where tmux's getopt
+/// ends it (`--`, a bare `-`, the first operand), so keys, messages and other
+/// operands are never touched, and a value attached to its flag (`-tb:1.`,
+/// `-dtb:1.`) is rewritten in place. True when a value was rewritten.
+pub fn canonicalize_target_values(tokens: &mut [String]) -> bool {
+    let Some(command) = tokens.first().cloned() else { return false };
+    let mut changed = false;
+    let rewrites = |flag: char| flag == 't' || (flag == 's' && source_flag_is_target(&command));
+    let mut i = 1;
+    while i < tokens.len() {
+        let token = tokens[i].clone();
+        if token == "--" || !token.starts_with('-') || token.len() < 2 {
+            return changed;
+        }
+        for (at, flag) in token.char_indices().skip(1) {
+            if !flag_takes_value(&command, flag) {
+                continue;
+            }
+            let value_at = at + flag.len_utf8();
+            if value_at < token.len() {
+                if rewrites(flag) {
+                    if let Some(v) = drop_empty_pane_part(&token[value_at..]) {
+                        tokens[i] = format!("{}{}", &token[..value_at], v);
+                        changed = true;
+                    }
+                }
+            } else {
+                i += 1;
+                if rewrites(flag) {
+                    if let Some(v) = tokens.get(i).and_then(|v| drop_empty_pane_part(v)) {
+                        tokens[i] = v;
+                        changed = true;
+                    }
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    changed
+}
+
 /// Does a bare `-t` token name a WINDOW rather than a session?
 ///
 /// tmux's window table (`cmd-find.c:51`, `cmd_find_window_table`) is
@@ -1047,6 +1868,19 @@ pub fn bare_target_names_a_window(target: &str) -> bool {
     false
 }
 
+/// A `-t` with no session, window or pane separator and no id prefix: a
+/// name, an index or a window symbol. For a window or pane target tmux reads
+/// it in the current session before it tries it as a session name
+/// (cmd-find.c:1093 to :1110 file it as the window or pane part), so it is
+/// resolved on live state rather than routed as a session.
+pub fn bare_target_token(target: &str) -> bool {
+    let t = strip_exact_match_prefix(target.trim());
+    !t.is_empty()
+        && !t.contains(':')
+        && !t.contains('.')
+        && !t.starts_with(['%', '@', '$', '~', '='])
+}
+
 /// Commands whose `-t` is a window target, where a bare token must be read as
 /// a window before it is read as a session.
 ///
@@ -1067,6 +1901,9 @@ pub fn window_target_command(cmd: &str) -> bool {
     matches!(
         cmd,
         "move-window" | "movew" | "swap-window" | "swapw" | "select-window" | "selectw"
+            // new-window's -t is CMD_FIND_WINDOW with CMD_FIND_WINDOW_INDEX
+            // (cmd-new-window.c), so `new-window -t 3` is index 3 here.
+            | "new-window" | "neww"
     )
 }
 
@@ -1273,6 +2110,17 @@ impl ParsedSetOptionArgs<'_> {
         let Some(option) = self.positionals.first().copied() else {
             return Err("too few arguments (need at least 1)".to_string());
         };
+        // tmux cmd-set-option.c:262-270: a name options_match cannot find is
+        // "invalid option: NAME", and `-q` turns that into a silent success
+        // that sets nothing (#846). Every route (CLI, TCP, control mode)
+        // validates through here; with -q the server's apply_set_option
+        // refuses the name again, so nothing is stored.
+        if !crate::server::option_catalog::is_valid_option_name(option) {
+            if self.flag_chars.contains('q') {
+                return Ok(());
+            }
+            return Err(format!("invalid option: {}", option));
+        }
         crate::server::option_catalog::validate_local_window_override(option, local_window)?;
         if pane_scope {
             if unset || self.positionals.len() >= 2 {
@@ -1325,24 +2173,50 @@ pub(crate) fn parse_set_option_args<'a>(args: &[&'a str]) -> ParsedSetOptionArgs
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
-                flag_chars.push_str(&arg[1..]);
-                if arg.contains('t') {
-                    match args.get(i + 1).copied() {
-                        Some(value) => target = Some(value),
-                        None => missing_target = true,
+                // `-t` ends its cluster and takes the rest of the token as
+                // the target (`-ts`, `-gtS`), or the next token when nothing
+                // is attached, as tmux's args_parse does. The attached form
+                // used to be read as more flag letters, with the NEXT token
+                // (the option name) taken as the target.
+                let body = &arg[1..];
+                match body.find('t') {
+                    Some(at) => {
+                        flag_chars.push_str(&body[..=at]);
+                        let attached = &body[at + 1..];
+                        if !attached.is_empty() {
+                            target = Some(attached);
+                            i += 1;
+                        } else {
+                            match args.get(i + 1).copied() {
+                                Some(value) => target = Some(value),
+                                None => missing_target = true,
+                            }
+                            i += 2;
+                        }
                     }
-                    i += 2;
-                } else {
-                    i += 1;
+                    None => {
+                        flag_chars.push_str(body);
+                        i += 1;
+                    }
                 }
                 continue;
             }
             parsing_flags = false;
-        } else if !literal_values && arg == "--" {
-            literal_values = true;
-            i += 1;
-            continue;
-        } else if !literal_values && arg == "-t" {
+        } else if !literal_values
+            && (arg == "--" || arg == "-t")
+            && !(positionals.len() == 1 && i + 1 == args.len())
+        {
+            // psmux extensions past the option name: `--` before more
+            // tokens escapes them, and `<name> <value> -t <target>` puts the
+            // target last. Both only fire on shapes tmux refuses as "too many
+            // arguments". A lone trailing `--` or `-t` right after the name
+            // is the VALUE, stored verbatim like tmux (`set @k --`, issue
+            // #795).
+            if arg == "--" {
+                literal_values = true;
+                i += 1;
+                continue;
+            }
             flag_chars.push('t');
             match args.get(i + 1).copied() {
                 Some(value) => target = Some(value),
@@ -1366,6 +2240,84 @@ fn invalid_set_option_flag(flag_chars: &str) -> Option<char> {
     flag_chars
         .chars()
         .find(|flag| !crate::SET_OPTION_CLI_FLAGS.contains(*flag))
+}
+
+/// Does a client whose tty is `tty` answer to the client target `spec`?
+///
+/// tmux's cmd_find_client: a single trailing colon is dropped, then the name,
+/// the tty, and the tty without its `/dev/` prefix all match. A psmux client's
+/// name IS its tty (`/dev/pts/N`), so `/dev/pts/3`, `pts/3` and `/dev/pts/3:`
+/// all find the same client (issue #724).
+pub fn client_spec_matches(tty: &str, spec: &str) -> bool {
+    let t = spec.strip_suffix(':').unwrap_or(spec);
+    !t.is_empty() && (tty == t || tty.strip_prefix("/dev/") == Some(t))
+}
+
+/// The client flags an `attach-session` argument list asks for.
+///
+/// tmux spells read only `-r` (cmd-attach-session.c, "c:dEf:rt:x", which sets
+/// CLIENT_READONLY) or `-f read-only` (a comma list where a leading `!` turns a
+/// flag off). Boolean flags cluster, so `-dr` counts; `-c`, `-f` and `-t` take
+/// a value, which is skipped so a session or directory named `r` is not read
+/// as the flag (issue #724).
+pub fn attach_client_flags<'a>(args: impl IntoIterator<Item = &'a str>) -> ClientFlags {
+    let mut flags = ClientFlags::default();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--" { break; }
+        if !a.starts_with('-') || a.starts_with("--") || a.len() < 2 { continue; }
+        let body = &a[1..];
+        for (i, c) in body.char_indices() {
+            match c {
+                'r' => flags.read_only = true,
+                'c' | 'f' | 't' => {
+                    let rest = &body[i + c.len_utf8()..];
+                    let value = if rest.is_empty() { it.next().unwrap_or("") } else { rest };
+                    if c == 'f' {
+                        flags.apply(value);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    flags
+}
+
+/// The client flags psmux acts on, from `-r` and the `-f` list of
+/// `attach-session` and `new-session`.
+///
+/// `scrollback` is psmux's own: the client hands the host terminal the
+/// active pane's output bytes instead of drawing frames, so the terminal's
+/// own scrollback fills as it would in a plain shell session (see
+/// `crate::scrollback`). `passthrough` is accepted as another name for it;
+/// it is unrelated to the `allow-passthrough` option. `ignore-size` is read
+/// for the scrollback client, which passes it on with `refresh-client -f`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClientFlags {
+    pub read_only: bool,
+    pub scrollback: bool,
+    pub ignore_size: bool,
+}
+
+impl ClientFlags {
+    /// Apply one `-f` value: a comma separated list in which `!name` clears
+    /// a flag. Flags psmux does not act on are ignored, as before.
+    pub fn apply(&mut self, value: &str) {
+        for flag in value.split(',') {
+            let (name, on) = match flag.strip_prefix('!') {
+                Some(name) => (name, false),
+                None => (flag, true),
+            };
+            match name {
+                "read-only" => self.read_only = on,
+                "scrollback" | "passthrough" => self.scrollback = on,
+                "ignore-size" => self.ignore_size = on,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Extract a flag value from args, supporting tmux short-flag CLI forms:
@@ -1527,6 +2479,10 @@ mod tests {
 mod tests_issue196_flag_equals;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue795_literal_values.rs"]
+mod tests_issue795_literal_values;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue635_dangling_flag_value.rs"]
 mod tests_issue635_dangling_flag_value;
 
@@ -1545,3 +2501,23 @@ mod tests_discussion571_attached_global_args;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue692_select_window_targets.rs"]
 mod tests_issue692_select_window_targets;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue734_command_queue.rs"]
+mod tests_issue734_command_queue;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_cli_command_list.rs"]
+mod tests_cli_command_list;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue829_client_path.rs"]
+mod tests_issue829_client_path;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue865_display_reply_error.rs"]
+mod tests_issue865_display_reply_error;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_empty_pane_target.rs"]
+mod tests_empty_pane_target;

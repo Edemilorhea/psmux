@@ -4,10 +4,7 @@
 # core.autocrlf setting. Binary files are auto-detected and left untouched.
 * text=auto eol=lf
 
-# Binary fixtures for tests (must preserve exact bytes)
-*.bin binary
-
-# Icon resources embedded by build.rs (must preserve exact bytes)
+# Binary fixtures and embedded icon resources must preserve exact bytes.
 *.ico binary
 
 # Explicit text types (kept LF to match existing repo blobs).
@@ -33,6 +30,7 @@
 *.lock  text eol=lf
 
 # Binary files: never apply text/eol conversion.
+*.bin   binary
 *.png   binary
 *.gif   binary
 *.pyc   binary

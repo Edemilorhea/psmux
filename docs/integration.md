@@ -418,7 +418,7 @@ row per object. The full catalogue, including the human facing status bar variab
 | `#{version}` | `3.3.7` | psmux version, for capability gating |
 | `#{pid}` / `#{server_pid}` | `19004` | PID of the server process that answered. **Session-scoped**, see below |
 | `#{server_instance}` | `b644f0a347fa5e14` | Stable identity of the `-L` namespace. Poll this to detect a real restart |
-| `#{socket_path}` | `C:\Users\me/.psmux/default` | Server discovery path |
+| `#{socket_path}` | `C:\Users\me/.psmux/default` | The server that answered: `<psmux dir>/default`, `<psmux dir>/<label>` under `-L`, or the exact path given to `-S`. Passing it back to `-S` reaches the same server |
 | `#{host}` / `#{host_short}` / `#{user}` | `BOX` / `me` | Host and user identity |
 
 > **Supervising a namespace.** Unlike tmux, psmux runs one server process per
@@ -512,15 +512,14 @@ in a tool that keys on them. Do not build on these:
 `session_stack`, `window_bigger`, `window_offset_x`, `window_offset_y`, `window_stack_index`,
 `window_cell_width`, `window_cell_height`, `window_linked_sessions_list`, `pane_dead_signal`,
 `pane_dead_status`, `pane_dead_time`, `pane_start_path`, `pane_tabs`, `cursor_flag`,
-`scroll_region_upper`, `client_name`, `client_tty`, `client_control_mode`, `client_flags`,
-`client_termfeatures`, `client_utf8`, `client_cell_width`, `client_cell_height`,
+`scroll_region_upper`, `client_utf8`, `client_cell_width`, `client_cell_height`,
 `client_written`, `client_discarded`, `alternate_saved_x`, `alternate_saved_y`, `origin_flag`,
 `insert_flag`, `keypad_cursor_flag`, `keypad_flag`, `wrap_flag`, `line`, `command`,
 `command_list_name`, `command_list_alias`, `command_list_usage`, `config_files`.
 
-Note in particular that `#{client_control_mode}` is always `0`, even for a `-CC` client, and
-`#{client_name}` is always `client0`, so neither can be used to tell clients apart. The
-per-variable values are tabulated in
+To tell attached clients apart, use `list-clients -F '#{client_name} #{client_pid}
+#{client_readonly} #{client_flags}'` or `display-message -c <client> -p '...'`: those are live
+per client values. The per-variable placeholder values are tabulated in
 [scripting.md, "Accepted but not yet meaningful"](scripting.md#accepted-but-not-yet-meaningful).
 
 ## Named Paste Buffers
@@ -629,7 +628,7 @@ psmux sets these environment variables in child processes, matching tmux:
 
 | Variable | Example | Description |
 |----------|---------|-------------|
-| `TMUX` | `/tmp/psmux-58828/default,51961,0` | Indicates a tmux/psmux session is active. The shape is `/tmp/psmux-<server pid>/<socket name>,<port>,0`, so the middle field is the server's TCP port rather than a Unix pid |
+| `TMUX` | `/tmp/psmux-58828/default,51961,0` | Indicates a tmux/psmux session is active. The shape is `/tmp/psmux-<server pid>/<socket name>,<port>,0` (for a server started with `-S`, the first field is that exact path), so the middle field is the server's TCP port rather than a Unix pid. The first field passed to `-S` reaches the same server |
 | `TMUX_PANE` | `%1` | The pane ID of the current pane |
 | `PSMUX_SESSION` | `work` | The session the pane belongs to (psmux extension) |
 | `TERM` | `xterm-256color` | Terminal type |
@@ -840,11 +839,10 @@ If `list-sessions -F`, `list-windows -F`, or `list-panes -F` returns garbled or 
 
 ### "unknown command" for a `command-alias`
 
-`set -g command-alias 'x=split-window -h'` is accepted and shows up in `show-options`, but the
-alias is only resolved by the server's command dispatcher, which is the path a key binding takes.
-`psmux x` fails with `psmux: unknown command: x`, and so does the same alias on a config line, in
-a hook, or over control mode. Do not build a tool's public surface on `command-alias`; call the
-underlying command instead. See
+`psmux x` asks the server for its `command-alias` array when `x` is not a psmux command, so it
+fails with `psmux: unknown command: x` when no server runs in that namespace or that server has
+no alias `x`. Check with `psmux show-options -s command-alias`. An alias named after a real
+command (`ls`) is never looked up from the command line. See
 [scripting.md, "User Defined Command Aliases"](scripting.md#user-defined-command-aliases).
 
 ### Control Mode Connection Issues

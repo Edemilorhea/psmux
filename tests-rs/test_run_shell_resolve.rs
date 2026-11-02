@@ -122,7 +122,7 @@ fn resolve_shell_binary_full_path_passthrough() {
 fn build_run_shell_command_pwsh_prefix_creates_valid_command() {
     // Simulates what PPM plugin.conf does:
     // bind-key I run-shell 'pwsh -NoProfile -ExecutionPolicy Bypass -File "~/.psmux/plugins/ppm/scripts/install_plugins.ps1"'
-    let cmd = build_run_shell_command("pwsh -NoProfile -Command echo hello");
+    let cmd = build_run_shell_command("pwsh -NoProfile -Command echo hello", None);
     let prog = cmd.get_program().to_string_lossy().to_lowercase();
     assert!(
         prog.contains("pwsh") || prog.contains("powershell"),
@@ -134,7 +134,7 @@ fn build_run_shell_command_pwsh_prefix_creates_valid_command() {
 #[test]
 #[cfg(windows)]
 fn build_run_shell_command_powershell_prefix_creates_valid_command() {
-    let cmd = build_run_shell_command("powershell.exe -ExecutionPolicy Bypass -File test.ps1");
+    let cmd = build_run_shell_command("powershell.exe -ExecutionPolicy Bypass -File test.ps1", None);
     let prog = cmd.get_program().to_string_lossy().to_lowercase();
     assert!(
         prog.contains("pwsh") || prog.contains("powershell"),
@@ -146,7 +146,7 @@ fn build_run_shell_command_powershell_prefix_creates_valid_command() {
 #[test]
 #[cfg(windows)]
 fn build_run_shell_command_cmd_prefix_passes_through() {
-    let cmd = build_run_shell_command("cmd /c echo hello");
+    let cmd = build_run_shell_command("cmd /c echo hello", None);
     let prog = cmd.get_program().to_string_lossy().to_lowercase();
     assert!(
         prog.contains("cmd"),
@@ -158,7 +158,7 @@ fn build_run_shell_command_cmd_prefix_passes_through() {
 #[test]
 #[cfg(windows)]
 fn build_run_shell_command_generic_command_uses_shell_wrapper() {
-    let cmd = build_run_shell_command("echo hello");
+    let cmd = build_run_shell_command("echo hello", None);
     let prog = cmd.get_program().to_string_lossy().to_lowercase();
     // Generic commands get wrapped in a shell (Case 3)
     assert!(
@@ -171,10 +171,64 @@ fn build_run_shell_command_generic_command_uses_shell_wrapper() {
 #[test]
 #[cfg(windows)]
 fn build_run_shell_command_preserves_args() {
-    let cmd = build_run_shell_command("pwsh -NoProfile -Command echo hello world");
+    let cmd = build_run_shell_command("pwsh -NoProfile -Command echo hello world", None);
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
     assert!(args.contains(&"-NoProfile".to_string()), "Should preserve -NoProfile arg");
     assert!(args.contains(&"-Command".to_string()), "Should preserve -Command arg");
+}
+
+#[test]
+#[cfg(windows)]
+fn build_run_shell_command_runs_an_existing_exe_directly() {
+    // No shell around a native executable, with or without spaces in its
+    // path: hooks run such helpers on every pane switch.
+    let tmp = std::env::temp_dir().join(format!("psmux_test_direct_exe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for dir in [tmp.join("plain"), tmp.join("with space")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("helper.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let cmd = build_run_shell_command(&format!("{} --quiet", exe.display()), None);
+        assert_eq!(std::path::Path::new(cmd.get_program()), exe);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["--quiet".to_string()]);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[cfg(windows)]
+fn build_run_shell_command_keeps_the_shell_for_shell_syntax_after_an_exe() {
+    // tmux runs every run-shell command through `sh -c`, so redirection,
+    // pipes, separators and variables after an exe path must reach a shell
+    // instead of arriving at the exe as literal arguments.
+    let tmp = std::env::temp_dir().join(format!("psmux_test_exe_syntax_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for dir in [tmp.join("plain"), tmp.join("with space")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("helper.exe");
+        std::fs::write(&exe, b"").unwrap();
+        for rest in ["hi > out.txt", "hi | Out-File x.txt", "one; two", "$env:USERNAME", "a && b", "%USERNAME%"] {
+            let line = format!("{} {}", exe.display(), rest);
+            let cmd = build_run_shell_command(&line, None);
+            let prog = std::path::Path::new(cmd.get_program()).to_path_buf();
+            assert_ne!(prog, exe, "{:?} ran the exe without a shell", line);
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let last = args.last().cloned().unwrap_or_default();
+            assert!(last.contains(rest), "{:?}: shell must get {:?} whole, got {:?}", line, rest, args);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn has_shell_syntax_detects_operators_but_not_plain_or_quoted_args() {
+    assert!(!has_shell_syntax(""));
+    assert!(!has_shell_syntax("--quiet -n 3 C:\\dir\\file.txt"));
+    assert!(!has_shell_syntax("'a b' \"c d\""));
+    for s in ["a > b", "a | b", "a; b", "a && b", "$x", "%X%", "a`b", "*.txt", "~\\x", "# c"] {
+        assert!(has_shell_syntax(s), "{:?} should count as shell syntax", s);
+    }
 }
 
 // ─── expand_run_shell_path tests ────────────────────────────────────────────
@@ -487,3 +541,148 @@ fn run_shell_child_path_is_untouched_when_psmux_is_already_on_it() {
     );
 }
 
+
+// ─── a plugin's .tmux entry script runs with Git Bash ──────────────────────
+
+/// A Git for Windows install under `root`: its `bin\bash.exe`, the MSYS
+/// `usr\bin\bash.exe` beside it and `cmd\git.exe`.
+#[cfg(windows)]
+fn fake_git_install(root: &std::path::Path) {
+    for dir in ["bin", "usr\\bin", "cmd"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in ["bin\\bash.exe", "usr\\bin\\bash.exe", "cmd\\git.exe"] {
+        std::fs::write(root.join(file), b"").unwrap();
+    }
+}
+
+/// Git Bash is the `bin\bash.exe` of the install `git.exe` belongs to, else
+/// of an install directory, and only with its MSYS bash beside it.
+#[test]
+#[cfg(windows)]
+fn git_bash_is_found_from_git_or_an_install_directory() {
+    let tmp = std::env::temp_dir().join(format!("psmux_test_git_bash_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (installed, other, stray) = (tmp.join("Git"), tmp.join("Other"), tmp.join("Stray"));
+    fake_git_install(&installed);
+    fake_git_install(&other);
+    std::fs::create_dir_all(stray.join("bin")).unwrap();
+    std::fs::write(stray.join("bin").join("bash.exe"), b"").unwrap();
+
+    let git = installed.join("cmd").join("git.exe");
+    assert_eq!(find_git_bash(Some(&git), &[other.clone()]), Some(installed.join("bin").join("bash.exe")));
+    assert_eq!(find_git_bash(None, &[stray.clone(), other.clone()]), Some(other.join("bin").join("bash.exe")));
+    assert_eq!(find_git_bash(Some(&stray.join("bin").join("git.exe")), &[stray.clone()]), None);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A run-shell command that is one `.tmux` file runs it with Git Bash, its
+/// path written with `/` so the script's `dirname "${BASH_SOURCE[0]}"`
+/// finds its directory.
+#[test]
+#[cfg(windows)]
+fn a_tmux_script_runs_with_git_bash() {
+    let Some(bash) = git_bash() else { return };
+    let tmp = std::env::temp_dir().join(format!("psmux_test_tmux_script_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let script = tmp.join("p.tmux");
+    std::fs::write(&script, "tmux set -g @p on\n").unwrap();
+
+    let cmd = build_run_shell_command(&format!("'{}'", script.display()), None);
+    assert_eq!(std::path::Path::new(cmd.get_program()), bash);
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args, vec![script.to_string_lossy().replace('\\', "/")]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[cfg(windows)]
+fn file_probing_uses_job_cwd_without_changing_process_cwd() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let cwd = std::env::temp_dir().join(format!("psmux probe cwd {} {}", std::process::id(), nonce));
+    std::fs::create_dir(&cwd).unwrap();
+    let _cleanup = Cleanup(cwd.clone());
+    let process_cwd = std::env::current_dir().unwrap();
+    assert_ne!(cwd, process_cwd);
+    for name in ["relative script.ps1", "relative entry.tmux", "invalid.exe", "invalid exe.exe"] {
+        let file = cwd.join(name);
+        assert!(!std::path::Path::new(name).is_file());
+        std::fs::write(&file, b"not an executable").unwrap();
+        let cmd = build_run_shell_command(name, Some(&cwd));
+        assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+        if name.ends_with(".exe") {
+            assert_eq!(std::path::Path::new(cmd.get_program()), file);
+        } else {
+            let args = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ").replace('\\', "/");
+            assert!(args.contains(&file.to_string_lossy().replace('\\', "/")), "{args}");
+        }
+        assert_eq!(std::env::current_dir().unwrap(), process_cwd);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn non_spaced_native_commands_keep_shell_evaluation_for_operators() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let cwd = std::env::temp_dir().join(format!("psmux shell cwd {} {}", std::process::id(), nonce));
+    std::fs::create_dir(&cwd).unwrap();
+    let _cleanup = Cleanup(cwd.clone());
+    let process_cwd = std::env::current_dir().unwrap();
+    assert_ne!(cwd, process_cwd);
+    assert!(cwd.to_string_lossy().contains(' '));
+    let (shell, shell_args) = resolve_run_shell();
+    for ext in ["exe", "com"] {
+        let name = format!("probe.{}", ext);
+        let file = cwd.join(&name);
+        assert!(!file.exists());
+        std::fs::write(&file, b"not an executable").unwrap();
+        assert!(file.is_file());
+        for operand in [name.clone(), format!(".\\{}", name)] {
+            assert!(!operand.contains(' '));
+            assert!(!std::path::Path::new(&operand).is_file());
+            for tail in ["", " > result.txt", " | Write-Output", " ; Write-Output tail"] {
+                let command = format!("{}{}", operand, tail);
+                let (matched, _) = find_file_in_command(&command, Some(&cwd)).unwrap();
+                assert_eq!(matched, operand, "probing must preserve the matched operand spelling");
+                let cmd = build_run_shell_command(&command, Some(&cwd));
+                if tail.is_empty() {
+                    assert_eq!(std::path::Path::new(cmd.get_program()), cwd.join(&operand));
+                    assert_eq!(cmd.get_args().count(), 0);
+                } else {
+                    let mut args = shell_args.clone();
+                    args.push(command);
+                    assert_eq!(cmd.get_program(), std::ffi::OsStr::new(&shell));
+                    assert_eq!(cmd.get_args().collect::<Vec<_>>(), args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>());
+                }
+                assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+                assert_eq!(std::env::current_dir().unwrap(), process_cwd);
+            }
+        }
+    }
+}
+
+// A job's directory is set without a Windows path in PWD. Git Bash takes PWD
+// as its logical directory when it names the same directory, so a bash job
+// (a plugin's .tmux script) printed `C:\Users/...` for `pwd`.
+#[cfg(windows)]
+#[test]
+fn job_directory_does_not_put_a_windows_path_in_pwd() {
+    let cwd = std::env::temp_dir();
+    let cmd = build_run_shell_command("Write-Output x", Some(&cwd));
+    assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+    assert!(
+        !cmd.get_envs().any(|(k, _)| k.eq_ignore_ascii_case("PWD")),
+        "build_run_shell_command set PWD"
+    );
+}

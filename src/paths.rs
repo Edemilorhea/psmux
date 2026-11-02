@@ -45,11 +45,17 @@ fn windows_profile_dir() -> Option<String> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    // Advapi32, not kernel32: `OpenProcessToken` is documented under
+    // Advapi32.lib / Advapi32.dll, and it is not in kernel32.lib.
+    // platform.rs:1142 already declares it under advapi32.
+    #[link(name = "advapi32")]
+    extern "system" {
         // isize handles to match the declarations in platform.rs
         // (clashing_extern_declarations, reported on PR 682); cast at the
         // call site.
         fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
-        fn CloseHandle(h: isize) -> i32;
     }
     #[link(name = "userenv")]
     extern "system" {
@@ -215,6 +221,18 @@ pub fn host_colors_file() -> String {
     format!("{}\\host_colors", psmux_dir())
 }
 
+/// Path to a standby's `.held` marker (issue #734).
+///
+/// A `__warm__` standby is internal: CLI routing never picks it. tmux has no
+/// standby, but it does have the empty server that `start-server` plus
+/// `set -g exit-empty off` leaves behind, and a client may query that server
+/// before it has any session. The standby writes this file while it is
+/// unclaimed with `exit-empty` off, which is exactly that state, and routing
+/// then treats it as the namespace's live, empty server.
+pub fn held_file(session: impl AsRef<str>) -> String {
+    format!("{}\\{}.held", psmux_dir(), session.as_ref())
+}
+
 /// Path to a session's `.spawnlock` file (the warm-pool spawn lock).
 pub fn spawnlock_file(session: impl AsRef<str>) -> String {
     format!("{}\\{}.spawnlock", psmux_dir(), session.as_ref())
@@ -281,6 +299,19 @@ mod tests {
     #[test]
     fn psmux_dir_is_home_relative_dot_psmux() {
         let _lock = crate::util::lock_test_env();
+        // What the data dir resolves to when nothing overrides it, so clear the
+        // override for the duration (restored on drop, panic included): the
+        // suite is meant to run with PSMUX_DATA_DIR at a scratch directory.
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(v) = self.0.take() {
+                    std::env::set_var("PSMUX_DATA_DIR", v);
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("PSMUX_DATA_DIR"));
+        std::env::remove_var("PSMUX_DATA_DIR");
         // The test environment always has a home, so the data dir resolves to
         // {home}\.psmux and the two accessors agree.
         let dir = psmux_dir();

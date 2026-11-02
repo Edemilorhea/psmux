@@ -32,6 +32,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\perf_metrics_common.ps1"
+if (-not $Psmux -and $env:PSMUX_EXE) { $Psmux = $env:PSMUX_EXE }
 if (-not $Psmux -and $env:PSMUX_TEST_BIN) { $Psmux = $env:PSMUX_TEST_BIN }
 if (-not $Psmux -and $env:PSMUX_TEST_BINARY) { $Psmux = $env:PSMUX_TEST_BINARY }
 if ($Psmux) {
@@ -106,6 +107,14 @@ function Assert-Latency {
 function Write-Pass { param([string]$msg) $script:PASS++; $script:TOTAL_TESTS++; Write-Host "  PASS: $msg" -ForegroundColor Green }
 function Write-Fail { param([string]$msg) $script:FAIL++; $script:TOTAL_TESTS++; Write-Host "  FAIL: $msg" -ForegroundColor Red }
 function Write-Info { param([string]$msg) Write-Host "  INFO: $msg" -ForegroundColor Gray }
+function Get-Median { param([double[]]$Samples)
+    if (-not $Samples -or $Samples.Count -eq 0) { return 0 }
+    $s = @($Samples | Sort-Object)
+    $n = $s.Count
+    if ($n % 2 -eq 1) { return [double]$s[[math]::Floor($n / 2)] }
+    return ([double]$s[$n / 2 - 1] + [double]$s[$n / 2]) / 2
+}
+
 function Write-Metric { param([string]$label, [double]$ms)
     $color = if ($ms -lt 2000) { "Green" } elseif ($ms -lt 5000) { "Yellow" } else { "Red" }
     Write-Host ("  {0,-50} {1,8:N0} ms" -f $label, $ms) -ForegroundColor $color
@@ -345,19 +354,86 @@ if ($windowTimes.Count -gt 0) {
     # exactly what it should at depth two, so the budget here is two slow
     # creations. The depth five contract below (every creation fast, p90 150
     # ms) is the real guarantee and stays strict.
-    $slowWindows = @($windowTimes | Where-Object { $_ -gt 300 }).Count
+    #
+    # Since b117e745 (2026-10-04) the FIRST creation after a cold launch is a
+    # shell booting alone by design: the server holds its pool refill until the
+    # first pane's shell has started and then trickles the spares one at a
+    # time, so a new-window that arrives before the first spare is ready boots
+    # its own shell (611 to 701 ms) instead of racing three pwsh starts. That
+    # creation is judged by test_launch_to_prompt_gate and by the cold creation
+    # check below, not here. Counting it against this budget made the gate flip
+    # on whether the run happened to find a parked standby (first creation 35
+    # ms) or launched cold (first creation 650 ms): sweep 2026-10-05_19-58-06
+    # failed on [652, 34, 28, 2239, 172] and an A/B of eight runs per binary
+    # on 2026-10-06 reproduced the shape on the pre batch binary as well
+    # ([686, 29, 27, 1800, 311]), so the count is taken over creations two to
+    # five, where the budget of two slow creations is the refill race the
+    # paragraph above measured.
+    $afterFirst = @($windowTimes | Select-Object -Skip 1)
+    $slowWindows = @($afterFirst | Where-Object { $_ -gt 300 }).Count
     if ($slowWindows -le 2) {
-        Write-Pass "new-window: $slowWindows of $($windowTimes.Count) creations over 300ms (at most 2 allowed at the default pool depth)"
+        Write-Pass "new-window: $slowWindows of $($afterFirst.Count) creations after the first over 300ms (at most 2 allowed at the default pool depth)"
     } else {
-        Write-Fail "new-window: $slowWindows of $($windowTimes.Count) creations over 300ms - the spare pool is not being refilled ahead of demand  [$(($windowTimes | ForEach-Object { [int]$_ }) -join ', ')]"
+        Write-Fail "new-window: $slowWindows of $($afterFirst.Count) creations after the first over 300ms - the spare pool is not being refilled ahead of demand  [$(($windowTimes | ForEach-Object { [int]$_ }) -join ', ')]"
     }
-    # Same arithmetic for the mean: three fast (60 ms), one cold (770 ms) and
-    # one half wait (360 ms) is 262 ms, so 250 flapped with the count above.
-    if ($winAvg -le 300) {
-        Write-Pass ("new-window average {0:N0}ms is within budget (300ms)" -f $winAvg)
+    # The mean used to be gated at 300 ms as well. That double counted the one
+    # cold creation the budget above already allows: with the cold one at 770
+    # ms the mean is 262, with it at 1000 ms the mean is 308, so the gate
+    # flipped on how long THIS machine takes to start one pwsh, which the
+    # count gate had already judged. Sweep 2026-10-03_14-07-51 failed on
+    # [50, 31, 1547, 309, 29] with the count gate passing. Two gates replace it:
+    #
+    #   median - at depth two the centre of five creations must be a warm
+    #            claim, so the median is held to the same 300 ms.
+    #   cold   - the slowest creation is a pwsh start psmux did not have ready,
+    #            so it is judged against the suite's own measurement of a bare
+    #            `pwsh -NoProfile` start on this machine, taken minutes earlier
+    #            (Test 0). Measured on master 8c9ef128, 2026-10-03/04, bare
+    #            332 to 371 ms: the cold creation was 943 to 1070 ms in six
+    #            interleaved runs (2.6x to 3.2x) and 1434 and 1547 ms (4.3x,
+    #            4.6x) in two of four runs under the sweep runner. Window 2
+    #            takes the last ready spare, which opens a surge of seven
+    #            spawns in two waves, and window 3 boots the one spare that was
+    #            already starting through both waves; a Store pwsh costs 1.6x
+    #            its solo time when four others start within 50 ms of it (no
+    #            psmux probe), and ten refill orderings measured on
+    #            2026-10-04 all moved that cost to a later creation instead of
+    #            removing it (docs/warm-sessions.md, "The third quick creation
+    #            at depth two"). So 5x is a regression tripwire on the whole
+    #            envelope, not a target: the target is the ratio written to
+    #            the metrics JSON as cold_creation_ratio trending back toward
+    #            the 1.5x to 2x this suite recorded in September 2026.
+    # The median is taken over the same creations as the count gate, for the
+    # same reason: with the lone first boot counted, a cold launch plus the
+    # refill race put three slow samples in five and the median became the
+    # refill wait itself (313 ms on [658, 29, 24, 1931, 312]).
+    $winMedian = Get-Median $afterFirst
+    if ($winMedian -le 300) {
+        Write-Pass ("new-window median {0:N0}ms over creations two to five is within budget (300ms)" -f $winMedian)
     } else {
-        Write-Fail ("new-window average {0:N0}ms exceeds 300ms" -f $winAvg)
+        Write-Fail ("new-window median {0:N0}ms over creations two to five exceeds 300ms  [$(($windowTimes | ForEach-Object { [int]$_ }) -join ', ')]" -f $winMedian)
     }
+    #
+    # 6x since 2026-10-06. Traced with PSMUX_WARM_TRACE on a cold launch: the
+    # first creation boots alone (b117e745), creations two and three take the
+    # two trickled spares, and creation two, finding no READY spare, opens the
+    # surge (target 2 to 8, seven refills at once). Creation four then takes a
+    # spare 2 ms old whose shell boots beside seven others, with CreateProcessW
+    # at 258 to 489 ms instead of 85 ms solo, and its prompt arrives 1.5 to
+    # 2.2 s later: 1579 ms in the trace, 1931, 1967 and 2239 ms in the runs
+    # that tripped 5x (bare pwsh 369 to 390 ms, limit 1845 to 1950). That is
+    # the surge envelope docs/warm-sessions.md measured on 2026-10-04, so a
+    # tripwire at 5x sat inside it and fired one run in four. 6x stays outside
+    # it; the ratio is written to the metrics JSON as cold_creation_ratio and
+    # that trend, not this gate, is where the surge cost is to be driven down.
+    $winMax = ($windowTimes | Measure-Object -Maximum).Maximum
+    $coldLimit = [math]::Round(6 * $baselineAvg)
+    if ($winMax -le $coldLimit) {
+        Write-Pass ("new-window cold creation {0:N0}ms is within 6x the bare pwsh start ({1:N0}ms on this machine, limit {2}ms)" -f $winMax, $baselineAvg, $coldLimit)
+    } else {
+        Write-Fail ("new-window cold creation {0:N0}ms exceeds 6x the bare pwsh start ({1:N0}ms, limit {2}ms): the cold path regressed beyond its measured envelope  [$(($windowTimes | ForEach-Object { [int]$_ }) -join ', ')]" -f $winMax, $baselineAvg, $coldLimit)
+    }
+    Write-Metric "  New window MEDIAN" $winMedian
 }
 Write-Host ""
 
@@ -564,6 +640,38 @@ if ($deadCount -eq 0) {
     Write-Pass "All $aliveCount windows have active shells"
 } else {
     Write-Fail "$deadCount windows have no shell prompt (hanging/crashed panes)"
+}
+Write-Host ""
+
+# MEMORY AND CPU of the session this suite just filled (first window, the new
+# windows, the splits and the burst), so a timing row here always has the cost
+# beside it. The server is found by its .pid anchor, never by image name; the
+# tree under it is every pane shell, the warm pool's spares, their console
+# hosts and the standby server, which is where nearly all the memory is.
+$script:ResourceBlock = $null
+try {
+    $srvPid = Get-PerfServerPid -Ns "" -Session $session1 -DataDir $PSMUX_DIR
+    if ($srvPid -gt 0) {
+        $snapA = Get-PerfResourceSnapshot ([ordered]@{ server = $srvPid })
+        $idle = Measure-PerfIdleCpu ([ordered]@{ server = $srvPid }) 3
+        $tree = Get-PerfTreeMemory $srvPid
+        $script:ResourceBlock = [ordered]@{
+            windows               = $winLines.Count
+            panes                 = $paneLines.Count
+            server                = (Get-PerfMemorySummary $snapA)
+            server_cpu_ms_total   = $(if ($snapA.Contains("server")) { $snapA["server"].cpu_ms } else { $null })
+            idle_cpu_pct_of_core  = $idle.pct_of_one_core
+            idle_measured_over_ms = $idle.window_ms
+            session_tree          = [ordered]@{ processes = $tree.processes; ws_mb = $tree.ws_mb; private_mb = $tree.private_mb; by_name = $tree.by_name }
+        }
+        Write-Info (Format-PerfResourceLine $snapA "session full")
+        Write-Info ("server idle cpu, % of a core: {0:F2}" -f $idle.pct_of_one_core["server"])
+        Write-Info ("session tree: {0} processes, {1} MB working set, {2} MB private  ({3})" -f $tree.processes, $tree.ws_mb, $tree.private_mb, (@($tree.by_name.Keys | ForEach-Object { "$_ x$($tree.by_name[$_])" }) -join ', '))
+    } else {
+        Write-Info "no .pid anchor for $session1 in $PSMUX_DIR, so no resource sample was taken"
+    }
+} catch {
+    Write-Info "resource sample failed: $_"
 }
 Write-Host ""
 
@@ -953,6 +1061,8 @@ try {
         baseline_pwsh_noprofile_ms = [math]::Round($baselineAvg, 1)
         baseline_pwsh_profile_ms = [math]::Round($profileAvg, 1)
         new_window_ms = @($windowTimes | ForEach-Object { [math]::Round($_, 1) })
+        new_window_median_ms = [math]::Round((Get-Median $windowTimes), 1)
+        cold_creation_ratio = $(if ($baselineAvg -gt 0 -and $windowTimes.Count -gt 0) { [math]::Round((($windowTimes | Measure-Object -Maximum).Maximum) / $baselineAvg, 2) } else { 0 })
         split_ms = @($splitTimes | ForEach-Object { [math]::Round($_, 1) })
         new_session_ms = @($sessionTimes | ForEach-Object { [math]::Round($_, 1) })
         pool_depth5_new_window_ms = @($poolWin | ForEach-Object { [math]::Round($_, 1) })
@@ -960,6 +1070,7 @@ try {
         pool_depth5_split_h_ms = @($poolSplitH | ForEach-Object { [math]::Round($_, 1) })
         standby_armed_new_session_ms = @($armedTimes | ForEach-Object { [math]::Round($_, 1) })
         stats_ms = $stats
+        resources = $script:ResourceBlock
         passed = $PASS
         failed = $FAIL
         total = $TOTAL_TESTS

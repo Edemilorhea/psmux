@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use portable_pty::MasterPty;
 use ratatui::prelude::Rect;
 use chrono::Local;
+use crate::terminal_features::TerminalFeatures;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,6 +18,16 @@ pub const GIT_HASH: &str = env!("PSMUX_GIT_HASH");
 pub const GIT_HASH_FULL: &str = env!("PSMUX_GIT_HASH_FULL");
 pub const GIT_DATE: &str = env!("PSMUX_GIT_DATE");
 pub const GIT_DIRTY: &str = env!("PSMUX_GIT_DIRTY");
+
+/// Default `escape-time` in ms.  tmux lowered it from 500 to 10 in 3.5
+/// (options-table.c `.default_num = 10`, commit 2e9d7ebf: "500 is far too long
+/// for modern terminals and networks").  It bounds how long the client
+/// holds an ambiguous Escape (`ssh_input::escape_wait_ms`).
+pub const DEFAULT_ESCAPE_TIME_MS: u64 = 10;
+
+/// `AppState::last_window_idx` when the session has no last window (a fresh
+/// session, or after the last window was killed).
+pub const NO_LAST_WINDOW: usize = usize::MAX;
 
 /// Human-readable build provenance line, e.g.
 ///
@@ -43,7 +54,7 @@ pub enum ControlNotification {
     WindowClose { window_id: usize },
     WindowRenamed { window_id: usize, name: String },
     WindowPaneChanged { window_id: usize, pane_id: usize },
-    LayoutChange { window_id: usize, layout: String },
+    LayoutChange { window_id: usize, layout: String, visible_layout: String, flags: String },
     SessionChanged { session_id: usize, name: String },
     SessionRenamed { name: String },
     SessionWindowChanged { session_id: usize, window_id: usize },
@@ -54,16 +65,27 @@ pub enum ControlNotification {
     Pause { pane_id: usize },
     /// Extended output with age information (when pause-after is active).
     ExtendedOutput { pane_id: usize, age_ms: u64, data: String },
+    /// Pane output queued by the server loop through the client's
+    /// `ControlOutputGate`; the writer decides when it reaches it whether it
+    /// goes out as %output, %extended-output, a %pause, or not at all (#826).
+    PaneOutput { pane_id: usize, data: String, seq: u64, queued_at: Instant },
     /// Subscription value changed notification.
     SubscriptionChanged {
         name: String,
         session_id: usize,
-        window_id: usize,
-        window_index: usize,
-        pane_id: usize,
+        /// (window id, window index); `None` for a session subscription,
+        /// written `- -` as tmux does.
+        window: Option<(usize, usize)>,
+        /// `None` for a session or window subscription, written `-`.
+        pane_id: Option<usize>,
         value: String,
     },
     Exit { reason: Option<String> },
+    /// This control client was detached (detach-client). Written as a bare
+    /// `%exit`, as tmux's client prints it for a control client
+    /// (client.c:416-421), once the command in flight has written its
+    /// reply; the connection then closes (#825).
+    Detached,
     PasteBufferChanged { name: String },
     PasteBufferDeleted { name: String },
     ClientSessionChanged { client: String, session_id: usize, name: String },
@@ -75,7 +97,7 @@ pub struct ControlClient {
     pub client_id: u64,
     pub cmd_counter: u64,
     pub echo_enabled: bool,
-    pub notification_tx: mpsc::SyncSender<ControlNotification>,
+    pub notification_tx: mpsc::Sender<ControlNotification>,
     pub paused_panes: HashSet<usize>,
     /// `refresh-client -B name:what:format` subscriptions.
     /// Key = subscription name, Value = (target, format_string).
@@ -84,12 +106,9 @@ pub struct ControlClient {
     pub subscription_values: HashMap<String, String>,
     /// Last time each subscription was checked (rate limit: 1/s per sub).
     pub subscription_last_check: HashMap<String, Instant>,
-    /// `refresh-client -f pause-after=N`: pause output if client falls behind by N seconds.
-    pub pause_after_secs: Option<u64>,
-    /// Panes whose output is currently paused due to pause-after threshold.
-    pub output_paused_panes: HashSet<usize>,
-    /// Timestamp of last output sent per pane (for pause-after age tracking).
-    pub pane_last_output: HashMap<usize, Instant>,
+    /// pause-after age, paused panes and the per pane backlog age, shared
+    /// with the connection's writer thread (#826).
+    pub output_gate: Arc<crate::control::ControlOutputGate>,
     /// Default viewport reported by `refresh-client -C`.
     pub size: Option<(u16, u16)>,
     /// Per-window viewport overrides reported as `refresh-client -C @id:WxH`.
@@ -109,6 +128,8 @@ pub struct ClientInfo {
     pub tty_name: String,
     /// True for CONTROL/CONTROL_NOECHO clients
     pub is_control: bool,
+    /// Terminal capabilities reported at attach, including unknown bits.
+    pub termfeatures: TerminalFeatures,
     /// The session THIS client was in before it switched here, if any.
     ///
     /// psmux runs one server per session, so a switch tears the client off one
@@ -122,6 +143,140 @@ pub struct ClientInfo {
     /// (issue #566). `None` means this client has not switched yet, which is
     /// the honest answer rather than somebody else's history.
     pub last_session: Option<String>,
+    /// Process id of the attached client (`#{client_pid}`), 0 until known.
+    ///
+    /// The server reads it from the owner of the client's end of the loopback
+    /// connection, so it is the real attaching process for a TUI client, a
+    /// read only one and a control mode one alike (issue #724).
+    pub pid: u32,
+    /// `attach -r` (tmux CLIENT_READONLY): the client may look but not type.
+    pub readonly: bool,
+    /// The client's terminal has focus (tmux CLIENT_FOCUSED), from its own
+    /// focus-in / focus-out reports.
+    pub focused: bool,
+}
+
+/// A `command-prompt` the server asks one attached client to open (#789 follow
+/// up). The command line that ran `psmux command-prompt` has no prompt of its
+/// own, so, as in tmux (status_prompt_set on the target client), the prompt
+/// opens on an attached client and runs there exactly as a prefix binding's
+/// does. It travels in the state frame as `prompt_request`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct PromptRequest {
+    pub id: u64,
+    /// The target client's process id. 0 when the server does not know it,
+    /// and then any attached client takes the request.
+    pub pid: u32,
+    /// The target client's connection id; the server's own bookkeeping.
+    #[serde(skip)]
+    pub client_id: u64,
+    /// One `(label, initial text)` per prompt, formats already expanded.
+    pub prompts: Vec<(Option<String>, String)>,
+    pub template: Option<String>,
+    pub key: bool,
+    pub single: bool,
+    pub numeric: bool,
+    pub search: bool,
+}
+
+/// The synthetic tty a client is listed under (`#{client_name}`): its process
+/// id when known, else its connection id (issue #724).
+pub fn client_tty_name(cid: u64, pid: Option<u32>) -> String {
+    match pid {
+        Some(p) if p != 0 => format!("/dev/pts/{}", p),
+        _ => format!("/dev/pts/{}", cid),
+    }
+}
+
+/// The `remain-on-exit` window and pane option, tmux's CHOICE of `off`,
+/// `on`, `failed`, `key` and `failed-key` (options-table.c:93-95 at tmux 3.8,
+/// numbers 0 to 4; `failed-key` is new in 3.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemainOnExit {
+    /// The pane closes when its program exits.
+    #[default]
+    Off,
+    /// The pane stays, dead, until it is respawned or killed.
+    On,
+    /// The pane stays only when its program exited with a nonzero status.
+    Failed,
+    /// The pane stays until a key typed in a client reaches it
+    /// (server-client.c:1411-1428).
+    Key,
+    /// `failed` and `key` together: a clean exit closes the pane, a failed
+    /// one keeps it until a key is typed in it.
+    FailedKey,
+}
+
+impl RemainOnExit {
+    /// One of tmux's five names; anything else is no value
+    /// (options_find_choice, `unknown value: X`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "on" => Some(Self::On),
+            "failed" => Some(Self::Failed),
+            "key" => Some(Self::Key),
+            "failed-key" => Some(Self::FailedKey),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Failed => "failed",
+            Self::Key => "key",
+            Self::FailedKey => "failed-key",
+        }
+    }
+
+    /// Whether a pane whose program just exited stays (server-fn.c:385-394):
+    /// `failed` and `failed-key` keep it only for a nonzero status.
+    pub fn keeps(self, exit_success: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On | Self::Key => true,
+            Self::Failed | Self::FailedKey => !exit_success,
+        }
+    }
+
+    /// Whether a key typed in the dead pane closes it: `key` and
+    /// `failed-key` (server-client.c:1423).
+    pub fn closes_on_key(self) -> bool {
+        matches!(self, Self::Key | Self::FailedKey)
+    }
+
+    /// `set remain-on-exit` with no value (options.c:1263-1266): `off` and
+    /// `on` swap, `failed`, `key` and `failed-key` stay as they are.
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Off => Self::On,
+            Self::On => Self::Off,
+            other => other,
+        }
+    }
+}
+
+/// How the program in a pane that remain-on-exit kept ended, for
+/// `#{pane_dead_status}` and `#{pane_dead_time}` (format.c:2269-2312).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadInfo {
+    /// The exit code. Windows has no signals, so `#{pane_dead_signal}` stays
+    /// empty and the code is always the status.
+    pub status: u32,
+    /// When the pane died, the time tmux keeps in `wp->dead_time`.
+    pub time: chrono::DateTime<chrono::Local>,
+}
+
+/// Which client a format is expanded for (`display-message -c`, issue #724).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientSel {
+    /// A server-side client id (a control mode client asking about itself).
+    Id(u64),
+    /// A client name or tty as the user typed it (`/dev/pts/3`, `pts/3`).
+    Name(String),
 }
 
 /// A pane's standing authorization to receive wheel reports (issue #613).
@@ -146,7 +301,7 @@ pub struct WheelAuth {
 
 pub struct Pane {
     pub master: Box<dyn MasterPty>,
-    pub writer: Box<dyn std::io::Write + Send>,
+    pub writer: Box<dyn crate::pane::PaneInputSink>,
     pub child: Box<dyn portable_pty::Child>,
     pub term: Arc<Mutex<vt100::Parser>>,
     /// While copy mode displays this pane, `term` holds a frozen *snapshot* of
@@ -180,6 +335,8 @@ pub struct Pane {
     pub last_infer_title: Instant,
     /// True when the child process has exited but remain-on-exit keeps the pane visible.
     pub dead: bool,
+    /// The exit status and time of death of a dead pane, `None` while it runs.
+    pub dead_info: Option<DeadInfo>,
     /// Timestamp of the last printable keystroke routed via the INTERACTIVE
     /// text-input route (`handle_key -> forward_key_to_active`); `None` until
     /// the first one. NOT updated by the injected route (`send-keys` /
@@ -235,6 +392,30 @@ pub struct Pane {
     /// window is unaffected, and `respawn_active_pane` clears it with the rest
     /// of the per-ConPTY caches.
     pub win32_input_latched: bool,
+    /// `select-pane -d` / `-e`: tmux's per-pane `PANE_INPUTOFF` flag
+    /// (cmd-select-pane.c sets and clears it, tmux.h `PANE_INPUTOFF`).
+    ///
+    /// While it is set, nothing typed or sent as INPUT reaches the pane's
+    /// program: tmux's `window_pane_key` (window.c) returns before
+    /// `input_key_pane` for such a pane, so keys from an attached client,
+    /// every `send-keys` form, `send-prefix` and forwarded mouse events are
+    /// dropped, `window_pane_copy_key` leaves the pane out of a
+    /// `synchronize-panes` fan out, and `paste-buffer` writes nothing
+    /// (cmd-paste-buffer.c checks the flag before `bufferevent_write`).
+    ///
+    /// Two things deliberately still get through, because tmux does not route
+    /// them through `window_pane_key`'s program half: keys a pane MODE consumes
+    /// (copy mode and its prompts, `send-keys -X`), and the server's own replies
+    /// to the program's terminal queries (CPR, DA, OSC 4/10/11 colours, focus
+    /// reports).  The replies share `writer` with input, which is why the gate
+    /// lives at the input entry points (`input::input_target_accepts_input`
+    /// and its callers) and never in the writer.
+    ///
+    /// Like tmux's `wp->flags`, it belongs to the pane, not to its process:
+    /// `respawn-pane` keeps it (spawn.c only clears PANE_STATUSREADY and
+    /// PANE_STATUSDRAWN on a respawn), and swap/break/join-pane move it with
+    /// the pane.  Exposed read-only as `#{pane_input_off}`.
+    pub input_off: bool,
     /// Cached foreground-process classification for the scroll-wheel
     /// alternate-scroll decision (issue #277): `(timestamp, is_shell,
     /// foreground_exe_name)`. `is_shell` mirrors
@@ -359,6 +540,13 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// May input reach this pane's program?  False after `select-pane -d`
+    /// (see [`Pane::input_off`]); every key, paste and mouse forward to the
+    /// program checks this.
+    pub fn accepts_input(&self) -> bool {
+        !self.input_off
+    }
+
     /// Display this pane through a copy-mode snapshot: `term` becomes a frozen
     /// copy of the current screen and the live parser is parked in
     /// `live_term`.  The PTY reader keeps feeding the live parser, so the
@@ -445,7 +633,7 @@ pub struct CwdHint {
 /// perceived "instant tab" experience.
 pub struct WarmPane {
     pub master: Box<dyn MasterPty>,
-    pub writer: Box<dyn std::io::Write + Send>,
+    pub writer: Box<dyn crate::pane::PaneInputSink>,
     pub child: Box<dyn portable_pty::Child>,
     pub term: Arc<Mutex<vt100::Parser>>,
     pub data_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -482,6 +670,20 @@ pub struct WarmPane {
     /// Trace bookkeeping (`PSMUX_WARM_TRACE=1`): whether the "spare became
     /// ready" line has already been emitted for this spare.
     pub trace_settled: bool,
+    /// Whether [WarmPane::ready] was set by the [WARM_READY_MAX_WAIT]
+    /// backstop rather than by the shell going quiet. Trace and diagnostics.
+    pub ready_via_backstop: bool,
+    /// The directory this spare's shell was STARTED in: the `cwd` handed to
+    /// `CreateProcessW`, read back off the command it was built with.
+    ///
+    /// A creation asking for that same directory gets a shell that is already
+    /// exactly what a cold spawn there would produce, so it is transplanted as
+    /// is. Re-homing it anyway types `cd <dir>; cls` into the shell, blanks the
+    /// pane, and leaves the window empty until the shell has run that line and
+    /// drawn a fresh prompt, which is a whole shell round trip on the critical
+    /// path of every warm creation, and costs 100 to 300 ms whenever the
+    /// machine is busy (for example while the claim's own refills boot).
+    pub spawn_cwd: Option<std::ffi::OsString>,
     /// The host terminal palette this spare's shell was spawned with, planted
     /// on it as `PSMUX_HOST_COLORS` (`pane::set_host_colors_env`).
     ///
@@ -514,7 +716,136 @@ pub const WARM_READY_QUIET: std::time::Duration = std::time::Duration::from_mill
 /// behaviour rather than a new failure.
 pub const WARM_READY_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// Holds a fresh server's background shell spawns (the spare pool refill and
+/// the warm standby server) while a shell somebody is waiting on is booting.
+///
+/// Measured: a pwsh 7 that boots while other pwsh 7 processes boot beside it
+/// waits, it does not compute. With no psmux involved at all, one pwsh launched
+/// together with K others reached its first line of script later than alone by
+/// ~70 ms (K=1), ~110 ms (K=2) and ~200 ms (K=4), at the same CPU time, while
+/// four Windows PowerShell 5.1 neighbours cost it only ~30 ms. A neighbour that
+/// starts later costs less: two started 150, 300 and 450 ms after the measured
+/// shell cost it ~90, ~50 and ~0 ms. A cold `new-session` used to start four
+/// such neighbours while the user's own shell was booting, which was the whole
+/// of the old bimodal launch.
+///
+/// The hold watches every pane that exists while it is on, not only the first:
+/// a window or split created during the hold finds the pool empty and cold
+/// spawns, and releasing the pool beside that spawn would hand the contention
+/// the launch lost straight to the first window. A shell counts as started
+/// when its screen shows visible text (a pwsh prompt, or whatever its profile
+/// prints first; ConPTY's own startup sequences draw nothing), or when it has
+/// written and then been quiet for [`WARM_READY_QUIET`] (a shell that draws
+/// nothing visible). [`WARM_READY_MAX_WAIT`] after the last pane joined, the
+/// hold lets go regardless.
+pub struct BootHold {
+    shells: Vec<HeldShell>,
+    armed: std::time::Instant,
+    /// The standby server spawn that was due at startup and is owed on release.
+    pub standby_owed: bool,
+}
+
+struct HeldShell {
+    pane_id: usize,
+    data_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    term: std::sync::Arc<std::sync::Mutex<vt100::Parser>>,
+    last_dv: u64,
+    last_change: std::time::Instant,
+    started: bool,
+}
+
+/// Whether a pane's screen shows any visible character.
+fn screen_has_text(term: &std::sync::Mutex<vt100::Parser>) -> bool {
+    match term.lock() {
+        Ok(p) => p.screen().contents().chars().any(|c| !c.is_whitespace()),
+        Err(_) => true,
+    }
+}
+
+impl BootHold {
+    pub fn new(now: std::time::Instant) -> Self {
+        Self { shells: Vec::new(), armed: now, standby_owed: false }
+    }
+    /// Start watching a pane. A pane already watched is ignored; a new one
+    /// restarts the backstop, since somebody is now waiting on it.
+    pub fn watch(
+        &mut self,
+        pane_id: usize,
+        data_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        term: std::sync::Arc<std::sync::Mutex<vt100::Parser>>,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.shells.iter().any(|s| s.pane_id == pane_id) {
+            return false;
+        }
+        let last_dv = data_version.load(std::sync::atomic::Ordering::Relaxed);
+        let started = last_dv > 0 && screen_has_text(&term);
+        self.shells.push(HeldShell { pane_id, data_version, term, last_dv, last_change: now, started });
+        self.armed = now;
+        true
+    }
+    pub fn watching(&self, pane_id: usize) -> bool {
+        self.shells.iter().any(|s| s.pane_id == pane_id)
+    }
+    /// Whether every watched shell has started (or the backstop has expired).
+    pub fn released(&mut self, now: std::time::Instant) -> bool {
+        let mut all = true;
+        for s in self.shells.iter_mut().filter(|s| !s.started) {
+            let dv = s.data_version.load(std::sync::atomic::Ordering::Relaxed);
+            if dv != s.last_dv {
+                s.last_dv = dv;
+                s.last_change = now;
+                if screen_has_text(&s.term) {
+                    s.started = true;
+                }
+                if crate::startup_trace::on() {
+                    crate::startup_trace::mark_detail(
+                        "srv.boot.output",
+                        &format!("pane={} dv={} started={}", s.pane_id, dv, s.started),
+                    );
+                }
+            }
+            if !s.started && dv > 0 && now.saturating_duration_since(s.last_change) >= WARM_READY_QUIET {
+                s.started = true;
+            }
+            all &= s.started;
+        }
+        all || now.saturating_duration_since(self.armed) >= WARM_READY_MAX_WAIT
+    }
+}
+
 impl WarmPane {
+    /// One token describing this spare for the warm trace:
+    /// `id:age ms:state:data_version:quiet ms`, state being `Q` (ready because
+    /// its output went quiet), `B` (ready only by the backstop) or `W` (still
+    /// warming).
+    pub fn trace_token(&self, now: std::time::Instant) -> String {
+        let st = if !self.ready { "W" } else if self.ready_via_backstop { "B" } else { "Q" };
+        format!(
+            "{}:{:.0}:{}:{}:{:.0}",
+            self.pane_id,
+            now.saturating_duration_since(self.spawned_at).as_secs_f64() * 1000.0,
+            st,
+            self.data_version.load(std::sync::atomic::Ordering::Relaxed),
+            now.saturating_duration_since(self.last_change).as_secs_f64() * 1000.0
+        )
+    }
+    /// Trace only: the last non blank line on this spare's screen.
+    pub fn trace_last_line(&self) -> String {
+        match self.term.lock() {
+            Ok(p) => p
+                .screen()
+                .contents()
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect(),
+            Err(_) => String::from("<poisoned>"),
+        }
+    }
     /// Recompute [`WarmPane::ready`]. Cheap enough for every loop tick: one
     /// relaxed atomic load per spare, and it returns immediately once ready.
     pub fn refresh_ready(&mut self, now: std::time::Instant) -> bool {
@@ -527,10 +858,11 @@ impl WarmPane {
             self.last_change = now;
         }
         let quiet = now.saturating_duration_since(self.last_change);
-        if (dv > 0 && quiet >= WARM_READY_QUIET)
-            || now.saturating_duration_since(self.spawned_at) >= WARM_READY_MAX_WAIT
-        {
+        if dv > 0 && quiet >= WARM_READY_QUIET {
             self.ready = true;
+        } else if now.saturating_duration_since(self.spawned_at) >= WARM_READY_MAX_WAIT {
+            self.ready = true;
+            self.ready_via_backstop = true;
         }
         self.ready
     }
@@ -577,12 +909,21 @@ pub struct WarmPool {
 
 /// Default depth of the spare shell pool (`warm-pool-size`).
 ///
-/// Two, not one: with a single spare every other creation in a sequence claims
-/// a shell that was spawned moments earlier and pays its whole boot. Two costs
-/// one extra idle shell (about 45 MB of working set on Windows with pwsh) and
-/// removes the alternation. Users who create windows in long bursts can raise
-/// it; `set -g warm-pool-size 0` (or `PSMUX_NO_WARM=1`) turns the pool off.
-pub const WARM_POOL_SIZE_DEFAULT: usize = 2;
+/// Not one: with a single spare every other creation in a sequence claims a
+/// shell that was spawned moments earlier and pays its whole boot.
+///
+/// Three, not two. Measured 2026-10-08 (tests/probe_pool_depth_cold_launch.ps1,
+/// six runs per depth, same binary, depth set by `PSMUX_WARM_POOL_SIZE`): a
+/// cold launch, 2 s for the user to look at the prompt, then five `new-window`
+/// 300 ms apart, each timed to its prompt. Depth two stalled the third and
+/// fourth creation (p50 173 and 791 ms, max 535 and 918 ms); depth three and
+/// four kept every one of the five at 3 to 4 ms. Three is the least memory that
+/// removes the stall: one more idle pwsh and its console host, about 100 MB of
+/// working set for the whole session tree. Cold launch to the first prompt did
+/// not move (p50 833 / 834 / 847 ms for depth 2 / 3 / 4). Users who create
+/// windows in long bursts can raise it; `set -g warm-pool-size 0` (or
+/// `PSMUX_NO_WARM=1`) turns the pool off.
+pub const WARM_POOL_SIZE_DEFAULT: usize = 3;
 
 /// Hard ceiling on `warm-pool-size`. Each spare is a real shell process plus a
 /// ConPTY, so an unbounded pool is an unbounded memory leak by configuration.
@@ -698,6 +1039,11 @@ impl WarmPool {
     }
     /// How many spares have finished starting. Does not recompute readiness;
     /// call after [`WarmPool::refresh_all`] or a [`WarmPool::claim`].
+    /// Trace only: every pooled spare as a [WarmPane::trace_token].
+    pub fn trace_tokens(&self) -> String {
+        let now = std::time::Instant::now();
+        self.spares.iter().map(|w| w.trace_token(now)).collect::<Vec<_>>().join(" ")
+    }
     pub fn ready_len(&self) -> usize {
         self.spares.iter().filter(|w| w.ready).count()
     }
@@ -752,6 +1098,14 @@ impl WarmPool {
         if !satisfied || self.ready_len() == 0 || self.is_surging() {
             self.surge_until = Some(now + WARM_SURGE_HOLD);
         }
+    }
+    /// Forget every claim so far. A server's own first window takes the early
+    /// spare through the claim path, and counting that as a claim made the
+    /// user's first `new-window` a "burst" and fired a full surge of shells
+    /// beside it.
+    pub fn forget_claims(&mut self) {
+        self.last_claim = None;
+        self.surge_until = None;
     }
     pub fn is_surging(&self) -> bool {
         matches!(self.surge_until, Some(t) if std::time::Instant::now() < t)
@@ -907,20 +1261,74 @@ impl WarmPool {
     /// server is going away" site; leaving a spare behind here is how orphan
     /// shells get created.
     pub fn kill_all(&mut self) {
-        let mut n = 0;
-        for mut wp in self.spares.drain(..) {
-            // The tree, not just the direct child: a spare's shell can already
-            // have children of its own, and TerminateProcess on the parent
-            // alone leaves those running (#686).
-            if let Some(pid) = wp.child_pid {
-                crate::platform::process_kill::kill_pid_tree(pid);
-            }
-            wp.child.kill().ok();
-            n += 1;
+        let n = self.spares.len();
+        // The tree, not just the direct child: a spare's shell can already
+        // have children of its own, and TerminateProcess on the parent alone
+        // leaves those running (#686). One process snapshot for every spare:
+        // a tree kill per spare walked the whole process table each time, 9
+        // to 11 ms a walk, three walks on every kill-session with the default
+        // pool.
+        if n > 0 {
+            let mut children: Vec<&mut Box<dyn portable_pty::Child>> =
+                self.spares.iter_mut().map(|wp| &mut wp.child).collect();
+            crate::platform::process_kill::kill_process_trees_batch(&mut children);
         }
+        self.spares.clear();
         if n > 0 {
             crate::warm_trace!("pool: killed {n} pooled spare(s)");
         }
+    }
+    /// Empty the pool now and kill what was in it on a thread of its own.
+    ///
+    /// For a respawn on a live server (a claim adopting the client's
+    /// environment, an option change): the stale spares must leave the pool
+    /// before anything can claim them, but killing them is a process table
+    /// walk plus a pseudoconsole close each, and doing it on the loop thread
+    /// held up the claimed session's first frame by 15 to 20 ms. Each one is
+    /// registered with the in flight reaper until it is dead, so a teardown
+    /// that starts meanwhile still kills it. Teardown itself keeps using
+    /// [`WarmPool::kill_all`], which finishes before the process exits.
+    pub fn retire_all(&mut self) -> usize {
+        let mut spares: Vec<WarmPane> = self.spares.drain(..).collect();
+        let n = spares.len();
+        if n == 0 {
+            return 0;
+        }
+        let ids: Vec<usize> = spares.iter().map(|w| w.pane_id).collect();
+        let mut tearing_down = false;
+        for wp in &spares {
+            crate::warm_pane_sync::inflight::issue(wp.pane_id);
+            if !crate::warm_pane_sync::inflight::record_pid(wp.pane_id, wp.child_pid) {
+                tearing_down = true;
+            }
+        }
+        if tearing_down {
+            // Teardown has begun and is waiting on these ids: kill here.
+            let mut children: Vec<&mut Box<dyn portable_pty::Child>> =
+                spares.iter_mut().map(|w| &mut w.child).collect();
+            crate::platform::process_kill::kill_process_trees_batch(&mut children);
+            for id in &ids {
+                crate::warm_pane_sync::inflight::release(*id);
+            }
+            return n;
+        }
+        let started = std::thread::Builder::new()
+            .name("psmux-retire-spares".into())
+            .spawn(move || {
+                let mut children: Vec<&mut Box<dyn portable_pty::Child>> =
+                    spares.iter_mut().map(|w| &mut w.child).collect();
+                crate::platform::process_kill::kill_process_trees_batch(&mut children);
+                drop(spares);
+                for id in ids {
+                    crate::warm_pane_sync::inflight::release(id);
+                }
+            });
+        if started.is_err() {
+            // No thread: nothing else will release those ids, and the spares
+            // went with the closure. The reaper still holds their pids.
+            crate::warm_trace!("pool: retire thread failed to start");
+        }
+        n
     }
     /// Drop spares whose shell died while idling (#450). Returns how many were
     /// removed so the caller can decide whether to log.
@@ -943,6 +1351,15 @@ pub struct ForwardedPane {
     pub cols: u16,
     /// Handle to the forwarding threads (so we can abort on kill).
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the forwarding thread once the target session connected the
+    /// I/O tunnel.
+    pub accepted: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the forwarding thread when the tunnel closed: the target dropped
+    /// the proxy pane or its server ended. Nobody can see or type into the
+    /// pane after that, so the reaper ends its child.
+    pub tunnel_closed: Arc<std::sync::atomic::AtomicBool>,
+    /// When the pane was extracted, for the accept timeout.
+    pub created: std::time::Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -990,7 +1407,8 @@ pub struct Window {
     /// True when the user has manually renamed this window (auto-rename won't override).
     /// Cleared when `set automatic-rename on` is explicitly set.
     pub manual_rename: bool,
-    /// Current position in the named layout cycle (0..4)
+    /// The last named layout applied, plus one (0: none yet, tmux
+    /// `lastlayout == -1`). See `layout::cycle_layout`.
     pub layout_index: usize,
     /// Per-pane MRU (most-recently-used) order: pane IDs ordered by recency.
     /// Front = most recently focused.  Used for:
@@ -1033,6 +1451,27 @@ pub struct FloatingPane {
     /// Last `-P` position keyword (top-left/centre/...), kept so the float can
     /// be re-anchored when the terminal is resized. `None` for explicit coords.
     pub position: Option<String>,
+    /// new-pane -s/-S/-R: this float's own styles.
+    pub styles: FloatStyles,
+}
+
+/// A floating pane's own styles (tmux new-pane, cmd-split-window.c): `-s`
+/// sets its window-style and window-active-style, `-S` its
+/// pane-active-border-style, `-R` its pane-border-style. Empty means the
+/// session's option applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FloatStyles {
+    pub style: String,
+    pub active_border: String,
+    pub border: String,
+}
+
+/// What new-pane carries beyond position and size: `-e` variables for the new
+/// process and the float's own styles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FloatExtras {
+    pub env: Vec<(String, String)>,
+    pub styles: FloatStyles,
 }
 
 /// A menu item for display-menu
@@ -1064,12 +1503,39 @@ pub struct Hook {
 // PopupPty has been removed: popups now store an actual Pane
 // (see src/popup.rs for the popup-as-pane architecture).
 
-/// Pipe pane state - process piping pane output
+/// Owned command and directions for one pipe-pane invocation.
 pub struct PipePaneState {
     pub pane_id: usize,
     pub process: Option<std::process::Child>,
-    pub stdin: bool,
-    pub stdout: bool,
+    pub input: Option<std::process::ChildStdout>,
+    pub pending: Option<Vec<u8>>,
+    // The registry holds the writer until reader EOF; dropping it closes
+    // child stdin so the child can exit.
+    pub output: Option<std::sync::Weak<Mutex<Box<dyn std::io::Write + Send>>>>,
+}
+
+impl Drop for PipePaneState {
+    fn drop(&mut self) {
+        if let Some(output) = self.output.take().and_then(|w| w.upgrade()) {
+            crate::pipe_pane::remove_writer(&PIPE_WRITERS, &PIPE_PANE_COUNT, &output);
+        }
+        // Never acquire the sink mutex: its pane reader may be blocked in a
+        // write. Killing our child can release that write; stopping must not wait.
+        self.input.take();
+        if let Some(child) = self.process.as_mut() {
+            // The command runs under the run shell (pwsh -Command), so the
+            // process that holds the pipe is usually a grandchild. Killing only
+            // the shell left that grandchild holding the inherited stdin, and
+            // a pane reader blocked writing to it stayed frozen after stop.
+            // Only while the shell is still running: our Child handle keeps its
+            // pid from being reused, and a shell that already exited is done.
+            if matches!(child.try_wait(), Ok(None)) {
+                crate::platform::process_kill::kill_pid_tree(child.id());
+            }
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
+    }
 }
 
 /// Wait-for channel state
@@ -1103,18 +1569,32 @@ pub enum Mode {
         popup_pane: Option<Pane>,
         /// Scroll offset for static text popups (lines from top)
         scroll_offset: u16,
+        /// Frame title, border lines and styles (#792). Every renderer reads
+        /// the frame through `crate::popup::popup_frame_for`.
+        look: crate::popup::PopupLook,
     },
     /// Confirmation prompt before command
-    ConfirmMode { 
-        prompt: String, 
+    ConfirmMode {
+        prompt: String,
         command: String,
         input: String,
+        /// `-c`: the key that runs the command (`y` by default).
+        key: char,
+        /// `-y`: Enter runs it too.
+        default_yes: bool,
     },
     /// Copy-mode search input
     CopySearch {
         input: String,
         forward: bool,
     },
+    /// Copy-mode goto-line input (tmux `window_copy_goto_line`)
+    CopyGoto {
+        input: String,
+    },
+    /// A `command-prompt` opened by a copy mode key table binding; the pane
+    /// stays in copy mode while it is open (see `crate::copy_prompt`).
+    CopyCommandPrompt(Box<crate::copy_prompt::CopyCommandPrompt>),
     /// Big clock display (tmux clock-mode)
     ClockMode,
     /// Interactive buffer chooser (prefix =)
@@ -1131,6 +1611,54 @@ pub enum Mode {
         edit_cursor: usize,
         filter: String,
     },
+}
+
+impl Mode {
+    /// True while the focused pane is in copy mode, whichever copy mode prompt
+    /// happens to be open. `copy_mode::in_copy_mode` is this question asked
+    /// about a whole `AppState`; this is it asked about the field alone, which
+    /// is what a caller holding `&mut app.windows` needs, since a call taking
+    /// `&AppState` would borrow the rest of the state along with it.
+    pub fn in_copy(&self) -> bool {
+        matches!(self, Mode::CopyMode | Mode::CopySearch { .. } | Mode::CopyGoto { .. } | Mode::CopyCommandPrompt(_))
+    }
+}
+
+/// The `sixel` option: when the client writes pane images to the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SixelMode {
+    /// Never.
+    Off,
+    /// Always, whatever the terminal said. tmux gets the same override from
+    /// `terminal-features` listing `sixel` (tty-term.c:619).
+    On,
+    /// Only when the terminal's DA1 reply lists sixel, which is all tmux does
+    /// (tty-keys.c:1528, tty.c:2191).
+    Auto,
+}
+
+impl SixelMode {
+    /// The values in tmux's choice order: a toggle swaps the first two and
+    /// leaves `auto` alone (options_from_string_choice in options.c).
+    pub const CHOICES: &'static [&'static str] = &["off", "on", "auto"];
+
+    /// `on` and `off` keep the spellings the boolean option took.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" | "no" => Some(Self::Off),
+            "on" | "true" | "1" | "yes" => Some(Self::On),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1186,7 +1714,7 @@ pub struct ShellEntry {
 pub struct AppState {
     pub windows: Vec<Window>,
     pub active_idx: usize,
-    /// While a temporary -t focus is applied (FocusTargetTemp), holds the
+    /// While a -t target is applied (a CtrlReq::Targeted request), holds the
     /// REAL user-visible active window index saved before the switch.
     /// Format evaluation uses it for "is this the active window" variables
     /// (#{window_active}, the `*` flag) so `display-message -t <win>` does
@@ -1194,12 +1722,22 @@ pub struct AppState {
     /// is only *temporarily* focused to serve the request. None when no
     /// temporary focus is in effect.
     pub temp_focus_saved_active: Option<usize>,
+    /// How many hook bodies are running. tmux runs a hook's commands with
+    /// CMDQ_STATE_NOHOOKS, so a command among them fires no hooks (#964).
+    pub hook_depth: usize,
     pub mode: Mode,
+    /// Ids of panes in clock mode while another pane holds focus (#828).
+    /// Clock mode belongs to one pane in tmux (`window_pane_set_mode`), but
+    /// psmux keeps the live mode in `mode`, so the focused pane's clock is
+    /// `Mode::ClockMode` and every other pane's is parked here, the same
+    /// split `Pane::copy_state` gives copy mode.
+    pub clock_panes: Vec<usize>,
     pub escape_time_ms: u64,
     pub repeat_time_ms: u64,
     /// True when prefix mode was re-armed by a repeatable binding (not initial prefix press).
     pub prefix_repeating: bool,
-    pub prefix_key: (KeyCode, KeyModifiers),
+    /// None is tmux's KEYC_NONE: `set prefix None` turns the prefix off (#802).
+    pub prefix_key: Option<(KeyCode, KeyModifiers)>,
     pub prefix2_key: Option<(KeyCode, KeyModifiers)>,
     pub prediction_dimming: bool,
     /// allow-predictions: when on, do not force PSReadLine PredictionSource to
@@ -1221,6 +1759,16 @@ pub struct AppState {
     /// which keeps explicit 256-indexed low colors byte-accurate at the cost of
     /// losing bold-is-bright on basic colors.
     pub bold_is_bright: bool,
+    /// sixel: when the client writes the sixel images panes emit to the outer
+    /// terminal.  Server always parses and stores sixel images; this only
+    /// gates the client-side emission (issue #431).
+    pub sixel: SixelMode,
+    /// Ids of sixel image blobs already shipped to attached clients this
+    /// session.  The dump-state builder ships each blob's base64 bytes exactly
+    /// once (in `image_blobs`) and records the id here; later frames carry only
+    /// the tiny descriptor.  Cleared on client attach / refresh-client so a new
+    /// (or re-attaching) client re-receives every currently-visible blob (M4).
+    pub shipped_image_ids: std::collections::HashSet<u64>,
     /// Issue #473: the host terminal's colors as reported by the most recently
     /// attached client (or the PSMUX_HOST_COLORS override).  None until a
     /// client reports; the responder then falls back to the Campbell palette.
@@ -1234,6 +1782,11 @@ pub struct AppState {
     /// the client-side selection overlay.  Default: off (keep the
     /// client-side selection, which copies on release).
     pub mouse_drag_enter_copy_mode: bool,
+    /// ctrl-wheel-zoom: when on, a wheel notch with exactly Ctrl held in a
+    /// client hosted by Windows Terminal is handed back to that terminal as
+    /// its font zoom key instead of scrolling the pane.  psmux specific, no
+    /// tmux equivalent.  Default: off.
+    pub ctrl_wheel_zoom: bool,
     /// pwsh-mouse-selection: when on, client-side drag selection behaves like
     /// Windows 11 PowerShell — pane-aware clipping, no copy-on-release (copy
     /// only on right-click), word/line selection on double/triple-click.
@@ -1260,11 +1813,15 @@ pub struct AppState {
     /// open with the live preview pane already visible (no need to press `p`).
     /// Default: off (matches tmux which has no preview-on-by-default option).
     pub choose_tree_preview: bool,
-    pub paste_buffers: Vec<String>,
+    /// Automatic paste buffers, newest first. Each keeps the name it was given
+    /// when it was added (`paste_add`), so a newer buffer never renames an
+    /// older one (issue #818).
+    pub paste_buffers: Vec<PasteBuffer>,
     /// Named paste buffers (HashMap<name, content>). Named buffers are separate
-    /// from the positional stack and are accessed via `set-buffer -b name`.
+    /// from the automatic stack and are made by `set-buffer -b name`.
     pub named_buffers: std::collections::HashMap<String, String>,
-    /// Auto-increment counter for unnamed buffer names (buffer0, buffer1, etc.)
+    /// The number the next automatic buffer is named with, `buffer<n>`. It only
+    /// goes up (tmux's paste_next_index, paste.c:178).
     pub paste_next_index: u32,
     pub status_left: String,
     pub status_right: String,
@@ -1349,9 +1906,36 @@ pub struct AppState {
     /// Last f/F/t/T jump as (kind, char), so `;` (jump-again) and `,`
     /// (jump-reverse) can repeat it (#498).
     pub copy_last_jump: Option<(u8, char)>,
-    /// When true the pane keeps following live output while in copy mode
-    /// instead of being anchored. Toggled by `r` (refresh-from-pane) (#498).
+    /// Automatic refresh of the copy-mode snapshot from the live pane, tmux's
+    /// `refresh-on` / `refresh-off` / `refresh-toggle` (window-copy.c
+    /// `refresh_active`). Off by default. The one shot `refresh-from-pane`,
+    /// which `r` runs, does not touch it (#498, discussion #694).
     pub copy_refresh_live: bool,
+    /// The pane `data_version` the snapshot was last re-cloned at, so the
+    /// automatic refresh only rebuilds it when the pane printed something.
+    pub copy_refresh_version: u64,
+    /// Where the cursor sits in the copy-mode search or goto-line prompt, or in
+    /// a prompt opened by a copy mode binding, counted in characters back from
+    /// the end of the input, so text typed at the end (the common case) needs
+    /// no bookkeeping. tmux keeps it as `prompt_index` (prompt.c) (discussion
+    /// #694).
+    pub copy_prompt_back: usize,
+    /// What C-w last cut at the prompt the server has open (the copy mode
+    /// search, goto line and binding prompts, and the server's command
+    /// prompt), for C-y to insert again. tmux keeps it as `prompt_saved`
+    /// (status.c:1583) and drops it when the prompt closes (status.c:764), so
+    /// it is cleared whenever one of these prompts opens.
+    pub prompt_saved: Option<String>,
+    /// Earlier copy-mode searches, oldest first, for Up and Down in the search
+    /// prompt (tmux's per type prompt history, prompt.c `prompt_up_history`).
+    pub copy_search_history: Vec<String>,
+    /// The history entry Up and Down are on while the prompt is open.
+    pub copy_search_history_pos: Option<usize>,
+    /// Whether the search matches are drawn highlighted. tmux keeps them
+    /// (`searchmark`) from a search until a command marked CLEAR_ALWAYS runs,
+    /// such as begin-selection, clear-selection, rectangle-toggle or set-mark
+    /// (window-copy.c `window_copy_command`) (discussion #694).
+    pub copy_search_marks: bool,
     /// When true the copy-mode position indicator is not drawn. Toggled by `P`
     /// (`toggle-position`) and set on entry by `copy-mode -H` (#704). It lives
     /// on the mode the way tmux's `hide_position` does, so leaving copy mode
@@ -1362,6 +1946,14 @@ pub struct AppState {
     /// into one frame and clears it. tmux says the same thing by returning
     /// `WINDOW_COPY_CMD_REDRAW` from the command (#704).
     pub copy_needs_redraw: bool,
+    /// Options a `set-option` on the server's own command path (a hook, a key
+    /// binding, a menu, confirm-before) wrote in process. The value is already
+    /// in place; the server loop runs what a client's set-option request runs
+    /// after the write (warm pane, command-alias, pane-border-status, a fresh
+    /// frame) and clears the list. The command used to send itself back to the
+    /// server as well, so the write happened twice: `set -ga` appended twice
+    /// and a bare `set -g mouse` toggled straight back.
+    pub in_process_option_writes: Vec<String>,
     /// Named registers a-z for copy-mode yank/paste
     pub named_registers: std::collections::HashMap<char, String>,
     pub display_map: Vec<(usize, Vec<usize>)>,
@@ -1410,6 +2002,15 @@ pub struct AppState {
     pub latest_size_client_id: Option<u64>,
     /// Client registry: all active PERSISTENT and CONTROL clients.
     pub client_registry: std::collections::HashMap<u64, ClientInfo>,
+    /// A `command-prompt` run from the command line, waiting for the client it
+    /// targets to open it (#789 follow up). It rides in every state frame until
+    /// that client reports the prompt closed with `prompt-done <id>`.
+    pub prompt_request: Option<PromptRequest>,
+    /// The id the next prompt request gets.
+    pub prompt_request_seq: u64,
+    /// The command lines waiting for their prompt (no `-b`), by request id:
+    /// each gets its reply when the prompt closes, as tmux's client waits.
+    pub prompt_waiters: Vec<(u64, std::sync::mpsc::Sender<String>)>,
     pub created_at: chrono::DateTime<Local>,
     pub next_win_id: usize,
     pub next_pane_id: usize,
@@ -1427,7 +2028,10 @@ pub struct AppState {
     pub wait_channels: std::collections::HashMap<String, WaitChannel>,
     /// Pipe pane processes
     pub pipe_panes: Vec<PipePaneState>,
-    /// Last active window index (for last-window command)
+    /// Vec position of the last window (last-window, `!`, the `-` flag).
+    /// [`NO_LAST_WINDOW`] until a window has been left: a fresh session has
+    /// none, and tmux reports none (#601 follow up). Read it through
+    /// [`AppState::last_window_pos`], which also refuses the current window.
     pub last_window_idx: usize,
     /// Last active pane path (for last-pane command)
     pub last_pane_path: Vec<usize>,
@@ -1452,6 +2056,11 @@ pub struct AppState {
     pub priority: String,
     /// status-style: stored for compat
     pub status_style: String,
+    /// status-bg and status-fg: tmux's colour options, in the form show prints
+    /// them (`default` until set), laid over status-style when the status line
+    /// is drawn (helpers::status_line_style).
+    pub status_bg: String,
+    pub status_fg: String,
     /// default-command / default-shell: shell to launch for new panes
     pub default_shell: String,
     /// word-separators: characters that delimit words in copy mode
@@ -1464,6 +2073,9 @@ pub struct AppState {
     pub allow_rename: bool,
     /// allow-set-title: allow programs to set pane title via OSC 0/2 escape sequences
     pub allow_set_title: bool,
+    /// program-status: accept OSC 7501 reports and answer its capability
+    /// query. Off by default; mirrored into `PROGRAM_STATUS_ENABLED`.
+    pub program_status: bool,
     /// monitor-activity / visual-activity: stored for compat
     pub monitor_activity: bool,
     pub visual_activity: bool,
@@ -1471,8 +2083,10 @@ pub struct AppState {
     pub activity_action: String,
     /// silence-action: what to do on silence ("any", "none", "current", "other")
     pub silence_action: String,
-    /// remain-on-exit: keep panes open after process exits
-    pub remain_on_exit: bool,
+    /// remain-on-exit: whether a pane stays after its program exits
+    /// (off, on, failed, key or failed-key), the global value windows and
+    /// panes inherit.
+    pub remain_on_exit: RemainOnExit,
     /// destroy-unattached: exit server when no clients remain attached
     pub destroy_unattached: bool,
     /// exit-empty: exit server when all panes/windows are empty
@@ -1487,14 +2101,31 @@ pub struct AppState {
     pub update_environment: Vec<String>,
     /// Environment variables set via set-environment
     pub environment: std::collections::HashMap<String, String>,
+    /// Removal markers, hidden entries and shadowed global values that
+    /// `environment` cannot express (tmux global vs session scopes, #775).
+    pub env_scopes: crate::environ::EnvScopes,
     /// User/plugin options (@-prefixed, tmux convention).
     /// Stored separately from `environment` so they are NOT passed as
     /// shell environment variables to child panes (#105).
     pub user_options: std::collections::HashMap<String, String>,
+    /// User options in tmux's GLOBAL window table (`set -gw @name`), which
+    /// every window inherits from before the session chain is consulted
+    /// (format.c format_find). A window's own `@name` lives in
+    /// `Window::window_options`.
+    pub global_window_user_options: std::collections::HashMap<String, String>,
     /// Tracks which options have been explicitly set by the user or config.
     /// Used by set-option -o (only-if-unset) to distinguish defaults from
     /// explicitly configured values.
     pub user_set_options: std::collections::HashSet<String>,
+    /// The session's own option table (#803), kept as the GLOBAL values it
+    /// shadows. psmux runs one session per server, so the typed fields above
+    /// already hold what the session uses: its own value when it set one, the
+    /// global otherwise, which is tmux's options_get walk from the session
+    /// table to its parent. An entry here means "this session overrides
+    /// `name`" and holds what `show -g` reports and `set -u` falls back to:
+    /// `Some(value)` for a global somebody set, `None` for the built in
+    /// default. See options::apply_set_session_option.
+    pub session_option_globals: std::collections::HashMap<String, Option<String>>,
     /// pane-border-style: style for inactive pane borders
     pub pane_border_style: String,
     /// pane-active-border-style: style for active pane borders
@@ -1553,18 +2184,22 @@ pub struct AppState {
     pub format_shell_cache: std::sync::Mutex<std::collections::HashMap<String, ShellEntry>>,
     /// status-justify: left, centre, right, absolute-centre
     pub status_justify: String,
-    /// main-pane-width: percentage for main pane in main-vertical layout (0 = use 60% heuristic)
-    pub main_pane_width: u16,
-    /// main-pane-height: percentage for main pane in main-horizontal layout (0 = use 60% heuristic)
-    pub main_pane_height: u16,
+    /// main-pane-width as written: cells or `N%` of the window less the
+    /// border (tmux options-table.c default "80", layout_set_main_v).
+    pub main_pane_width: String,
+    /// main-pane-height as written: cells or `N%` (tmux default "24",
+    /// layout_set_main_h).
+    pub main_pane_height: String,
     /// status-left-length: max display width for status-left (default 10)
     pub status_left_length: usize,
     /// status-right-length: max display width for status-right (default 40)
     pub status_right_length: usize,
     /// status lines: number of status bar lines (default 1, set via `set status N`)
     pub status_lines: usize,
-    /// status-format: custom format strings for each status line (index 1+)
-    pub status_format: Vec<String>,
+    /// status-format: an ARRAY option (crate::option_array), one format per
+    /// status line by index; `status-format[0]`, when set, replaces the
+    /// default status-left, window list and status-right layout of line 0.
+    pub status_format: crate::option_array::OptionArray,
     /// window-size: "smallest", "largest", "manual", "latest" (default "latest")
     pub window_size: String,
     /// Requested manual geometry, keyed by window ID. The visible geometry may
@@ -1574,27 +2209,50 @@ pub struct AppState {
     pub allow_passthrough: String,
     /// copy-command: command to pipe yanked text to (default empty)
     pub copy_command: String,
-    /// command-alias: map of alias name to expansion
-    pub command_aliases: std::collections::HashMap<String, String>,
-    /// codepoint-widths: server-scope ARRAY of Unicode width overrides, one
-    /// entry per element in tmux order (later entries win). Stored as the raw
-    /// entry strings so `show-options` can echo them back verbatim; the parsed
-    /// lookup table lives in the vt100 crate, which is where every width
-    /// decision is made.
-    pub codepoint_widths: Vec<String>,
-    /// terminal-overrides: server-scope ARRAY of `pattern:cap...` entries,
-    /// raw strings in tmux order. The attach client honours smcup/rmcup from
-    /// it (issue #700, see crate::terminal_overrides).
-    pub terminal_overrides: Vec<String>,
+    /// command-alias: the server ARRAY option, shared with the connection
+    /// threads, which expand aliases without a round trip to the main loop.
+    /// Written in place, never replaced, so every holder sees the change.
+    pub command_aliases: crate::command_alias::SharedAliases,
+    /// codepoint-widths: server-scope ARRAY of Unicode width overrides by
+    /// index (crate::option_array), applied in index order so a later element
+    /// wins. Stored as the entry strings so `show-options` can echo them
+    /// back; the parsed lookup table lives in the vt100 crate, which is where
+    /// every width decision is made.
+    pub codepoint_widths: crate::option_array::OptionArray,
+    /// terminal-overrides: server-scope ARRAY of `pattern:cap...` entries by
+    /// index, starting as tmux's default `linux*:AX@` (crate::option_array).
+    /// The attach client honours smcup/rmcup from it (issue #700, see
+    /// crate::terminal_overrides).
+    pub terminal_overrides: crate::option_array::OptionArray,
     /// Config parse warnings (unknown command/option, malformed value, missing
     /// args) collected during a config load or source-file, surfaced to the
     /// user instead of being silently ignored (issue #370 follow-up).
     pub config_warnings: Vec<String>,
+    /// Source jobs (issue #842) that have not reported yet. While one runs, a
+    /// new source adds its warnings to `config_warnings` instead of starting
+    /// the list over, and a job that finishes adds its own, so two sources
+    /// that overlap both stay in the list and in config-warnings.log.
+    pub source_jobs_running: usize,
     /// 1-based line number currently being parsed, used to prefix warnings as
     /// `file:line: message` (file comes from config::current_config_file()).
     /// None when parsing a single runtime command.
     pub config_warn_line: Option<usize>,
-    /// set-clipboard: "on", "off", "external" (default "on")
+    /// Set while a runtime source-file or the startup config is parsed
+    /// (config::source_runtime, config::load_config): from the file's first
+    /// command on, its lines are kept here in order for the source job instead
+    /// of being applied or dropped (issue #842). None for every other parse.
+    pub source_defer: Option<SourceDefer>,
+    /// The lines the startup config kept for its source job: load_config
+    /// fills it, and the server starts the job once its loop can answer the
+    /// job's requests (start_startup_config_job).
+    pub startup_source_lines: Vec<DeferredConfigLine>,
+    /// This server is a session that a config file's `new-session` made
+    /// (CONFIG_SESSION_ENV). tmux runs its config once, in the server that
+    /// session shares, so its startup job runs only the commands whose effect
+    /// is server wide there (config::made_session_runs). Without it a config
+    /// with `new-session -d` would start servers without end.
+    pub config_made_session: bool,
+    /// set-clipboard: "on", "off", "external" (default "external", as tmux)
     pub set_clipboard: String,
     /// One-shot clipboard text to be sent to the client via OSC 52 (set by yank, consumed by dump-state).
     pub clipboard_osc52: Option<String>,
@@ -1628,6 +2286,11 @@ pub struct AppState {
     /// Transient status-bar message from display-message (without -p).
     /// Tuple of (message_text, timestamp_when_set, optional per_message_duration_ms).
     pub status_message: Option<(String, std::time::Instant, Option<u64>)>,
+    /// The timestamp of a `display-message -N` status message: key presses
+    /// leave THAT message up until its delay expires (cmd-display-message.c
+    /// Nflag -> status_message_set ignore_keys). Compared against the
+    /// message's own Instant so any later message is not affected.
+    pub status_message_ignore_keys: Option<std::time::Instant>,
     /// Whether warm pane/server pre-spawning is enabled (default: on).
     /// When off, new sessions/windows always cold-spawn a fresh shell.
     pub warm_enabled: bool,
@@ -1641,6 +2304,12 @@ pub struct AppState {
     /// Pool of pre spawned spare shells, ready for an instant new-window or
     /// split. Depth comes from the `warm-pool-size` option; see [`WarmPool`].
     pub warm_pane: WarmPool,
+    /// Startup hold on background shell spawns, see [`BootHold`]. `Some` only
+    /// from the first window's creation until its shell has started.
+    pub boot_hold: Option<BootHold>,
+    /// After the boot hold releases, the pool starts one spare at a time
+    /// until one is ready or somebody claims. See [`BootHold`].
+    pub pool_trickle: bool,
     /// Where a finished background spare is posted back to the server loop.
     /// Held here rather than only in `run_server` so a claim can schedule its
     /// own refill the moment it happens: the claim that misses goes on to cold
@@ -1653,9 +2322,25 @@ pub struct AppState {
     pub warm_refill_rx: Option<std::sync::mpsc::Receiver<Option<WarmPane>>>,
     /// Plugin .ps1 scripts queued during config loading for post-startup execution.
     /// These need the server to be running (TCP listener) before they can apply.
+    /// run_server starts them after the startup load, and a warm claim after
+    /// its reply; a config line the server parses later (a source job's
+    /// replay, a runtime source) starts those it queues at once
+    /// (server::spawn_plugin_scripts).
     pub pending_plugin_scripts: Vec<String>,
+    /// The config declared ppm (`set -g @plugin '.../ppm'`). ppm runs the
+    /// entry script of each declared plugin that has no plugin.conf, so psmux
+    /// then leaves those scripts to it. Cleared by each load_config.
+    pub ppm_declared: bool,
     /// Connected control mode clients (keyed by client_id).
     pub control_clients: HashMap<u64, ControlClient>,
+    /// Clients that set `refresh-client -f ignore-size` (tmux
+    /// CLIENT_IGNORESIZE): left out of the window size while any attached
+    /// client has not set it (resize.c ignore_client_size, #825).
+    pub ignore_size_clients: HashSet<u64>,
+    /// The window list as control clients were last told about it
+    /// (control::sync_window_changes), so any change, whatever made it, is
+    /// announced once (#811).
+    pub control_windows_seen: Option<crate::control::WindowSnapshot>,
     /// Session group name (set by `new-session -t target` for tmux group semantics).
     /// Sessions in the same group logically share a window list.
     pub session_group: Option<String>,
@@ -1668,6 +2353,24 @@ pub struct AppState {
     /// built-in handlers consult this set to do the same, and `list-keys` leaves
     /// these keys out. Cleared whenever the default bindings are re-seeded.
     pub copy_mode_defaults_unbound: std::collections::HashSet<(String, (KeyCode, KeyModifiers))>,
+    /// The mouse event a user mouse binding is running for, so `send-keys -M`
+    /// in that binding can hand it to the pane: (pane id, SGR button with
+    /// modifier bits, press, pointer cell, when).
+    pub last_mouse_event: Option<(usize, u8, bool, Option<(i16, i16)>, std::time::Instant)>,
+    /// The config file the server loaded at startup (the -f /
+    /// PSMUX_CONFIG_FILE override or the first default path that existed).
+    /// A runtime source-file of THIS file is a config reload and starts from
+    /// the default bindings; any other file only adds, as in tmux.
+    pub startup_config_file: Option<String>,
+    /// tmux's click timer (server-client.c click_timer): the pane, the cell
+    /// of the last left press in it, how many presses so far (1 or 2) and
+    /// when the timer runs out. A second press inside the window is
+    /// SecondClick1Pane; a third is TripleClick1Pane; the timer running out
+    /// after a second press is DoubleClick1Pane.
+    pub click_state: Option<(usize, (i16, i16), u8, std::time::Instant)>,
+    /// When the built-in double / triple click finishes (tmux's
+    /// `run -d0.3 ; send -X copy-pipe-and-cancel`): copy and leave copy mode.
+    pub click_finish_at: Option<std::time::Instant>,
     /// Panes extracted for cross-session forwarding, keyed by forward_id.
     /// The source server keeps these alive so the real ConPTY continues running.
     pub forwarded_panes: HashMap<u64, ForwardedPane>,
@@ -1696,7 +2399,237 @@ impl WindowTarget {
     }
 }
 
+/// Where a `new-window` goes: its raw `-t` and the flags that decide the
+/// index (tmux cmd-new-window.c, flag set `abc:de:EF:kn:PSt:T:`).
+///
+/// tmux resolves the `-t` with `CMD_FIND_WINDOW_INDEX`, so `sess:N` naming no
+/// window is the index the new window takes. psmux used to validate that `-t`
+/// as an EXISTING window and dropped the command at exit 0 when none held N,
+/// and the server always appended, so `-t sess:N`, `-a`, `-b`, `-k` and `-S`
+/// all did nothing tmux does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewWindowPlacement {
+    /// The raw `-t` value (`sess:N`, `:N`, `N`, `sess`, `sess:name`, ...).
+    pub target: Option<String>,
+    /// `-a`: insert after the target window, shuffling the ones above up.
+    pub after: bool,
+    /// `-b`: insert before the target window, shuffling it and those above up.
+    pub before: bool,
+    /// `-k`: an index already in use is replaced rather than refused.
+    pub kill: bool,
+    /// `-S`: with `-n` and no index, select the window of that name if any.
+    pub select_existing: bool,
+}
+
+impl NewWindowPlacement {
+    /// Read the placement flags out of a new-window argument list. `-t` is
+    /// taken from `outer_target` when the route already peeled it off.
+    pub fn from_args(args: &[&str], outer_target: Option<&str>) -> Self {
+        let mut p = NewWindowPlacement { target: outer_target.map(|t| t.to_string()), ..Default::default() };
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--" { break; }
+            // Value taking flags: skip the value so it is never read as a flag.
+            if matches!(a, "-c" | "-e" | "-F" | "-n" | "-T") { i += 2; continue; }
+            if a == "-t" {
+                if let Some(v) = args.get(i + 1) { p.target = Some(v.trim_matches('"').to_string()); }
+                i += 2;
+                continue;
+            }
+            if a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_alphabetic()) {
+                for c in a[1..].chars() {
+                    match c {
+                        'a' => p.after = true,
+                        'b' => p.before = true,
+                        'k' => p.kill = true,
+                        'S' => p.select_existing = true,
+                        _ => {}
+                    }
+                    // A value flag inside a cluster ends it (its value follows).
+                    if matches!(c, 'c' | 'e' | 'F' | 'n' | 'T' | 't') { break; }
+                }
+            } else if !a.starts_with('-') {
+                // First positional: the shell command, nothing after it is a flag.
+                break;
+            }
+            i += 1;
+        }
+        p
+    }
+}
+
+/// What a `new-window` resolved to before anything is spawned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWindowPlan {
+    /// `-S -n name` found that window: select it (None with `-d`).
+    SelectExisting(Option<usize>),
+    /// Spawn a window. `index` is its display index (None: the next free one),
+    /// `kill_pos` the Vec position of the window `-k` replaces.
+    Create { index: Option<usize>, kill_pos: Option<usize> },
+}
+
+/// An automatic paste buffer and the name it got when it was added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteBuffer {
+    pub name: String,
+    pub data: String,
+}
+
+impl PartialEq<&str> for PasteBuffer {
+    fn eq(&self, other: &&str) -> bool { self.data == *other }
+}
+
+impl PartialEq<str> for PasteBuffer {
+    fn eq(&self, other: &str) -> bool { self.data == other }
+}
+
+impl PartialEq<String> for PasteBuffer {
+    fn eq(&self, other: &String) -> bool { &self.data == other }
+}
+
+/// How many automatic buffers are kept; the oldest goes first.
+pub const PASTE_BUFFER_LIMIT: usize = 10;
+
 impl AppState {
+    /// Whether a buffer of this name exists, automatic or named.
+    pub fn paste_name_in_use(&self, name: &str) -> bool {
+        self.named_buffers.contains_key(name) || self.paste_buffers.iter().any(|b| b.name == name)
+    }
+
+    /// Add an automatic buffer, as tmux's paste_add does (paste.c:160 to
+    /// :208): empty data adds nothing, the oldest automatic buffer goes when
+    /// the limit is reached, and the new one is named `buffer<n>` from a
+    /// counter that only goes up, skipping any name in use.
+    pub fn paste_add(&mut self, data: String) {
+        if data.is_empty() {
+            return;
+        }
+        while self.paste_buffers.len() >= PASTE_BUFFER_LIMIT {
+            if let Some(old) = self.paste_buffers.pop() {
+                self.paste_notify(false, old.name);
+            }
+        }
+        let name = loop {
+            let n = format!("buffer{}", self.paste_next_index);
+            self.paste_next_index = self.paste_next_index.wrapping_add(1);
+            if !self.paste_name_in_use(&n) {
+                break n;
+            }
+        };
+        self.paste_buffers.insert(0, PasteBuffer { name: name.clone(), data });
+        self.paste_notify(true, name);
+    }
+
+    /// Tell control clients a buffer changed or went away, as paste.c's
+    /// paste_fire_event does for every add, set, rename and free (#813).
+    fn paste_notify(&self, changed: bool, name: String) {
+        if self.control_clients.is_empty() {
+            return;
+        }
+        let notif = if changed {
+            ControlNotification::PasteBufferChanged { name }
+        } else {
+            ControlNotification::PasteBufferDeleted { name }
+        };
+        crate::control::emit_notification(self, notif);
+    }
+
+    /// Tests: make the automatic buffers exactly these, newest first, named as
+    /// if they had been added one by one from the oldest.
+    #[cfg(test)]
+    pub fn paste_set_stack(&mut self, newest_first: &[&str]) {
+        self.paste_buffers.clear();
+        for d in newest_first.iter().rev() {
+            self.paste_add(d.to_string());
+        }
+    }
+
+    /// The newest automatic buffer's data (tmux's paste_get_top, which skips
+    /// named buffers, paste.c:107).
+    pub fn paste_top(&self) -> Option<&str> {
+        self.paste_buffers.first().map(|b| b.data.as_str())
+    }
+
+    /// A buffer's data by name, automatic or named (tmux's paste_get_name,
+    /// paste.c:124).
+    pub fn paste_get(&self, name: &str) -> Option<&str> {
+        if let Some(b) = self.paste_buffers.iter().find(|b| b.name == name) {
+            return Some(b.data.as_str());
+        }
+        self.named_buffers.get(name).map(String::as_str)
+    }
+
+    /// Store `data` under `name`, replacing any buffer of that name, automatic
+    /// or named, as tmux's paste_set does (paste.c:269 to :316). Empty data
+    /// changes nothing.
+    pub fn paste_set(&mut self, name: &str, data: String) {
+        if data.is_empty() {
+            return;
+        }
+        // paste_set frees a buffer of the same name first (paste.c:293).
+        let before = self.paste_buffers.len();
+        self.paste_buffers.retain(|b| b.name != name);
+        let replaced = self.paste_buffers.len() != before;
+        if self.named_buffers.insert(name.to_string(), data).is_some() || replaced {
+            self.paste_notify(false, name.to_string());
+        }
+        self.paste_notify(true, name.to_string());
+    }
+
+    /// Delete the buffer of this name. False when there is none.
+    pub fn paste_delete(&mut self, name: &str) -> bool {
+        let found = if let Some(i) = self.paste_buffers.iter().position(|b| b.name == name) {
+            self.paste_buffers.remove(i);
+            true
+        } else {
+            self.named_buffers.remove(name).is_some()
+        };
+        if found {
+            self.paste_notify(false, name.to_string());
+        }
+        found
+    }
+
+    /// Every buffer as list-buffers prints it, `name: size bytes: "sample"`,
+    /// the automatic ones newest first and then the named ones by name.
+    /// `escape` writes line breaks in the sample as `\n`, for the chooser,
+    /// which reads one buffer per line.
+    pub fn paste_listing(&self, escape: bool) -> String {
+        let line = |name: &str, data: &str| {
+            let preview: String = data.chars().take(50).collect();
+            let preview = if escape { preview.replace('\n', "\\n").replace('\r', "") } else { preview };
+            format!("{}: {} bytes: \"{}\"\n", name, data.len(), preview)
+        };
+        let mut output = String::new();
+        for b in &self.paste_buffers {
+            output.push_str(&line(&b.name, &b.data));
+        }
+        let mut names: Vec<&String> = self.named_buffers.keys().collect();
+        names.sort();
+        for name in names {
+            output.push_str(&line(name, &self.named_buffers[name]));
+        }
+        output
+    }
+
+    /// After a copy made a new top buffer, append it to the buffer that was on
+    /// top before (`prev`, its name) instead of keeping both, as tmux's
+    /// append-selection does: it adds the selection to the top buffer
+    /// (window_copy_append_selection). Nothing happens if the copy added no
+    /// buffer or there was none before it.
+    pub fn paste_append_new_top_to(&mut self, prev: Option<String>) {
+        let Some(prev) = prev else { return };
+        if self.paste_buffers.first().map(|b| b.name != prev).unwrap_or(false) {
+            let new = self.paste_buffers.remove(0);
+            self.paste_notify(false, new.name.clone());
+            if let Some(b) = self.paste_buffers.iter_mut().find(|b| b.name == prev) {
+                b.data.push_str(&new.data);
+                self.paste_notify(true, prev);
+            }
+        }
+    }
+
     /// Whether this is the hidden `__warm__` pre-spawn server: a server started
     /// ahead of time so the next `new-session` can claim it instead of paying a
     /// cold-start. It has no client and no visible session until it is claimed
@@ -1705,6 +2638,14 @@ impl AppState {
     /// client-attached/session-created hooks, and the like.
     pub fn is_warm_server(&self) -> bool {
         self.session_name == "__warm__"
+    }
+
+    /// Whether this is a HELD standby (issue #734): unclaimed with
+    /// `exit-empty` off, so untargeted commands reach it as the namespace's
+    /// empty server. Its window and pane are the next session's, not a
+    /// session the user has, so commands it answers see no session.
+    pub fn is_held_standby(&self) -> bool {
+        self.is_warm_server() && !self.exit_empty
     }
 
     /// Whether this server should run the periodic `status-interval` timer,
@@ -1765,11 +2706,39 @@ impl AppState {
     /// the registry entry is naturally unique while the counter is not.
     /// Returns `true` only when a new registry entry was inserted.
     pub fn register_client(&mut self, cid: u64, is_control: bool) -> bool {
+        self.register_client_with_pid(cid, is_control, None)
+    }
+
+    /// [`register_client`](Self::register_client) for a client whose process
+    /// id is known, which then also names it.
+    ///
+    /// tmux names a client after its tty, which is unique on the machine and
+    /// stays the same when the client switches session. psmux clients have no
+    /// tty, and the connection id this name used to be built from is only
+    /// unique inside ONE session's server: two sessions each had a
+    /// `/dev/pts/6`, so `display-message -c /dev/pts/6` could not say which
+    /// one it meant (issue #724). The client's pid has both of tmux's
+    /// properties, so it is the number in the name whenever it is known.
+    pub fn register_client_with_pid(&mut self, cid: u64, is_control: bool, pid: Option<u32>) -> bool {
         if self.client_registry.contains_key(&cid) {
             return false;
         }
 
-        let tty = format!("/dev/pts/{}", cid);
+        // A confirm prompt that is open while no client is attached was asked
+        // of nobody on a screen: a script opened it to answer it itself with
+        // send-keys or confirm-respond. The first client to attach did not
+        // ask for it, so it is dropped rather than shown; shown, it took that
+        // client's first key as its answer (prefix, then the `:` and the
+        // command it was typing). tmux never has such a prompt: it refuses
+        // confirm-before with `no current client` (cmd-find.c:1298).
+        if !is_control
+            && matches!(self.mode, Mode::ConfirmMode { .. })
+            && !self.client_registry.values().any(|ci| !ci.is_control)
+        {
+            self.mode = Mode::Passthrough;
+        }
+
+        let tty = client_tty_name(cid, pid);
         self.client_registry.insert(cid, ClientInfo {
             id: cid,
             width: self.client_area.width,
@@ -1778,7 +2747,14 @@ impl AppState {
             last_activity: std::time::Instant::now(),
             tty_name: tty,
             is_control,
+            termfeatures: TerminalFeatures::from_bits(
+                TerminalFeatures::COLOR_256.bits() | TerminalFeatures::RGB.bits()
+                    | TerminalFeatures::HYPERLINKS.bits() | TerminalFeatures::TITLE.bits(),
+            ),
             last_session: None,
+            pid: pid.unwrap_or(0),
+            readonly: false,
+            focused: false,
         });
         self.attached_clients = self.attached_clients.saturating_add(1);
         // Preserve the existing distinction between an interactive TUI client
@@ -1788,6 +2764,32 @@ impl AppState {
             self.latest_client_id = Some(cid);
         }
         true
+    }
+
+    /// The size a control client set with `refresh-client -C WxH` is its own
+    /// size, as tmux's tty_set_size makes it (cmd-refresh-client.c:101), so
+    /// `#{client_width}`, `#{client_height}` and list-clients answer with it.
+    pub fn set_control_client_size(&mut self, cid: u64, width: u16, height: u16) {
+        if let Some(info) = self.client_registry.get_mut(&cid) {
+            info.width = width;
+            info.height = height;
+        }
+    }
+
+    /// A prompt request is over (answered, cancelled, or its client is gone):
+    /// forget it and release the command line waiting for it, if any.
+    pub fn finish_prompt_request(&mut self, id: u64) {
+        if self.prompt_request.as_ref().is_some_and(|r| r.id == id) {
+            self.prompt_request = None;
+        }
+        self.prompt_waiters.retain(|(wid, tx)| {
+            if *wid == id {
+                let _ = tx.send(String::new());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Reap a dead client's `client_registry` entry exactly once, keeping the
@@ -1802,6 +2804,14 @@ impl AppState {
     /// `ClientAttach` incrementing and inserting together).
     pub fn reap_client(&mut self, cid: u64) -> bool {
         self.client_sizes.remove(&cid);
+        self.ignore_size_clients.remove(&cid);
+        // A prompt request for a client that is gone can never be answered:
+        // drop it and let the command line waiting on it go.
+        if self.prompt_request.as_ref().is_some_and(|r| r.client_id == cid) {
+            if let Some(req) = self.prompt_request.take() {
+                self.finish_prompt_request(req.id);
+            }
+        }
         if self.client_registry.remove(&cid).is_some() {
             self.attached_clients = self.attached_clients.saturating_sub(1);
             self.client_prefix_active = false;
@@ -1886,6 +2896,95 @@ impl AppState {
         for wi in self.window_indices.iter_mut() {
             if *wi >= idx { *wi += 1; }
         }
+    }
+
+    /// tmux's `winlink_shuffle_up` exactly: free the index after (or, with
+    /// `before`, at) the window at Vec position `pos` by moving the run of
+    /// windows that starts there up by one, stopping at the first gap. Windows
+    /// above that gap keep their numbers. Returns the freed display index.
+    pub fn shuffle_up_at(&mut self, pos: usize, before: bool) -> Option<usize> {
+        if pos >= self.windows.len() { return None; }
+        if !self.window_indices_valid() {
+            let base = self.window_base_index;
+            self.window_indices = (0..self.windows.len()).map(|i| i + base).collect();
+        }
+        let base_idx = self.window_indices[pos];
+        let idx = if before { base_idx } else { base_idx.checked_add(1)? };
+        let mut last = idx;
+        while self.win_pos(last).is_some() { last = last.checked_add(1)?; }
+        for wi in self.window_indices.iter_mut() {
+            if *wi >= idx && *wi < last { *wi += 1; }
+        }
+        Some(idx)
+    }
+
+    /// Resolve a `new-window` the way tmux's cmd_new_window_exec does, up to
+    /// (not including) the spawn: the `-t` window part, `-S`, the `-a`/`-b`
+    /// shuffle and the "index N in use" check. The shuffle is applied here,
+    /// as tmux applies it before spawn_window. The error is what tmux prints.
+    pub fn plan_new_window(
+        &mut self,
+        placement: &NewWindowPlacement,
+        name: Option<&str>,
+        detached: bool,
+    ) -> Result<NewWindowPlan, String> {
+        // (wl, idx): the target window's Vec position, if it names one, and
+        // the requested display index (tmux target->wl / target->idx).
+        let active = if self.windows.is_empty() { None } else { Some(self.active_idx.min(self.windows.len() - 1)) };
+        let (wl, idx): (Option<usize>, Option<usize>) = match placement.target.as_deref().map(str::trim) {
+            None | Some("") => (active, None),
+            Some(t) => {
+                let t = crate::cli::strip_exact_match_prefix(t);
+                match t.split_once(':') {
+                    Some((_, w)) if crate::cli::strip_exact_match_prefix(w.trim()).is_empty() => (active, None),
+                    Some(_) => {
+                        if let Some(s) = crate::commands::foreign_session_in_spec(self, t) {
+                            return Err(format!("new-window: target is in session {} (each session runs in its own psmux server)", s));
+                        }
+                        match self.resolve_window_spec(t, true)? {
+                            WindowTarget::Pos(p) => (Some(p), Some(self.win_display_index(p))),
+                            WindowTarget::FreeIndex(i) => (None, Some(i)),
+                        }
+                    }
+                    None => {
+                        // No colon: tmux's cmd_find_get_window tries a window of
+                        // the current session first, then a session.
+                        match self.resolve_window_spec(t, true) {
+                            Ok(WindowTarget::Pos(p)) => (Some(p), Some(self.win_display_index(p))),
+                            Ok(WindowTarget::FreeIndex(i)) => (None, Some(i)),
+                            Err(_) => (active, None),
+                        }
+                    }
+                }
+            }
+        };
+        if placement.select_existing && idx.is_none() {
+            if let Some(n) = name {
+                let mut hit = None;
+                for (i, w) in self.windows.iter().enumerate() {
+                    if w.name != n { continue; }
+                    if hit.is_some() { return Err(format!("multiple windows named {}", n)); }
+                    hit = Some(i);
+                }
+                if let Some(p) = hit {
+                    return Ok(NewWindowPlan::SelectExisting(if detached { None } else { Some(p) }));
+                }
+            }
+        }
+        let mut idx = idx;
+        if placement.after || placement.before {
+            if let Some(p) = wl {
+                if let Some(i) = self.shuffle_up_at(p, placement.before) { idx = Some(i); }
+            }
+        }
+        let mut kill_pos = None;
+        if let Some(i) = idx {
+            if let Some(p) = self.win_pos(i) {
+                if !placement.kill { return Err(format!("create window failed: index {} in use", i)); }
+                kill_pos = Some(p);
+            }
+        }
+        Ok(NewWindowPlan::Create { index: idx, kill_pos })
     }
 
     /// Renumber every window contiguously from `base-index`, tmux's
@@ -2071,8 +3170,7 @@ impl AppState {
         }
         match body {
             "!" => {
-                let p = self.last_window_idx;
-                if p < self.windows.len() { Ok(WindowTarget::Pos(p)) } else { Err(missing()) }
+                match self.last_window_pos() { Some(p) => Ok(WindowTarget::Pos(p)), None => Err(missing()) }
             }
             "^" => Ok(WindowTarget::Pos(0)),
             "$" => Ok(WindowTarget::Pos(last_pos)),
@@ -2095,6 +3193,28 @@ impl AppState {
                 }
                 hit.map(WindowTarget::Pos).ok_or_else(missing)
             }
+        }
+    }
+
+    /// Resolve the `-t` of a command that acts on an existing window
+    /// (kill-window, rename-window, ...) to its Vec position, the way tmux's
+    /// cmd_find_get_window does (cmd-find.c:328): `sess:win` is the window
+    /// part in this session, and a target without a colon is a window of
+    /// this session first (index, name, `@id`, `+`/`-`/`!`/`^`/`$`) and then
+    /// this session's name, meaning its current window. Anything else is
+    /// "can't find window: X"; it never falls back to the current window.
+    pub fn resolve_window_target(&self, spec: &str) -> Result<usize, String> {
+        let spec = spec.trim();
+        let plain = crate::cli::strip_exact_match_prefix(spec);
+        if !spec.contains(':') && !plain.is_empty() && plain == self.session_name {
+            if let Ok(WindowTarget::Pos(p)) = self.resolve_window_spec(spec, false) {
+                return Ok(p);
+            }
+            return Ok(self.active_idx.min(self.windows.len().saturating_sub(1)));
+        }
+        match self.resolve_window_spec(spec, false)? {
+            WindowTarget::Pos(p) => Ok(p),
+            WindowTarget::FreeIndex(i) => Err(format!("can't find window: {}", i)),
         }
     }
 
@@ -2209,9 +3329,44 @@ impl AppState {
         }
     }
 
+    /// The last window's Vec position, or None when the session has none.
+    ///
+    /// tmux keeps the current window off the session's last-window stack
+    /// (session.c:508-509 removes it before pushing the old current), so
+    /// `#{window_last_flag}` (format.c:3120) is never 1 on the current window
+    /// and `last-window` there is `no last window` (cmd-select-window.c:118).
+    /// `last_window_idx` is a single Vec slot, so it can equal the current
+    /// window (a kill that hands focus to it, for one); that reads as none.
+    /// `pane-base-index` for the window at Vec position `idx`: its own value
+    /// (`set -w`), else the global one. tmux keeps it in each window's option
+    /// table (options-table.c:1552-1554, OPTIONS_TABLE_WINDOW) and reads it
+    /// from `w->options` (window.c:1124, :1162), so `set -w -t :1
+    /// pane-base-index 1` renumbers window 1 only.
+    pub fn pane_base_index_of(&self, idx: usize) -> usize {
+        self.windows
+            .get(idx)
+            .and_then(|w| w.window_options.get("pane-base-index"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(self.pane_base_index)
+    }
+
+    pub fn last_window_pos(&self) -> Option<usize> {
+        let p = self.last_window_idx;
+        let current = self.temp_focus_saved_active.unwrap_or(self.active_idx);
+        (p < self.windows.len() && p != current).then_some(p)
+    }
+
     /// Call right after `windows.remove(pos)`. Drops the parallel index and,
     /// when `renumber-windows` is on, renumbers the survivors contiguously.
+    /// The last window slot follows its window down, or is cleared when the
+    /// removed window WAS the last window (tmux winlink_stack_remove in
+    /// session_detach), instead of naming whatever slid into the slot.
     pub fn on_window_removed(&mut self, pos: usize) {
+        if self.last_window_idx == pos {
+            self.last_window_idx = NO_LAST_WINDOW;
+        } else if self.last_window_idx != NO_LAST_WINDOW && self.last_window_idx > pos {
+            self.last_window_idx -= 1;
+        }
         if self.window_indices.len() == self.windows.len() + 1 && pos < self.window_indices.len() {
             self.window_indices.remove(pos);
             if self.renumber_windows {
@@ -2231,11 +3386,13 @@ impl AppState {
             windows: Vec::new(),
             active_idx: 0,
             temp_focus_saved_active: None,
+            hook_depth: 0,
             mode: Mode::Passthrough,
-            escape_time_ms: 500,
+            clock_panes: Vec::new(),
+            escape_time_ms: DEFAULT_ESCAPE_TIME_MS,
             repeat_time_ms: 500,
             prefix_repeating: false,
-            prefix_key: (crossterm::event::KeyCode::Char('b'), crossterm::event::KeyModifiers::CONTROL),
+            prefix_key: Some((crossterm::event::KeyCode::Char('b'), crossterm::event::KeyModifiers::CONTROL)),
             prefix2_key: None,
             prediction_dimming: std::env::var("PSMUX_DIM_PREDICTIONS")
                 .map(|v| v == "1" || v.to_lowercase() == "true")
@@ -2247,11 +3404,14 @@ impl AppState {
             last_window_area: Rect { x: 0, y: 0, width: 120, height: 30 },
             mouse_enabled: true,
             bold_is_bright: true,
+            sixel: SixelMode::Auto,
+            shipped_image_ids: std::collections::HashSet::new(),
             host_colors: std::env::var("PSMUX_HOST_COLORS").ok()
                 .map(|s| HostColors::from_spec(&s))
                 .filter(|hc| hc.has_any() || hc.dark.is_some()),
             scroll_enter_copy_mode: true,
             mouse_drag_enter_copy_mode: false,
+            ctrl_wheel_zoom: false,
             pwsh_mouse_selection: false,
             mouse_selection: true,
             mouse_selection_force: false,
@@ -2284,8 +3444,15 @@ impl AppState {
             copy_mark: None,
             copy_last_jump: None,
             copy_refresh_live: false,
+            copy_refresh_version: 0,
+            copy_prompt_back: 0,
+            prompt_saved: None,
+            copy_search_history: Vec::new(),
+            copy_search_history_pos: None,
+            copy_search_marks: false,
             copy_hide_position: false,
             copy_needs_redraw: false,
+            in_process_option_writes: Vec::new(),
             named_registers: std::collections::HashMap::new(),
             display_map: Vec::new(),
             key_tables: std::collections::HashMap::new(),
@@ -2299,13 +3466,23 @@ impl AppState {
             format_job_rx: None,
             format_job_tx: None,
             session_name,
-            session_id: crate::session::allocate_session_id(),
+            // Not allocated here. `allocate_session_id` reads and writes the
+            // `next_session_id` counter in the data directory, so constructing
+            // a state object used to spend a number out of whichever directory
+            // the process was pointed at, including a developer's live one from
+            // a unit test. A server allocates its own id once it knows it is a
+            // server (server/mod.rs), which is also the point where
+            // `socket_name` below is finally known.
+            session_id: 0,
             socket_name: None,
             attached_clients: 0,
             client_sizes: std::collections::HashMap::new(),
             latest_client_id: None,
             latest_size_client_id: None,
             client_registry: std::collections::HashMap::new(),
+            prompt_request: None,
+            prompt_request_seq: 0,
+            prompt_waiters: Vec::new(),
             created_at: Local::now(),
             next_win_id: 1,
             next_pane_id: 1,
@@ -2315,7 +3492,7 @@ impl AppState {
             hooks: std::collections::HashMap::new(),
             wait_channels: std::collections::HashMap::new(),
             pipe_panes: Vec::new(),
-            last_window_idx: 0,
+            last_window_idx: NO_LAST_WINDOW,
             last_pane_path: Vec::new(),
             history_limit: 2000,
             display_time_ms: 750,
@@ -2332,17 +3509,20 @@ impl AppState {
             // consulted where the class is actually applied, at startup.
             priority: crate::platform::DEFAULT_PRIORITY.to_string(),
             status_style: "bg=green,fg=black".to_string(),
+            status_bg: "default".to_string(),
+            status_fg: "default".to_string(),
             default_shell: String::new(),
-            word_separators: " -_@".to_string(),
+            word_separators: crate::grid_reader::DEFAULT_WORD_SEPARATORS.to_string(),
             renumber_windows: false,
             automatic_rename: true,
             allow_rename: true,
             allow_set_title: false,
+            program_status: false,
             monitor_activity: false,
             visual_activity: false,
             activity_action: "other".to_string(),
             silence_action: "other".to_string(),
-            remain_on_exit: false,
+            remain_on_exit: RemainOnExit::Off,
             destroy_unattached: false,
             exit_empty: true,
             aggressive_resize: false,
@@ -2359,8 +3539,11 @@ impl AppState {
                 "XAUTHORITY".to_string(),
             ],
             environment: std::collections::HashMap::new(),
+            env_scopes: crate::environ::EnvScopes::default(),
             user_options: std::collections::HashMap::new(),
+            global_window_user_options: std::collections::HashMap::new(),
             user_set_options: std::collections::HashSet::new(),
+            session_option_globals: std::collections::HashMap::new(),
             pane_border_style: String::new(),
             pane_active_border_style: "fg=green".to_string(),
             pane_border_hover_style: "fg=yellow".to_string(),
@@ -2388,22 +3571,34 @@ impl AppState {
             last_status_interval_fire: std::time::Instant::now(),
             format_shell_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             status_justify: "left".to_string(),
-            main_pane_width: 0,
-            main_pane_height: 0,
+            main_pane_width: "80".to_string(),
+            main_pane_height: "24".to_string(),
             status_left_length: 10,
             status_right_length: 40,
             status_lines: 1,
-            status_format: Vec::new(),
+            status_format: crate::option_array::OptionArray::with_default(
+                crate::option_array::spec("status-format").expect("status-format is in ARRAY_OPTIONS"),
+            ),
             window_size: "latest".to_string(),
             manual_window_sizes: std::collections::HashMap::new(),
             allow_passthrough: "off".to_string(),
             copy_command: String::new(),
-            command_aliases: std::collections::HashMap::new(),
-            codepoint_widths: Vec::new(),
-            terminal_overrides: Vec::new(),
+            command_aliases: std::sync::Arc::new(std::sync::RwLock::new(
+                crate::command_alias::CommandAliases::with_defaults(),
+            )),
+            codepoint_widths: crate::option_array::OptionArray::with_default(
+                crate::option_array::spec("codepoint-widths").expect("codepoint-widths is in ARRAY_OPTIONS"),
+            ),
+            terminal_overrides: crate::option_array::OptionArray::with_default(
+                crate::option_array::spec("terminal-overrides").expect("terminal-overrides is in ARRAY_OPTIONS"),
+            ),
             config_warnings: Vec::new(),
+            source_jobs_running: 0,
             config_warn_line: None,
-            set_clipboard: "on".to_string(),
+            source_defer: None,
+            startup_source_lines: Vec::new(),
+            config_made_session: false,
+            set_clipboard: "external".to_string(),
             clipboard_osc52: None,
             bell_forward: false,
             env_shim: true,
@@ -2413,16 +3608,26 @@ impl AppState {
             last_mouse_x: 0,
             last_mouse_y: 0,
             status_message: None,
+            status_message_ignore_keys: None,
             warm_enabled: std::env::var("PSMUX_NO_WARM").map(|v| v != "1" && v != "true").unwrap_or(true),
             allow_alternate_screen: true,
             warm_pane: WarmPool::new(default_warm_pool_size()),
+            boot_hold: None,
+            pool_trickle: false,
             warm_refill_tx: None,
             warm_refill_rx: None,
             pending_plugin_scripts: Vec::new(),
+            ppm_declared: false,
             control_clients: HashMap::new(),
+            ignore_size_clients: HashSet::new(),
+            control_windows_seen: None,
             session_group: None,
             defaults_suppressed: false,
             copy_mode_defaults_unbound: std::collections::HashSet::new(),
+            last_mouse_event: None,
+            startup_config_file: None,
+            click_state: None,
+            click_finish_at: None,
             forwarded_panes: HashMap::new(),
             next_forward_id: 1,
         }
@@ -2432,11 +3637,7 @@ impl AppState {
     /// When socket_name is set (via -L flag), files are stored as `{socket_name}__{session_name}`.
     /// Otherwise, just the session_name is used.
     pub fn port_file_base(&self) -> String {
-        if let Some(ref sn) = self.socket_name {
-            format!("{}__{}", sn, self.session_name)
-        } else {
-            self.session_name.clone()
-        }
+        crate::session::session_name_base(self.socket_name.as_deref(), &self.session_name)
     }
 }
 
@@ -2495,8 +3696,10 @@ pub enum Action {
     SwitchTable(String),
 }
 
+/// A key binding. `note` is `bind-key -N`'s text (tmux key_binding.note),
+/// what `list-keys -N` shows in place of the command.
 #[derive(Clone)]
-pub struct Bind { pub key: (KeyCode, KeyModifiers), pub action: Action, pub repeat: bool }
+pub struct Bind { pub key: (KeyCode, KeyModifiers), pub action: Action, pub repeat: bool, pub note: Option<String> }
 
 /// Tiled layout, border settings, and focus state used by chooser previews.
 /// Persistent floating panes and pane title bars are not included.
@@ -2535,6 +3738,137 @@ pub enum WindowDumpFormat {
     PreviewState,
 }
 
+/// The window and/or pane a command's -t names, as `CtrlReq::ValidateTarget`
+/// and `CtrlReq::Targeted` carry it.  `win` is a window index or, when
+/// `win_is_id` is set, an @id; `win_name` is a window name target.  `pane` is
+/// a %id when `pane_is_id` is set, otherwise the pane index as the user wrote
+/// it, pane-base-index included, within the target window (the active window
+/// when there is no window part); the resolver turns it into a position.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TempTarget {
+    pub win: Option<usize>,
+    pub win_is_id: bool,
+    pub win_name: Option<String>,
+    pub pane: Option<usize>,
+    pub pane_is_id: bool,
+    /// The session the target names explicitly (`sess:...`), checked against
+    /// this server's own session before anything else (issue #793). One
+    /// server holds one session, so a connection that reaches the wrong
+    /// server must get tmux's "can't find session", never act on its own
+    /// panes. Always None in a resolved target.
+    pub session: Option<String>,
+    /// The pane part is checked for existence only (a floating pane counts)
+    /// and is NOT part of the resolved target: the command resolves the
+    /// pane itself (display-message, capture-pane and kill-pane by %id,
+    /// select-pane). Without the check those commands fell back to the
+    /// active pane, or did nothing, at exit 0 for a pane that does not exist
+    /// (issue #793 follow up). Always false in a resolved target.
+    pub pane_check_only: bool,
+}
+
+impl TempTarget {
+    /// The window and pane halves of a parsed `-s` / `-t` spec (the session
+    /// half is the caller's business).
+    pub fn from_parsed(pt: &ParsedTarget) -> Self {
+        TempTarget {
+            win: pt.window,
+            win_is_id: pt.window_is_id,
+            win_name: pt.window_name.clone(),
+            pane: pt.pane,
+            pane_is_id: pt.pane_is_id,
+            session: None,
+            pane_check_only: false,
+        }
+    }
+
+    /// True when the target names objects by their stable ids (@window and
+    /// %pane), the form `ValidateTarget` replies with: a later structural
+    /// change (a kill, a split, a swap) can make it vanish but can never make
+    /// it name a different pane, which an index can.
+    pub fn is_resolved(&self) -> bool {
+        self.win_name.is_none()
+            && (self.win.is_none() || self.win_is_id)
+            && (self.pane.is_none() || self.pane_is_id)
+            && (self.win.is_some() || self.pane.is_some())
+    }
+}
+
+/// The display-message flags the server loop itself has to honour
+/// (cmd-display-message.c). `-a`, `-v` and `-p` are applied by the command
+/// handler around the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayFlags {
+    /// `-l`: the message is shown unchanged, no format expansion.
+    pub literal: bool,
+    /// `-N`: key presses do not close the message; only its delay does.
+    pub ignore_keys: bool,
+}
+
+/// The lines of a runtime source-file kept for the source job (issue #842).
+/// tmux runs a sourced file's commands one at a time after the parse
+/// (cfg.c:155 to :204); psmux keeps them here from the first command on, the
+/// option lines after it too, so they still run in file order.
+#[derive(Debug, Default)]
+pub struct SourceDefer {
+    /// The first command has been reached: every line from here on is kept.
+    pub triggered: bool,
+    pub lines: Vec<DeferredConfigLine>,
+}
+
+/// One kept line, with the file and line it came from for its warnings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredConfigLine {
+    pub file: String,
+    pub line: Option<usize>,
+    pub kind: DeferredKind,
+    /// The files being sourced where this line was read, outermost first
+    /// (config::source_key). A `source-file` it runs later is checked
+    /// against them, so a file cannot source itself through the job either.
+    pub ancestors: Vec<String>,
+}
+
+/// What config::source_runtime returns: the lines kept for the source job,
+/// and the errors found while parsing, which are every warning the parse
+/// recorded: in a runtime source each is an error for the client, as tmux
+/// reports a missing file or an invalid option (issue #842).
+#[derive(Debug, Default)]
+pub struct SourceParse {
+    pub lines: Vec<DeferredConfigLine>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeferredKind {
+    /// A command, run through the connection dispatcher.
+    Command(String),
+    /// A line the config parser applies itself (`set`, `bind`, `source-file`,
+    /// `if-shell`, ...), parsed again on the server loop when its turn comes.
+    Directive(String),
+    /// A whole `if-shell ... { } { }` block, as text for parse_config_content,
+    /// so its condition is tested when its turn comes, not at parse time.
+    Block(String),
+}
+
+/// What a client that ran `source-file` is told once the file has run: the
+/// output of its commands and the errors they reported.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SourceOutcome {
+    pub output: String,
+    pub errors: Vec<String>,
+}
+
+/// The result of parsing one kept config line: its warnings, and any lines it
+/// kept in turn (a `source-file`'s commands, an `if-shell` branch).
+#[derive(Debug, Default)]
+pub struct SourceReplayResult {
+    pub warnings: Vec<String>,
+    pub deferred: Vec<DeferredConfigLine>,
+}
+
+/// The move of a `select-window -n`, `-p` or `-l`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelativeWindow { Next, Prev, Last }
+
 pub enum CtrlReq {
     /// A pane parser thread published new screen state.
     ///
@@ -2553,10 +3887,10 @@ pub enum CtrlReq {
     /// window kept it narrow after the user went back to the desktop
     /// (only a real resize, `client-size`, ever updated it).
     ClientActivity(u64),
-    NewWindow(Option<String>, Option<String>, bool, Option<String>, Option<String>, bool, Vec<(String, String)>),  // cmd, name, detached, start_dir, title (-T), empty (-E), env (-e, #489)
-    NewWindowPrint(Option<String>, Option<String>, bool, Option<String>, Option<String>, mpsc::Sender<String>, Option<String>, bool, Vec<(String, String)>),  // cmd, name, detached, start_dir, format, resp, title (-T), empty (-E), env (-e, #489)
-    SplitWindow(LayoutKind, Option<String>, bool, Option<String>, Option<(u16, bool)>, mpsc::Sender<String>, Option<String>, Vec<(String, String)>, bool),  // kind, cmd, detached, start_dir, size (value, is_percent), error_resp, title (-T), env (-e, #489), zoom (-Z)
-    SplitWindowPrint(LayoutKind, Option<String>, bool, Option<String>, Option<(u16, bool)>, Option<String>, mpsc::Sender<String>, Option<String>, Vec<(String, String)>, bool),  // kind, cmd, detached, start_dir, size (value, is_percent), format, resp, title (-T), env (-e, #489), zoom (-Z)
+    NewWindow(Option<String>, Option<String>, bool, Option<String>, Option<String>, bool, Vec<(String, String)>, NewWindowPlacement, Option<mpsc::Sender<Result<(), String>>>),  // cmd, name, detached, start_dir, title (-T), empty (-E), env (-e, #489), placement (-t/-a/-b/-k/-S), outcome
+    NewWindowPrint(Option<String>, Option<String>, bool, Option<String>, Option<String>, mpsc::Sender<String>, Option<String>, bool, Vec<(String, String)>, NewWindowPlacement),  // cmd, name, detached, start_dir, format, resp ("ERROR: ..." on failure), title (-T), empty (-E), env (-e, #489), placement
+    SplitWindow(LayoutKind, Option<String>, bool, Option<String>, crate::pane::SplitPlacement, mpsc::Sender<String>, Option<String>, Vec<(String, String)>, bool),  // kind, cmd, detached, start_dir, placement (-l, -b, -f), error_resp, title (-T), env (-e, #489), zoom (-Z)
+    SplitWindowPrint(LayoutKind, Option<String>, bool, Option<String>, crate::pane::SplitPlacement, Option<String>, mpsc::Sender<String>, Option<String>, Vec<(String, String)>, bool),  // kind, cmd, detached, start_dir, placement (-l, -b, -f), format, resp, title (-T), env (-e, #489), zoom (-Z)
     /// new-pane: create a floating pane over the active window's layout.
     /// Flags match tmux: `-X`/`-Y` position, `-x`/`-y` size, `-B` border,
     /// `-T` title, `-c` dir, `-d` detached, `-P` print (returns the pane id).
@@ -2578,16 +3912,24 @@ pub enum CtrlReq {
         empty: bool,
         /// -P: reply with the new pane id over `resp`.
         resp: Option<mpsc::Sender<String>>,
+        /// -e environment for the new process and the -s/-S/-R styles.
+        extra: FloatExtras,
     },
     KillPane,
     KillPaneById(usize),
+    /// `kill-pane -a`: kill every OTHER pane of the target's window and keep
+    /// the target (tmux cmd-kill-pane.c:72-93, cmd_kill_pane_all, #964).
+    /// `None` is the active pane (after any temporary focus), `Some` a `%id`
+    /// in any window, floats included.
+    /// `filter` is `-f`: only the other panes it expands true for go.
+    KillPanesExcept { pane: Option<usize>, filter: Option<String> },
     /// Capture a pane's plain text. Fields: resp, target pane id
-    /// (`-t %N`, None = active pane), preserve trailing spaces (`-N`).
-    CapturePane(mpsc::Sender<String>, Option<usize>, bool),
+    /// (`-t %N`, None = active pane), the `-N` / `-J` line flags.
+    CapturePane(mpsc::Sender<String>, Option<usize>, crate::copy_mode::CaptureOpts),
     /// Capture a pane's text with ANSI SGR sequences. Fields: resp,
     /// start (-S), end (-E), target pane id (`-t %N`, None = active pane),
-    /// preserve trailing spaces (`-N`).
-    CapturePaneStyled(mpsc::Sender<String>, Option<i32>, Option<i32>, Option<usize>, bool),
+    /// the `-N` / `-J` line flags.
+    CapturePaneStyled(mpsc::Sender<String>, Option<i32>, Option<i32>, Option<usize>, crate::copy_mode::CaptureOpts),
     FocusWindow(usize),
     /// Focus window by @N id lookup
     FocusWindowById(usize),
@@ -2619,36 +3961,68 @@ pub enum CtrlReq {
         pane_is_id: bool,
         fire_hook: bool,
     },
-    /// Temporary focus for generic -t targeting, with validation (issue #545).
-    /// The server resolves the window and/or pane FIRST and replies Err when
-    /// the target does not exist, so the connection thread can report
-    /// "can't find window/pane: X" and skip the follow-on command instead of
-    /// letting it run against whatever window happens to be active (the old
-    /// FocusWindow*Temp handlers silently no-opped on a miss, so kill-pane,
-    /// send-keys, rename-window, capture-pane etc. with a stale target
-    /// destroyed/typed-into/read the ACTIVE window at rc=0). On success the
-    /// focus is applied with the same temp-restore bookkeeping as before.
-    /// `win` carries an index or, when `win_is_id` is set, an @id; `win_name`
-    /// carries a window-name target. `pane` carries a %id when `pane_is_id`
-    /// is set, otherwise a positional pane index within the target window.
-    FocusTargetTemp {
-        win: Option<usize>,
-        win_is_id: bool,
-        win_name: Option<String>,
-        pane: Option<usize>,
-        pane_is_id: bool,
-        resp: mpsc::Sender<Result<(), String>>,
+    /// Resolve a generic -t target WITHOUT changing any focus (issue #545).
+    /// Replies Err("can't find window/pane: X") when it does not exist, so the
+    /// connection thread reports it and never runs the command, or Ok with
+    /// the same target rewritten to stable ids (`TempTarget::is_resolved`),
+    /// which the command's requests then carry in `CtrlReq::Targeted`.
+    ValidateTarget {
+        target: TempTarget,
+        resp: mpsc::Sender<Result<TempTarget, String>>,
     },
+    /// A bare `-t` name of a window or pane command, resolved on live state
+    /// by tmux's rules (commands::resolve_in_server_target) to the `@id` /
+    /// `%id` it names. `Err` is tmux's "can't find ..." and the command does
+    /// not run; it never falls back to the current window.
+    ResolveTarget {
+        kind: crate::commands::InServerTarget,
+        spec: String,
+        resp: mpsc::Sender<Result<Option<String>, String>>,
+    },
+    /// A request together with the -t target it acts on.  The server loop
+    /// resolves the target, focuses it, runs `inner` and restores the real
+    /// focus in ONE step, so no other request (another client's command, a
+    /// pane output wake) can run in between and nothing can redirect it.  If
+    /// the target is gone by then, `inner` is dropped, never run elsewhere.
+    ///
+    /// This replaced `FocusTargetTemp`, a separate request that switched the
+    /// focus and left it switched until "the next request that is not a temp
+    /// focus", whoever sent it: under concurrency or a server stall that was
+    /// routinely somebody else's request, and `send-keys -t s:0.1` typed
+    /// into the active pane, `kill-pane -t s:0.2` killed pane 0.0, and
+    /// `send-keys -N 3 -t s:0.1 x` sent one x to its target and two to the
+    /// active pane even with nothing else running.  tmux resolves a command's
+    /// target when the command fires (cmd-queue.c cmdq_fire_command, via
+    /// cmd_find_target) and carries it in the command's own state.
+    Targeted(TempTarget, Box<CtrlReq>),
+    /// A request of a command a source job runs, with the file the command
+    /// was read from. #{current_file} names that file while the server loop
+    /// runs `inner`, and only then, as each command tmux parses from a file
+    /// carries it (cfg.c:139 and :191). Wraps a `Targeted` when the command
+    /// has a -t target.
+    InFile(String, Box<CtrlReq>),
     SessionInfo(mpsc::Sender<String>),
     /// `list-sessions -F <fmt>` — render the session row using a tmux format
     /// string. Drop-in compat with iTerm2 and other CC clients that always
     /// pass `-F` to get structured output.
     SessionInfoFormat(mpsc::Sender<String>, String),
     /// Capture a plain-text row range. Fields: resp, start (-S), end (-E),
-    /// target pane id (`-t %N`, None = active pane), preserve trailing
-    /// spaces (`-N`).
-    CapturePaneRange(mpsc::Sender<String>, Option<i32>, Option<i32>, Option<usize>, bool),
-    ClientAttach(u64),
+    /// target pane id (`-t %N`, None = active pane), the `-N` / `-J` line
+    /// flags.
+    CapturePaneRange(mpsc::Sender<String>, Option<i32>, Option<i32>, Option<usize>, crate::copy_mode::CaptureOpts),
+    /// `capture-pane -a`: the main screen the alternate screen covers, with
+    /// the same -S/-E/-e/-N handling as the captures above. `None` when the
+    /// pane is not on the alternate screen (issue #810).
+    CapturePaneSaved {
+        resp: mpsc::Sender<Option<String>>,
+        start: Option<i32>,
+        end: Option<i32>,
+        pane_id: Option<usize>,
+        styled: bool,
+        opts: crate::copy_mode::CaptureOpts,
+    },
+    /// Client id, peer process id when known, and optional terminal feature report.
+    ClientAttach(u64, Option<u32>, Option<TerminalFeatures>),
     ClientDetach(u64),
     DumpLayout(mpsc::Sender<String>),
     DumpState(mpsc::Sender<String>, bool, u64),  // (resp, allow_nc, client_id)
@@ -2699,7 +4073,20 @@ pub enum CtrlReq {
     /// pane-relative 0-based (col, row).  The position is optional because older
     /// clients send `pane-scroll PANE up|down` with no coordinates; when it is
     /// absent the server falls back to the pane centre.
-    PaneScroll(u64, usize, bool, Option<(i16, i16)>),
+    /// pane-scroll: client, pane, up, pointer cell, tmux modifier mask
+    /// (shift 4, meta 8, ctrl 16; 0 from an older client).
+    PaneScroll(u64, usize, bool, Option<(i16, i16)>, u8),
+    /// send-keys -M: forward the mouse event that triggered the running
+    /// mouse binding to its pane (tmux cmd-send-keys.c).
+    SendMouse(u64),
+    /// A wheel notch over the status line: client, up, tmux modifier mask.
+    StatusWheel(u64, bool, u8),
+    /// A client routed mouse key with a user binding: client, key name,
+    /// target (`%pane` / `:window`), col, row, SGR button.
+    MouseKey(u64, String, String, i16, i16, u8),
+    /// An unbound root mouse key handed to the pane's program: client, pane,
+    /// SGR button, col, row, press.
+    MouseForward(u64, usize, u8, i16, i16, bool),
     /// Hand a normal-mode client-side drag selection off to server-side copy
     /// mode because the pointer crossed the pane's top edge — or, when the
     /// view is direct-scrolled (scroll-enter-copy-mode off, #193), its
@@ -2764,6 +4151,14 @@ pub enum CtrlReq {
     /// item 4).
     SelectWindowSpec {
         spec: String,
+        /// The pane part of the target, only checked to exist in the window.
+        pane: Option<String>,
+        /// `-n`, `-p` or `-l`: the target is only checked, then the move is
+        /// relative to the current window (cmd-select-window.c:109-129).
+        relative: Option<RelativeWindow>,
+        /// `-T`: a target that is already the current window selects the
+        /// last window instead (cmd-select-window.c:131-138).
+        toggle: bool,
         resp: mpsc::Sender<Result<(), String>>,
     },
     ListPanes(mpsc::Sender<String>),
@@ -2780,6 +4175,10 @@ pub enum CtrlReq {
         win: Option<usize>,
         win_is_id: bool,
         name: Option<String>,
+        /// `-a`: kill every OTHER window and keep the target (tmux
+        /// cmd-kill-window.c:85, cmd_kill_window_all). With no window in
+        /// `win` or `name` the target is the active window.
+        all: bool,
         resp: mpsc::Sender<Result<(), String>>,
     },
     KillSession,
@@ -2806,7 +4205,7 @@ pub enum CtrlReq {
     /// cold one. A follow up `rename-window` was observably not equivalent: it
     /// left the session visible under the standby's pool name, and lost the
     /// name entirely whenever that second request did not land.
-    ClaimSession(String, Option<String>, Option<String>, Option<String>, Option<String>, mpsc::Sender<String>),
+    ClaimSession(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>, mpsc::Sender<String>),
     SwapPane(String),
     /// swap-pane `-s <src>` `-t <dst>`: swap the two panes named by the RAW
     /// target specs (issues #442 and #689).  `src` of None is tmux's default
@@ -2822,25 +4221,41 @@ pub enum CtrlReq {
     SwapPanePosition(String),
     ResizePane(String, u16),
     SetBuffer(String),
-    /// Set a named buffer: (name, content)
+    /// Set a named buffer: (name, content). It replaces any buffer of that
+    /// name, automatic or named.
     SetNamedBuffer(String, String),
+    /// `set-buffer -a -b name`: append to the buffer of that name, or make it.
+    AppendNamedBuffer(String, String),
+    /// A whole parsed `set-buffer` (-a, -b, -n, -t, -w and the data), run by
+    /// commands::run_set_buffer_args; the reply is tmux's error, if any
+    /// (#813).
+    SetBufferCmd(crate::commands::SetBufferArgs, mpsc::Sender<Result<(), String>>),
+    /// Control mode `delete-buffer [-b name]`, run by
+    /// commands::run_delete_buffer (#813).
+    DeleteBufferCmd(Option<String>, mpsc::Sender<Result<(), String>>),
     ListBuffers(mpsc::Sender<String>),
     ListBuffersFormat(mpsc::Sender<String>, String),
     ShowBuffer(mpsc::Sender<String>),
-    /// `None` means no buffer exists at that index (issue #264: lets callers
-    /// like paste-buffer distinguish "buffer not found" from "empty buffer").
-    ShowBufferAt(mpsc::Sender<Option<String>>, usize),
-    /// Show a named buffer by name. `None` means no such named buffer exists.
+    /// Show a buffer by name, automatic or named. `None` means no buffer has
+    /// that name (issue #264: lets callers tell "no buffer" from "empty").
     ShowNamedBuffer(mpsc::Sender<Option<String>>, String),
     DeleteBuffer,
     DeleteBufferAt(usize),
-    /// Delete a named buffer by name
-    DeleteNamedBuffer(String),
-    PasteBufferAt(usize),
-    DisplayMessage(mpsc::Sender<String>, String, Option<usize>, bool, Option<u64>),  // resp, format, target_pane_idx, set_status_bar, duration_override_ms
+    /// Delete a buffer by name; the reply, when asked for, says whether one
+    /// was found.
+    DeleteNamedBuffer(String, Option<mpsc::Sender<bool>>),
+    /// Paste into the active pane the buffer of this name, or else the
+    /// automatic buffer at this index (the chooser's older wire form).
+    PasteBufferAt(Option<String>, usize),
+    DisplayMessage(mpsc::Sender<String>, String, Option<usize>, bool, Option<u64>, Option<ClientSel>, DisplayFlags),  // resp, format, target_pane_idx, set_status_bar, duration_override_ms, -c client, -l/-N
     /// Like DisplayMessage but resolves -t %N pane ID instead of position. (Issue #332.)
-    DisplayMessageById(mpsc::Sender<String>, String, usize, bool, Option<u64>),  // resp, format, pane_id, set_status_bar, duration_override_ms
-    LastWindow,
+    DisplayMessageById(mpsc::Sender<String>, String, usize, bool, Option<u64>, Option<ClientSel>, DisplayFlags),  // resp, format, pane_id, set_status_bar, duration_override_ms, -c client, -l/-N
+    /// `last-window` / `select-window -l`.  With no last window tmux fails
+    /// with `no last window` at exit 1 (cmd-select-window.c:118-120); the
+    /// reply carries that to a CLI or control caller (None: nobody waits).
+    LastWindow {
+        resp: Option<mpsc::Sender<Result<(), String>>>,
+    },
     /// `last-pane` / `select-pane -l`.
     ///
     /// tmux's cmd-select-pane.c:166-177 takes the window's last pane, falls
@@ -2850,6 +4265,27 @@ pub enum CtrlReq {
     /// reply channel carries tmux's diagnostic.
     LastPane {
         resp: mpsc::Sender<Result<(), String>>,
+    },
+    /// `select-pane -d` (`off` true) / `select-pane -e` (`off` false): set or
+    /// clear [`Pane::input_off`] on the pane `target` names (None: the active
+    /// pane), and with `last` on that window's last pane instead
+    /// (`select-pane -l -d/-e`).  See `server::set_pane_input_off`.
+    ///
+    /// The target travels INSIDE the request rather than as a
+    /// `CtrlReq::Targeted` wrapper on purpose: the temporary focus a wrapper
+    /// applies moves the target WINDOW's active pane and only the real active
+    /// window's is put back, so `select-pane -d -t %N` for a pane in another
+    /// window would have changed which pane that window shows as active.
+    /// tmux's cmd-select-pane.c flips `PANE_INPUTOFF`, redraws borders and
+    /// status, and returns: the active pane, zoom, last pane and MRU stay as
+    /// they were, and the `after-select-pane` hook (cmd-select-pane.c:276) is
+    /// never reached.  `resp` carries tmux's error (`no last pane`, or a
+    /// target that vanished after validation) to a one-shot caller.
+    SetPaneInputOff {
+        target: Option<TempTarget>,
+        off: bool,
+        last: bool,
+        resp: Option<mpsc::Sender<Result<(), String>>>,
     },
     /// `rotate-window`. The flag is tmux's `-U` (its default): true moves the
     /// first pane to the last cell, false is `-D`.
@@ -2874,12 +4310,26 @@ pub enum CtrlReq {
     /// cmd-join-pane.c:515 to 521; it used to be parsed nowhere, so join-pane
     /// always switched).
     JoinPane {
-        src_win: Option<usize>,
-        src_pane: Option<usize>,
-        target_win: Option<usize>,
-        target_pane: Option<usize>,
+        /// The raw `-s` spec, kept for its session half: a source in another
+        /// session is refused instead of read as a window of this one.
+        src_raw: Option<String>,
+        /// `-s`: window and pane, a `%id` pane included (it used to be read
+        /// as a pane INDEX of the active window).
+        src: TempTarget,
+        /// `-t`: window and pane, a `%id` pane included.
+        dst: TempTarget,
         horizontal: bool,
         detach: bool,
+        /// `-b`: the moved pane goes left of / above the target (#725).
+        before: bool,
+        /// Err is tmux's message (`can't join a pane to its own window`,
+        /// `can't find pane: %N`), printed by the CLI at exit 1.
+        resp: mpsc::Sender<Result<(), String>>,
+        /// move-pane: the source may already be in the target window
+        /// ("like join-pane but allows the same window", tmux CHANGES 1.7).
+        same_window: bool,
+        /// -l size (cells, or a share of the target pane with the flag set).
+        size: Option<(u16, bool)>,
     },
     /// respawn-pane. Fields: optional workdir (-c), kill flag (-k), command
     /// (`--`/positional shell-command), empty (-E), and the per-request reply.
@@ -2893,18 +4343,33 @@ pub enum CtrlReq {
     /// Fields: workdir (-c), kill (-k), command, empty (-E), reply, and the
     /// `-e KEY=VALUE` pairs for the new process (#708).
     RespawnPane(Option<String>, bool, Option<String>, bool, mpsc::Sender<Result<(), String>>, Vec<(String, String)>),
-    /// set-option -p (issue #580): pane-scoped option. Fields: raw -t pane
-    /// target ("" = active pane), option name, value ("" = unset via -u/-U),
-    /// reply ("" on success, "ERROR: ..." otherwise). Unwired pane options
-    /// are rejected loudly instead of stored as silent no-ops.
-    SetPaneOption(String, String, String, mpsc::Sender<String>),
+    /// set-option -p (issue #580, #728): pane-scoped option. `target` is the
+    /// raw -t pane ("" = active pane); `resp` gets "" on success and
+    /// "ERROR: ..." otherwise. Any `@name` user option is stored on the pane
+    /// (#728); a catalog name psmux does not keep per pane is refused loudly
+    /// instead of stored as a silent no-op.
+    SetPaneOption {
+        target: String,
+        option: String,
+        value: String,
+        unset: bool,
+        append: bool,
+        only_if_unset: bool,
+        quiet: bool,
+        resp: mpsc::Sender<String>,
+    },
     /// show-options -p (issue #580): list a pane's scoped options.
     ShowPaneOptions(String, mpsc::Sender<String>),
-    BindKey(String, String, String, bool),  // table, key, command, repeat
-    UnbindKey(String, Option<String>),  // key, optional table (None = prefix)
+    BindKey(String, String, String, bool, Option<String>),  // table, key, command, repeat, -N note
+    /// key, optional table (None = prefix), and a reply for the prompt and
+    /// the CLI: tmux's "table %s doesn't exist" for a table that is none
+    /// (cmd-unbind-key.c), Ok otherwise.
+    UnbindKey(String, Option<String>, Option<mpsc::Sender<Result<(), String>>>),
     UnbindAll,
     UnbindAllInTable(String),
     ListKeys(mpsc::Sender<String>),
+    /// list-keys -N: (reply, -T table, -a, key filter).
+    ListKeyNotes(mpsc::Sender<String>, Option<String>, bool, Option<String>),
     SetOption(String, String),
     SetOptionQuiet(String, String, bool),  // set-option with quiet flag
     SetOptionUnset(String),  // set-option -u
@@ -2922,6 +4387,25 @@ pub enum CtrlReq {
     SetOptionToggle(String),  // set-option <bool-option> with no value (#535)
     /// Per-window `window-size` override; None unsets the local value.
     SetWindowSize(Option<String>),
+    /// `set-option [-u|-a|-o|-q] <session option> [value]` without `-g` (#803):
+    /// the session's own table, not the global one. An empty `value` with no
+    /// `-u`/`-a` toggles a boolean. Replies `""` or `ERROR: ...`.
+    SetSessionOption {
+        option: String,
+        value: String,
+        unset: bool,
+        append: bool,
+        only_if_unset: bool,
+        quiet: bool,
+        resp: mpsc::Sender<String>,
+    },
+    /// `show-options [-g] [-A] <session option>` (#803): the value of one
+    /// table (the global one with `-g`, else the session's resolved value) and
+    /// whether the session inherits it.
+    SessionOptionQuery(mpsc::Sender<(String, bool)>, String, bool),
+    /// Rewrite a `show-options` listing for `-g` (global values) or `-A`
+    /// (`*` on every session option the session inherits) (#803).
+    ScopeSessionListing(mpsc::Sender<String>, String, bool, bool),
     /// `set-option -w [-u|-a|-o] [-t <window>] <name> [value]` (#648).
     ///
     /// `target` is the RAW `-t` string so the server can resolve a window by
@@ -2952,7 +4436,24 @@ pub enum CtrlReq {
     /// so `-g` was dropped on the floor and a plain `-w` printed every name
     /// including the ones the window does not own (#648, #655).
     ShowWindowOptionsFor(mpsc::Sender<String>, String, crate::server::options::WindowListing),
-    SourceFile(String),
+    /// `(path, done)`: `done` answers once the file and its commands have run,
+    /// which is how a one-shot `source-file` knows when to answer (#734 follow
+    /// up). With commands to run, the source job answers it (issue #842).
+    SourceFile(String, Option<mpsc::Sender<SourceOutcome>>),
+    /// A config line a source job kept, parsed now on the server loop with its
+    /// file and line (issue #842, config::replay_deferred_line).
+    SourceReplay(DeferredConfigLine, mpsc::Sender<SourceReplayResult>),
+    /// A source job has run its last line: its warnings, and the answer for
+    /// the client that ran `source-file`, if that client waits.
+    SourceJobDone {
+        /// Every warning of the source: the parse's, then the job's own.
+        warnings: Vec<String>,
+        /// Where the job's own warnings start in `warnings`. The parse's are
+        /// in `config_warnings` already.
+        new_from: usize,
+        outcome: SourceOutcome,
+        waiter: Option<mpsc::Sender<SourceOutcome>>,
+    },
     /// Expand `#{...}` format variables against the live server state and send
     /// the result back: `(format_string, reply)`.
     ///
@@ -2963,6 +4464,10 @@ pub enum CtrlReq {
     /// `run-shell "helper --path '#{pane_current_path}'"` handed the helper that
     /// literal string.
     ExpandFormat(String, mpsc::Sender<String>),
+    /// Expand a format with no session, window or pane, as tmux does for a
+    /// CMD_FIND_CANFAIL command whose -t named nothing (issue #793 follow
+    /// up). Server variables and options still resolve.
+    ExpandFormatNoTarget(String, mpsc::Sender<String>),
     /// move-window. `src`/`dst` are RAW tmux target specs, resolved on the
     /// server against the live window list by `AppState::resolve_window_spec`.
     ///
@@ -3037,19 +4542,12 @@ pub enum CtrlReq {
     /// Set session group (used by new-session -t)
     SetSessionGroup(String),
     FindWindow(mpsc::Sender<String>, String),
-    /// move-pane: alias for join-pane
-    MovePane {
-        src_win: Option<usize>,
-        src_pane: Option<usize>,
-        target_win: Option<usize>,
-        target_pane: Option<usize>,
-        horizontal: bool,
-        detach: bool,
-    },
     /// Extract a pane and start I/O forwarding for cross-session transfer.
-    /// Fields: window index, pane index, response channel.
+    /// Fields: the source window and pane (None: the active one; a window
+    /// that does not exist or a pane index past the end answers `ERR`),
+    /// response channel.
     /// Response: "FORWARD <id> <port> <pid> <title> <rows> <cols> <screen_b64_len>\n<screen_b64>"
-    PaneForwardExtract(usize, usize, mpsc::Sender<String>),
+    PaneForwardExtract(TempTarget, mpsc::Sender<String>),
     /// Inject a proxy pane from a cross-session transfer.
     /// Fields: source_session, source_addr, source_key, forward_id, fwd_port,
     ///         pid, title, rows, cols, screen_b64, target_window, target_pane, horizontal
@@ -3064,9 +4562,12 @@ pub enum CtrlReq {
         rows: u16,
         cols: u16,
         screen_b64: String,
-        target_win: Option<usize>,
-        target_pane: Option<usize>,
+        /// The target window and pane (None everywhere: the active pane).
+        target: TempTarget,
         horizontal: bool,
+        /// `ERR <message>` when the target does not resolve; the pane is not
+        /// grafted anywhere else.
+        resp: mpsc::Sender<Result<(), String>>,
     },
     /// Resize a forwarded pane's real PTY. Fields: forward_id, rows, cols.
     PaneForwardResize(u64, u16, u16),
@@ -3085,7 +4586,14 @@ pub enum CtrlReq {
     SelectLayout(String),
     NextLayout,
     ListClients(mpsc::Sender<String>),
-    ListClientsFormat(mpsc::Sender<String>, String),
+    /// `list-clients -F <format> [-f <filter>]` (issue #724).
+    ListClientsFormat(mpsc::Sender<String>, String, Option<String>),
+    /// `attach -r` / `client-flags read-only`: (client id, read only).
+    SetClientReadonly(u64, bool),
+    /// `refresh-client -f [!]ignore-size`: (client id, ignore size) (#825).
+    SetClientIgnoreSize(u64, bool),
+    /// focus-in / focus-out from one attached client: (client id, focused).
+    SetClientFocus(u64, bool),
     ForceDetachClient(u64),
     /// detach-client -t <tty>: force-detach a client by tty_name (e.g. "/dev/pts/2").
     /// `kill_parent` is the tmux `-P` flag: also tell the client to kill its parent
@@ -3136,24 +4644,45 @@ pub enum CtrlReq {
         client_id: u64,
         name: String,
     },
-    /// `refresh-client -f pause-after=N` set pause-after flag.
+    /// `refresh-client -f pause-after[=N]` (Some(seconds); bare pause-after
+    /// is Some(0) like tmux) or `!pause-after` / `no-pause` (None).
     ControlSetPauseAfter {
         client_id: u64,
         pause_after_secs: Option<u64>,
     },
+    /// `refresh-client -A '%N:pause'` pause a pane's output for this client.
+    /// `reply` is true when a `%pause` line is due.
+    ControlPausePane {
+        client_id: u64,
+        pane_id: usize,
+        reply: mpsc::Sender<bool>,
+    },
     /// `refresh-client -A '%N:continue'` resume paused pane output.
+    /// `reply` is true when a `%continue` line is due.
     ControlContinuePane {
         client_id: u64,
         pane_id: usize,
+        reply: mpsc::Sender<bool>,
     },
     SuspendClient,
     CopyModePageUp,
     ClearHistory,
+    /// TEST ONLY: sleep the server loop this many milliseconds.  Sent by the
+    /// hidden `debug-stall <ms>` wire command, which the connection thread
+    /// accepts only when the server was started with
+    /// `PSMUX_TEST_STALL_HOOK=1` (see server::connection), so it is inert in
+    /// normal use.  It lets tests\test_stalled_server_target_routing.ps1
+    /// reproduce a long server stall deterministically.
+    DebugStall(u64),
     SaveBuffer(String),
     LoadBuffer(String),
-    SetEnvironment(String, String),
-    UnsetEnvironment(String),
-    ShowEnvironment(mpsc::Sender<String>),
+    /// A parsed and validated `set-environment` (value already `-F` expanded).
+    SetEnvironment(crate::environ::SetEnvArgs),
+    /// The attaching client's environment (`client-environ`), consumed by the
+    /// ClientAttach that follows it for update-environment (#775).
+    ClientEnviron(Vec<(String, String)>),
+    /// A parsed `show-environment`: the listing, or tmux's error text.
+    ShowEnvironment(crate::environ::ShowEnvArgs, mpsc::Sender<Result<String, String>>),
     SetHook(String, String),
     AppendHook(String, String),
     ShowHooks(mpsc::Sender<String>),
@@ -3169,12 +4698,21 @@ pub enum CtrlReq {
     WaitFor(String, WaitForOp),
     DisplayMenu(String, Option<i16>, Option<i16>),
     DisplayMenuDirect(Menu),
-    DisplayPopup(String, String, String, bool, Option<String>),
-    ConfirmBefore(String, String),
+    /// Parsed `display-popup` arguments and whether the popup closes when its
+    /// command exits.
+    DisplayPopup(crate::popup::DisplayPopupArgs, bool),
+    /// `confirm-before`'s flags, the command it guards, and where to say
+    /// `ERROR: no current client` when no client is attached to show it.
+    ConfirmBefore(crate::confirm::ConfirmSpec, String, Option<mpsc::Sender<String>>),
     ClockMode,
     ResizePaneAbsolute(String, u16),
     ResizePanePercent(String, u8), // axis, percentage (0-100)
     ShowOptionValue(mpsc::Sender<String>, String),
+    /// `show-options` text for an array option the server stores
+    /// (terminal-overrides), the bare name or `name[N]`, and whether `-v`
+    /// asked for the values alone. The connection thread cannot print it from
+    /// the joined value, which loses each element's index.
+    ShowArrayOption(mpsc::Sender<String>, String, bool),
     /// Read a window-scoped option value. The third field is the RAW `-t`
     /// target so the server resolves `s:zero`, `s:1`, `@3` and tmux's
     /// symbolic window spellings alike; empty means the active window.
@@ -3182,6 +4720,16 @@ pub enum CtrlReq {
     /// `-n NAME` windows, #266) and every option in the window's own store
     /// (#648) — are reported instead of the global one.
     ShowWindowOptionValue(mpsc::Sender<String>, String, String),
+    /// Look up one user option (`@name`) in the table `show-options` picked,
+    /// answering whether it is SET (an empty value is set) and whether the
+    /// value was inherited, so `show @unset` can say "invalid option" like
+    /// tmux. Fields: reply, name, raw `-t` target, table.
+    UserOptionLookup(
+        mpsc::Sender<Option<(String, bool)>>,
+        String,
+        String,
+        crate::server::options::UserOptionTable,
+    ),
     ChooseBuffer(mpsc::Sender<String>),
     ServerInfo(mpsc::Sender<String>),
     SendPrefix,
@@ -3213,8 +4761,12 @@ pub enum CtrlReq {
     RespawnWindow(Option<String>, Option<String>, mpsc::Sender<Result<(), String>>, Vec<(String, String)>),
     FocusIn,
     FocusOut,
-    CommandPrompt(String),
-    ShowMessages(mpsc::Sender<String>),
+    /// `command-prompt <args>` from the command line (#789 follow up): open
+    /// it on an attached client. The bool is "wait": the reply then comes
+    /// only when the prompt closes. An error is replied as `ERROR: <msg>`.
+    CommandPrompt(String, bool, mpsc::Sender<String>),
+    /// A client reports that the prompt of request `<id>` closed.
+    PromptDone(u64),
     /// The warnings THIS server recorded while loading its config, framed by
     /// `server::config_warnings_reply`. Answered by the main loop, so it is
     /// never answered before the config is loaded (#706).
@@ -3232,6 +4784,10 @@ pub enum CtrlReq {
     /// Show static text in a popup overlay (title, content).
     /// Used by the persistent client command prompt for list-* commands.
     ShowTextPopup(String, String),
+    /// Open a client chooser (prefix+w's tree or prefix+s's session list) for
+    /// a choose-tree that came from the CLI, on the client switch-client
+    /// would pick.
+    OpenChooser(crate::choose_tree::ChooserKind, Option<String>),
     /// Set status bar message (fire-and-forget, no response channel needed).
     StatusMessage(String),
     /// Clear the command prompt history.
@@ -3242,7 +4798,11 @@ pub enum CtrlReq {
     ControlRegister {
         client_id: u64,
         echo: bool,
-        notif_tx: mpsc::SyncSender<ControlNotification>,
+        notif_tx: mpsc::Sender<ControlNotification>,
+        /// The control client's process id, read from the connection (#724).
+        pid: Option<u32>,
+        /// Output gate shared with the connection's writer thread (#826).
+        output_gate: Arc<crate::control::ControlOutputGate>,
     },
     /// Deregister a control mode client.
     ControlDeregister {
@@ -3274,6 +4834,35 @@ pub enum CtrlReq {
 /// The server loop checks this to use a shorter recv_timeout, reducing
 /// keystroke-to-display latency for nested shells (e.g. WSL inside pwsh).
 pub static PTY_DATA_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The `program-status` option, read by every pane's parser thread before each
+/// batch so panes created later, warm panes, and a parser swapped in by
+/// clear-history all follow the one switch.
+pub static PROGRAM_STATUS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests that need `PROGRAM_STATUS_ENABLED` in a given state hold this for
+/// their whole run: the switch is process wide, and a parallel test flipping
+/// it changes what every live parser thread answers.
+#[cfg(test)]
+pub(crate) fn program_status_switch_for_test(on: bool) -> ProgramStatusSwitchGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = PROGRAM_STATUS_ENABLED.swap(on, std::sync::atomic::Ordering::AcqRel);
+    ProgramStatusSwitchGuard { _lock: lock, previous }
+}
+
+#[cfg(test)]
+pub(crate) struct ProgramStatusSwitchGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: bool,
+}
+
+#[cfg(test)]
+impl Drop for ProgramStatusSwitchGuard {
+    fn drop(&mut self) {
+        PROGRAM_STATUS_ENABLED.store(self.previous, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Sender for the server loop's control channel, published once at server
 /// start so threads that have no `AppState` can wake the loop.
@@ -3311,7 +4900,11 @@ pub fn wake_server_loop() {
     // Nobody is watching: the frame this would produce has no destination, and
     // the loop's own 16ms/50ms cadence still picks the data up for alerts and
     // activity. Waking here would only spend CPU on a detached session.
-    if !has_frame_receivers() {
+    // A control client watches too: its %output is sent from the loop, which
+    // otherwise sat out its 50ms idle wait while a pane flooded (#875).
+    if !has_frame_receivers()
+        && !crate::control_ring::CONTROL_CLIENTS_PRESENT.load(std::sync::atomic::Ordering::Acquire)
+    {
         return;
     }
     if WAKE_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -3601,25 +5194,25 @@ pub fn parse_x11_color(s: &str) -> Option<(u8, u8, u8)> {
 /// `PIPE_PANE_COUNT` is a cheap gate: it lets every reader thread skip the mutex
 /// entirely in the overwhelmingly common case where no pipe is active, so panes
 /// that are not being piped pay nothing. The server handler (`CtrlReq::PipePane`)
-/// pushes/removes `(pane_id, child_stdin)` entries and keeps the count in sync.
+/// pushes/removes owned sink entries and keeps the count in sync.
 pub static PIPE_PANE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Writers are boxed so the same tee path serves both pipe-pane child stdins
 /// and cross-session forward tunnels (TcpStream) without a second reader
 /// competing for the ConPTY output pipe.
-pub static PIPE_WRITERS: Mutex<Vec<(usize, Box<dyn std::io::Write + Send>)>> = Mutex::new(Vec::new());
+pub static PIPE_WRITERS: Mutex<Vec<(usize, crate::pipe_pane::PipeWriter)>> = Mutex::new(Vec::new());
 
 /// Issue #685: the low sixteen OSC 4 palette entries of every pane that has
-/// set any, mirrored out of the pane's `vt100::Screen` so the colour query
-/// responder can read them without taking the parser lock.
+/// set any, mirrored out of the pane's `vt100::Screen` so the server loop's
+/// colour path can read them without taking the parser lock.
 ///
 /// tmux answers an `OSC 4;<i>;?` query from the pane's own palette first
 /// (`input.c:2947` `colour_palette_get`) and only asks the real terminal when
 /// the pane has no entry of its own (`input_add_request`,
-/// `INPUT_REQUEST_PALETTE`).  psmux's responder lives in the pane READER
-/// thread (`pane.rs` `scan_color_queries` plus
-/// `server::helpers::answer_color_queries_sync`, issues #473 and #556), which
-/// runs ahead of the parser thread and must not block on it, so the parser
-/// thread publishes here after each batch that changed the palette.
+/// `INPUT_REQUEST_PALETTE`).  The pane's parser thread answers from the
+/// palette it has in hand (`pane::pane_replies`); this mirror is for the
+/// server loop, which answers instead when that injection fails (issue #473),
+/// so the parser thread publishes here after each batch that changed the
+/// palette.
 ///
 /// `PANE_PALETTE_ANY` is the same cheap gate `PIPE_PANE_COUNT` is: while no
 /// pane in this server has ever set a palette entry, the responder never takes
@@ -3821,7 +5414,14 @@ pub fn push_frame(frame: &str) {
                     // is what keeps a flooding pane from queueing one message
                     // per batch.
                     let was_empty = s.is_none();
-                    *s = Some(frame.to_string());
+                    let mut frame = frame.to_string();
+                    // An unread frame being replaced keeps its clipboard
+                    // write and bell (frame_oneshot): they are events, not
+                    // screen state, and the newer snapshot does not have them.
+                    if let Some(mut older) = s.take() {
+                        crate::frame_oneshot::supersede(&mut older, &mut frame);
+                    }
+                    *s = Some(frame);
                     drop(s);
                     if was_empty {
                         let _ = poke.send(WriterWake::Frame);
@@ -3876,18 +5476,62 @@ pub fn send_directive_to_client(client_id: u64, directive: &str) -> bool {
     false
 }
 
-/// Send a directive to ALL persistent clients.
-pub fn send_directive_to_all_clients(directive: &str) {
-    if let Ok(channels) = DIRECTIVE_CHANNELS.lock() {
-        for (_, tx) in channels.iter() {
-            let _ = tx.send(directive.to_string());
-        }
+/// Unit tests that capture what a command sends a client, keyed by the test
+/// thread that registered each channel. Tests run in parallel threads of one
+/// process, and a command run with no client of its own broadcasts (a
+/// chooser with no `latest_client_id`, for one), which landed in whichever
+/// capture another test had open and failed it with a directive it never
+/// asked for. A broadcast reaches a capture only from its own thread.
+#[cfg(test)]
+static THREAD_SCOPED_CHANNELS: std::sync::Mutex<Vec<(u64, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`register_directive_channel`] for a unit test capture: only this thread's
+/// broadcasts reach it. Removed with [`remove_directive_channel`].
+#[cfg(test)]
+pub fn register_directive_capture(client_id: u64) -> std::sync::mpsc::Receiver<String> {
+    if let Ok(mut v) = THREAD_SCOPED_CHANNELS.lock() {
+        v.push((client_id, std::thread::current().id()));
     }
+    register_directive_channel(client_id)
+}
+
+/// A capture another test thread registered, which this thread's broadcast
+/// must not reach.
+#[cfg(test)]
+fn other_threads_capture(client_id: u64) -> bool {
+    let me = std::thread::current().id();
+    THREAD_SCOPED_CHANNELS
+        .lock()
+        .map_or(false, |v| v.iter().any(|(cid, owner)| *cid == client_id && *owner != me))
+}
+
+/// Send a directive to ALL persistent clients.
+/// Returns how many clients the directive was queued for, so a teardown can
+/// skip waiting for writers to flush it when nobody is attached.
+pub fn send_directive_to_all_clients(directive: &str) -> usize {
+    if let Ok(channels) = DIRECTIVE_CHANNELS.lock() {
+        let mut sent = 0;
+        for (_cid, tx) in channels.iter() {
+            #[cfg(test)]
+            if other_threads_capture(*_cid) {
+                continue;
+            }
+            let _ = tx.send(directive.to_string());
+            sent += 1;
+        }
+        return sent;
+    }
+    0
 }
 
 /// Remove a client's directive channel (called on disconnect).
 pub fn remove_directive_channel(client_id: u64) {
     if let Ok(mut v) = DIRECTIVE_CHANNELS.lock() {
+        v.retain(|(cid, _)| *cid != client_id);
+    }
+    #[cfg(test)]
+    if let Ok(mut v) = THREAD_SCOPED_CHANNELS.lock() {
         v.retain(|(cid, _)| *cid != client_id);
     }
 }
@@ -3947,6 +5591,10 @@ mod tests_base_index_rebase;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue601_602_move_swap_window.rs"]
 mod tests_issue601_602_move_swap_window;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_new_window_index_target.rs"]
+mod tests_new_window_index_target;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_preview_window_state.rs"]

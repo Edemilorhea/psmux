@@ -97,8 +97,9 @@ fn dsr_six_is_left_to_the_cpr_responder() {
 }
 
 #[test]
-fn csi_996n_is_left_to_the_colour_responder() {
-    assert!(scan_device_queries(b"\x1b[?996n").is_empty());
+fn csi_996n_is_the_colour_scheme_query() {
+    // Found here with the device queries, so it is answered in their order.
+    assert_eq!(scan_device_queries(b"\x1b[?996n"), vec![DeviceQuery::ColourScheme]);
 }
 
 #[test]
@@ -119,12 +120,11 @@ fn a_device_attributes_reply_is_not_mistaken_for_a_query() {
 }
 
 #[test]
-fn xtwinops_is_not_a_query() {
+fn xtwinops_1t_is_not_a_query() {
     // tmux's winops `case 1:` only breaks.  psmux leaves `ESC[1t` alone too,
     // and the three second stall still went away, which is what proves DA1 was
     // the sequence OpenConsole was waiting on.
     assert!(scan_device_queries(b"\x1b[1t").is_empty());
-    assert!(scan_device_queries(b"\x1b[18t").is_empty());
 }
 
 #[test]
@@ -141,9 +141,10 @@ fn a_decset_is_not_a_decrqm() {
 }
 
 #[test]
-fn xtversion_is_not_swept_up_by_this_scanner() {
-    // `CSI > 0 q` belongs to the XTVERSION responder in the reader thread.
-    assert!(scan_device_queries(b"\x1b[>0q").is_empty());
+fn xtversion_is_found_with_the_device_queries() {
+    // Found here, not by a scanner of its own, so it is answered in order
+    // with DA1 and the rest.
+    assert_eq!(scan_device_queries(b"\x1b[c\x1b[>0q"), vec![DeviceQuery::Da1, DeviceQuery::Xtversion]);
 }
 
 #[test]
@@ -158,8 +159,9 @@ fn decrqm_with_mode_zero_draws_no_reply() {
 
 #[test]
 fn da1_reply_is_tmux_byte_for_byte() {
-    // input.c:1589 input_reply(ictx, 1, "\033[?1;2c")
-    assert_eq!(reply_for(b"\x1b[c", &fresh()), "\x1b[?1;2c");
+    // input.c:1588 input_reply(ictx, 1, "\033[?1;2;4c"), tmux built with
+    // sixel (tmux 3.8)
+    assert_eq!(reply_for(b"\x1b[c", &fresh()), "\x1b[?1;2;4c");
 }
 
 #[test]
@@ -216,11 +218,17 @@ fn decrqm_reports_deccolm_permanently_reset() {
 }
 
 #[test]
-fn decrqm_2026_reports_not_recognised() {
-    // Deliberately 0, not tmux's 2: psmux has no synchronized output to offer,
-    // and 0 is byte for byte what the inbox console host answers on 26200, so
-    // a pane sees the same reply under either console host.
-    assert_eq!(reply_for(b"\x1b[?2026$p", &fresh()), "\x1b[?2026;0$y");
+fn decrqm_2026_reports_reset_like_tmux() {
+    // psmux implements synchronized output (`SyncGate` in pane.rs), so it
+    // answers 2 (supported, currently reset) the way tmux does.
+    assert_eq!(reply_for(b"\x1b[?2026$p", &fresh()), "\x1b[?2026;2$y");
+}
+
+#[test]
+fn decrqm_2026_reports_set_inside_an_open_update() {
+    // tmux input.c: `case 2026: n = (s->mode & MODE_SYNC) ? 1 : 2;`
+    let st = DecrqmState { synchronized_output: true, ..fresh() };
+    assert_eq!(reply_for(b"\x1b[?2026$p", &st), "\x1b[?2026;1$y");
 }
 
 #[test]
@@ -235,7 +243,7 @@ fn several_queries_in_one_batch_answer_in_order() {
     let st = fresh();
     assert_eq!(
         reply_for(b"\x1b[c\x1b[>c\x1b[5n\x1b[?2004$p", &st),
-        "\x1b[?1;2c\x1b[>84;0;0c\x1b[0n\x1b[?2004;2$y"
+        "\x1b[?1;2;4c\x1b[>84;0;0c\x1b[0n\x1b[?2004;2$y"
     );
 }
 

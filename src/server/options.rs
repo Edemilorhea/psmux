@@ -1,5 +1,5 @@
+use crate::option_array::OptionArray;
 use crate::types::AppState;
-use crate::config::{format_key_binding, parse_key_string};
 use crate::server::option_catalog::WINDOW_OPTION_NAMES;
 
 /// Upper bound for `repeat-time`, in milliseconds. tmux declares the option as
@@ -7,33 +7,25 @@ use crate::server::option_catalog::WINDOW_OPTION_NAMES;
 /// refuses anything outside that range on every route (#606).
 pub(crate) const REPEAT_TIME_MAX_MS: i64 = 2_000_000;
 
-/// Split a `codepoint-widths` option value into its array entries.
-///
-/// tmux declares the option `OPTIONS_TABLE_IS_ARRAY` with `.separator = ","`,
-/// so a value written as one string is split on commas into array items
-/// (`options_array_assign` in options.c). Empty items are dropped, matching
-/// tmux's own skip of an empty element.
-pub(crate) fn split_codepoint_widths(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 /// Push the stored `codepoint-widths` array into the process-global width
-/// table that every width decision reads.
+/// table that every width decision reads, its elements in index order so a
+/// later element wins (utf8.c:412-436 at tag 3.8, `utf8_update_width_cache`,
+/// walks the array from the first element).
 ///
-/// This is tmux's `utf8_update_width_cache()`, which `options.c` calls from
-/// the option-changed hook (`if (strcmp(name, "codepoint-widths") == 0)`) so a
-/// live `set -s codepoint-widths ...` affects the very next character drawn
-/// rather than waiting for a server restart.
-pub(crate) fn sync_codepoint_widths(app: &AppState) {
-    vt100::set_codepoint_widths(&app.codepoint_widths);
+/// tmux calls it from `options_push_changes` (options.c:1460-1461) so a live
+/// `set -s codepoint-widths ...` affects the very next character drawn rather
+/// than waiting for a server restart. [`set_array_option`] and
+/// [`unset_array_option`] call it the same way.
+fn sync_codepoint_widths(app: &AppState) {
+    vt100::set_codepoint_widths(&codepoint_width_entries(app));
 }
 
-/// Replace the whole `codepoint-widths` array and rebuild the width table.
+/// The `codepoint-widths` elements in index order, as the width table is
+/// built from them.
+pub(crate) fn codepoint_width_entries(app: &AppState) -> Vec<&str> {
+    app.codepoint_widths.iter().map(|(_, entry)| entry).collect()
+}
+
 /// `warm-pool-size N`: how many spare shells to keep pre spawned.
 ///
 /// The number that matters is not "is there a spare" but "has the spare
@@ -59,26 +51,119 @@ pub(crate) fn set_warm_pool_size(app: &mut AppState, value: &str) {
     crate::warm_trace!("pool: target set to {} (depth={})", n, app.warm_pane.len());
 }
 
-pub(crate) fn set_codepoint_widths(app: &mut AppState, value: &str) {
-    app.codepoint_widths = split_codepoint_widths(value);
-    sync_codepoint_widths(app);
+/// The array option `base` names, where the server keeps it. command-alias is
+/// not here: the connection threads read it too, so it lives behind its own
+/// lock (crate::command_alias). Every other array option that has moved onto
+/// crate::option_array is answered here, so set, `-a`, `-u` and show reach it
+/// through the functions below on every route.
+fn array_option_mut<'a>(app: &'a mut AppState, base: &str) -> Option<&'a mut OptionArray> {
+    match base {
+        "codepoint-widths" => Some(&mut app.codepoint_widths),
+        "status-format" => Some(&mut app.status_format),
+        "terminal-overrides" => Some(&mut app.terminal_overrides),
+        _ => None,
+    }
 }
 
-/// Append entries to the `codepoint-widths` array (`set -sa`) and rebuild.
-pub(crate) fn append_codepoint_widths(app: &mut AppState, value: &str) {
-    app.codepoint_widths.extend(split_codepoint_widths(value));
-    sync_codepoint_widths(app);
+fn array_option<'a>(app: &'a AppState, base: &str) -> Option<&'a OptionArray> {
+    match base {
+        "codepoint-widths" => Some(&app.codepoint_widths),
+        "status-format" => Some(&app.status_format),
+        "terminal-overrides" => Some(&app.terminal_overrides),
+        _ => None,
+    }
+}
+
+/// True for an array option this file stores, as the bare name or `name[...]`.
+pub(crate) fn is_stored_array_option(name: &str) -> bool {
+    crate::option_array::is_array_name(name)
+        .is_some_and(|spec| spec.name != crate::command_alias::OPTION)
+}
+
+/// `set-option NAME VALUE` (with `-a` when `append`) on an array option or one
+/// of its elements (cmd-set-option.c:194-225).
+pub(crate) fn set_array_option(app: &mut AppState, name: &str, value: &str, append: bool) -> Result<(), String> {
+    let (base, key) = crate::option_array::parse_name(name)?;
+    let spec = crate::option_array::spec(base).ok_or_else(|| format!("invalid option: {}", name))?;
+    let array = array_option_mut(app, base).ok_or_else(|| format!("invalid option: {}", name))?;
+    array.apply_set(key, value, append, spec);
+    array_option_changed(app, base);
+    Ok(())
+}
+
+/// `set-option -u`: one element, or the whole array back to its default
+/// (options.c:1275, `options_remove_or_default`).
+pub(crate) fn unset_array_option(app: &mut AppState, name: &str) -> Result<(), String> {
+    let (base, key) = crate::option_array::parse_name(name)?;
+    let spec = crate::option_array::spec(base).ok_or_else(|| format!("invalid option: {}", name))?;
+    let array = array_option_mut(app, base).ok_or_else(|| format!("invalid option: {}", name))?;
+    array.apply_unset(key, spec);
+    array_option_changed(app, base);
+    Ok(())
+}
+
+/// What a change to the array `base` sets off, as tmux's
+/// `options_push_changes` (options.c:1460-1461 at tag 3.8) does.
+fn array_option_changed(app: &AppState, base: &str) {
+    if base == "codepoint-widths" {
+        sync_codepoint_widths(app);
+    }
+}
+
+/// The value as `#{NAME}` and `show -v NAME[N]` give it: one element, or the
+/// whole array joined with spaces (options.c:590-614, `options_to_string`).
+pub(crate) fn array_option_value(app: &AppState, name: &str) -> String {
+    let Ok((base, key)) = crate::option_array::parse_name(name) else {
+        return String::new();
+    };
+    let Some(array) = array_option(app, base) else {
+        return String::new();
+    };
+    match key {
+        Some(key) => array.get(&key).unwrap_or_default().to_string(),
+        None => array.joined(),
+    }
+}
+
+/// `show-options` text for an array option (cmd-show-options.c:156-192): a
+/// `name[N] value` line per element for the bare name, the one line for
+/// `name[N]`, and only the values with `-v`.
+pub(crate) fn array_option_show_lines(app: &AppState, name: &str, values_only: bool) -> String {
+    let Ok((base, key)) = crate::option_array::parse_name(name) else {
+        return String::new();
+    };
+    let Some(array) = array_option(app, base) else {
+        return String::new();
+    };
+    match key {
+        None => array.show_lines(base, values_only),
+        Some(key) => match array.get(&key) {
+            Some(value) if values_only => format!("{}\n", value),
+            Some(value) => format!("{}[{}] {}\n", base, key, crate::util::quote_arg_if_needed(value)),
+            // No such element: tmux still prints the line, its value the
+            // empty string options_to_string gives (options.c:729-730) as
+            // args_escape writes it (arguments.c:613-615), and with -v an
+            // empty line (cmd-show-options.c:192-194).
+            None if values_only => "\n".to_string(),
+            None => format!("{}[{}] ''\n", base, key),
+        },
+    }
 }
 
 /// Parse a main-pane-width / main-pane-height value.
 ///
-/// psmux stores both as a percentage (see AppState::main_pane_width), and tmux
-/// documents the percentage spelling for them (options-table.c:1474, "This may
-/// be a percentage, for example '10%'"), so a trailing `%` is accepted and
-/// dropped. A value that is not a number at all leaves the current setting
-/// alone, which is what both setters did before.
-pub(crate) fn parse_main_pane_size(value: &str) -> Option<u16> {
-    value.trim().trim_end_matches('%').parse::<u16>().ok()
+/// tmux keeps both as strings (options-table.c:1466-1480, defaults "24" and
+/// "80") holding a cell count or a percentage ("This may be a percentage,
+/// for example '10%'"), and resolves them when the layout is applied
+/// (layout_set_main_v: args_string_percentage of the window less the
+/// border). They used to be stored as a bare number read as a PERCENT, so
+/// `main-pane-width 50` gave a 59 column pane on 120 columns and the
+/// default gave 71 instead of 80. A value that is neither a number nor `N%`
+/// leaves the current setting alone, as both setters always did.
+pub(crate) fn parse_main_pane_size(value: &str) -> Option<String> {
+    let v = value.trim();
+    v.strip_suffix('%').unwrap_or(v).trim().parse::<u16>().ok()?;
+    Some(v.to_string())
 }
 
 pub(crate) fn is_window_option(name: &str) -> bool {
@@ -94,16 +179,105 @@ pub(crate) fn is_window_option(name: &str) -> bool {
 /// session option. psmux follows the same rule, so `-w` on a session or server
 /// option keeps behaving exactly as it did.
 ///
-/// User options (`@...`) are deliberately NOT included. tmux gives them the
-/// scope of the flags because they carry no table entry, but every psmux read
-/// of an `@` name goes through the session-wide `user_options` map — the
-/// format expander (`#{@k}`), the pane `@mouse-force` latch, the plugin drain —
-/// and none of those has a window to resolve against. Scoping the WRITE
-/// without the reads would store the value where nothing could ever find it,
-/// which is the silent no-op #580 exists to prevent. `set -wg @k v` and
-/// `set -g @k v` therefore remain the way to set one.
+/// User options (`@...`) carry no table entry, so tmux gives them the scope of
+/// the FLAGS: `setw @k v` / `set -w @k v` store on the target window's own
+/// table (options_scope_from_flags), where `show-options -w` lists them and
+/// `#{@k}` finds them for that window's panes. They used to land in the
+/// session store, so `show -w` came back empty and every window saw the value
+/// (#795 follow up). The format expander resolves `@` names through the
+/// window now ([`pane_user_option`]), so the write has a reader.
 pub(crate) fn is_window_scoped_write(name: &str) -> bool {
-    is_window_option(name)
+    is_window_option(name) || is_window_local_only(name) || name.starts_with('@')
+}
+
+/// Window options a window can override (`set -w`) that `show-options -w`
+/// does not list. `pane-base-index` is a window option in tmux
+/// (options-table.c:1552-1554) read from each window's own table
+/// (window.c:1124, :1162); the global value keeps living in
+/// `AppState::pane_base_index`, and `AppState::pane_base_index_of` resolves
+/// a window's own value over it.
+pub(crate) fn is_window_local_only(name: &str) -> bool {
+    name == "pane-base-index"
+}
+
+/// The `target` spelling [`apply_set_window_option`] and
+/// [`window_option_value_for_target`] read as tmux's `global_w_options` table
+/// rather than one window: `set -gw @k v` and `show -gw @k`. Only user options
+/// live there; a catalog window option at `-gw` keeps using the typed global
+/// store it always has. Not a target a user can type.
+pub(crate) const GLOBAL_WINDOW_TABLE: &str = "\u{1}global-window";
+
+/// Does `set-option` with these flags write a user option to the GLOBAL window
+/// table (`set -gw @k`, `setw -g @k`)?
+pub(crate) fn is_global_window_user_write(window_flag: bool, global_flag: bool, name: &str) -> bool {
+    window_flag && global_flag && name.starts_with('@')
+}
+
+/// Which table a `show-options <@name>` query reads (options_scope_from_flags).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UserOptionTable {
+    /// No `-w`/`-p`: the session table (psmux's one `user_options` map, which
+    /// also holds the global session values).
+    Session,
+    /// `-w`: the target window's own table; with `-A` (`inherited`) its
+    /// parent, the global window table, too.
+    Window { inherited: bool },
+    /// `-wg`: the global window table.
+    GlobalWindow,
+}
+
+/// One user option as `show-options` sees it: `Some((value, inherited))` when
+/// the chosen table (or, for `-wA`, its parent) holds it, `None` when nothing
+/// does, which tmux reports as "invalid option: @name" (cmd-show-options.c
+/// cmd_show_options_exec: `if (o == NULL) ... invalid option`). An empty
+/// value is still SET (`set @k ''` then `show @k` prints `@k ''`).
+pub(crate) fn lookup_user_option(
+    app: &AppState,
+    name: &str,
+    target: &str,
+    table: UserOptionTable,
+) -> Option<(String, bool)> {
+    match table {
+        UserOptionTable::Session => app.user_options.get(name).map(|v| (v.clone(), false)),
+        UserOptionTable::GlobalWindow => {
+            app.global_window_user_options.get(name).map(|v| (v.clone(), false))
+        }
+        UserOptionTable::Window { inherited } => {
+            let index = resolve_option_target_window(app, target).ok()?;
+            if let Some(value) = window_local_option(app, index, name) {
+                return Some((value.to_string(), false));
+            }
+            if inherited {
+                return app.global_window_user_options.get(name).map(|v| (v.clone(), true));
+            }
+            None
+        }
+    }
+}
+
+/// The text `show-options` prints for one user option: `name value`, with a
+/// `*` on an inherited name and tmux's quoting (an empty value prints `''`),
+/// or the bare value with `-v`.
+pub(crate) fn render_user_option_line(name: &str, value: &str, inherited: bool, values_only: bool) -> String {
+    if values_only {
+        return format!("{}\n", value);
+    }
+    let shown = if value.is_empty() {
+        "''".to_string()
+    } else {
+        crate::util::quote_arg_if_needed(value)
+    };
+    format!("{}{} {}\n", name, if inherited { "*" } else { "" }, shown)
+}
+
+/// `show-options -w [-g] <name>` for one target: the global window table for
+/// [`GLOBAL_WINDOW_TABLE`], the resolved window otherwise.
+pub(crate) fn window_option_value_for_target(app: &AppState, name: &str, target: &str) -> String {
+    if target == GLOBAL_WINDOW_TABLE {
+        return app.global_window_user_options.get(name).cloned().unwrap_or_default();
+    }
+    let index = resolve_option_target_window(app, target).ok();
+    get_window_option_value_for(app, name, index)
 }
 
 /// Resolve a raw `-t` target to the position of an existing window.
@@ -202,6 +376,33 @@ pub(crate) fn win_flag(window: &crate::types::Window, name: &str, global: bool) 
     }
 }
 
+/// The `remain-on-exit` a window resolves to: its own `set -w` value, then
+/// the global one (options.c walks the window table, then global_w_options).
+pub(crate) fn win_remain_on_exit(
+    window: &crate::types::Window,
+    global: crate::types::RemainOnExit,
+) -> crate::types::RemainOnExit {
+    window
+        .window_options
+        .get("remain-on-exit")
+        .and_then(|value| crate::types::RemainOnExit::parse(value))
+        .unwrap_or(global)
+}
+
+/// The `remain-on-exit-format` a pane resolves to: its own `set -p` text,
+/// its window's, then the global one.
+pub(crate) fn remain_on_exit_format(
+    app: &AppState,
+    window: &crate::types::Window,
+    pane: &crate::types::Pane,
+) -> String {
+    pane.pane_options
+        .get("remain-on-exit-format")
+        .or_else(|| window.window_options.get("remain-on-exit-format"))
+        .cloned()
+        .unwrap_or_else(|| get_option_value(app, "remain-on-exit-format"))
+}
+
 /// [`window_number`] for a caller that already holds the `Window`.
 pub(crate) fn win_number(window: &crate::types::Window, name: &str, global: u64) -> u64 {
     window
@@ -263,6 +464,25 @@ pub(crate) fn apply_set_window_option(
     only_if_unset: bool,
     quiet: bool,
 ) -> String {
+    if target == GLOBAL_WINDOW_TABLE {
+        // `set -gw @k`: tmux's global_w_options table, which every window's
+        // own table inherits from.
+        let store = &mut app.global_window_user_options;
+        if unset {
+            store.remove(option);
+            return String::new();
+        }
+        if only_if_unset && store.contains_key(option) {
+            return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+        }
+        let value = if append {
+            format!("{}{}", store.get(option).map(String::as_str).unwrap_or(""), value)
+        } else {
+            value.to_string()
+        };
+        store.insert(option.to_string(), value);
+        return String::new();
+    }
     let index = match resolve_option_target_window(app, target) {
         Ok(index) => index,
         Err(error) => return format!("ERROR: {}", error),
@@ -288,7 +508,11 @@ pub(crate) fn apply_set_window_option(
         }
         return format!("ERROR: already set: {}", option);
     }
-    let value = if append {
+    let value = if append && option.starts_with('@') {
+        // A user option appends to what THIS window stores (tmux reads the
+        // target table with options_get_only for a user option).
+        format!("{}{}", window_local_option(app, index, option).unwrap_or(""), value)
+    } else if append {
         format!("{}{}", resolve_window_option(app, index, option), value)
     } else {
         value.to_string()
@@ -331,6 +555,282 @@ pub(crate) fn unset_window_option(app: &mut AppState, window_index: usize, name:
     }
 }
 
+// ── Session scope (#803) ────────────────────────────────────────────────────
+//
+// tmux keeps a table per session whose parent is the global session table:
+// `set` without -g writes the session table, `set -u` removes the entry so the
+// global shows through again (options_remove_or_default only writes a default
+// into a GLOBAL table, options.c), and a read walks session then global
+// (options_get). psmux used to have the one store, so a session write replaced
+// the global and `-u` reset both to the built in default.
+//
+// psmux runs one session per server. The typed AppState fields every reader
+// already uses (prefix_key, status_left, ...) therefore hold the value the
+// session USES, and what is kept on the side is the GLOBAL value an override
+// shadows, in `AppState::session_option_globals`. No reader has to change,
+// and a server whose session overrides nothing (every server until someone
+// runs `set` without -g at runtime) behaves exactly as before. "Global" is
+// global to that server: a session in another server is never touched by
+// either scope, the same as `set-environment -g`.
+
+/// True for an option tmux keeps in the SESSION table, as the catalog marks it.
+/// Only these get a session entry; every other name keeps its single store.
+pub(crate) fn is_session_option(name: &str) -> bool {
+    crate::server::option_catalog::option_definition(name)
+        .is_some_and(|d| d.scope == crate::server::option_catalog::OptionScope::Session)
+}
+
+/// Does the session hold its own value for `name`?
+pub(crate) fn session_overrides(app: &AppState, name: &str) -> bool {
+    app.session_option_globals.contains_key(name)
+}
+
+/// What the GLOBAL session table holds for `name` (`show -g`).
+pub(crate) fn global_session_option_value(app: &AppState, name: &str) -> String {
+    match app.session_option_globals.get(name) {
+        Some(Some(value)) => value.clone(),
+        Some(None) => crate::server::option_catalog::default_for(name)
+            .unwrap_or("")
+            .to_string(),
+        None => get_option_value(app, name),
+    }
+}
+
+/// A shadowed global is stored as text, so spell a key or a flag the way
+/// `show` would (a flag is `on` or `off`, options_to_string in options.c).
+fn canonical_global_value(name: &str, value: &str) -> String {
+    match name {
+        "prefix" | "prefix2" if !value.is_empty() => crate::config::parse_option_key(value, false)
+            .map(|key| crate::config::format_option_key(&key))
+            .unwrap_or_else(|_| value.to_string()),
+        _ if is_boolean_option(name) => match value.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => "on".to_string(),
+            "off" | "false" | "0" | "no" => "off".to_string(),
+            _ => value.to_string(),
+        },
+        // A colour in the form show prints it (`1` as `red`), as
+        // apply_set_option keeps the typed field (#948).
+        "status-bg" | "status-fg" => crate::style::option_colour_name(value)
+            .unwrap_or_else(|| value.to_string()),
+        _ => value.to_string(),
+    }
+}
+
+/// `set-option [-u|-a|-o|-q] <session option> [value]` without `-g`, shared by
+/// the CLI/TCP routes and the config parser (command prompt, key bindings,
+/// a runtime source-file). Returns `""` or `ERROR: ...` like the window writer.
+///
+/// The first write remembers the global it shadows, then writes the typed
+/// field; an empty value with no -a toggles a boolean against the session's
+/// current value; `-o` asks the session table only (cmd-set-option.c uses
+/// options_get_only on the target table).
+pub(crate) fn apply_set_session_option(
+    app: &mut AppState,
+    option: &str,
+    value: &str,
+    unset: bool,
+    append: bool,
+    only_if_unset: bool,
+    quiet: bool,
+) -> String {
+    if unset {
+        unset_session_option(app, option);
+        return String::new();
+    }
+    if only_if_unset && session_overrides(app, option) {
+        return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+    }
+    // An explicit empty value on a string option (`set status-left ""`) is a
+    // real value, as it is at global scope.
+    let toggle = value.is_empty() && !append && is_boolean_option(option);
+    if append {
+        if let Err(error) = crate::server::option_catalog::validate_option_append(option) {
+            return format!("ERROR: {}", error);
+        }
+    }
+    let new_value = if toggle {
+        toggled_value(option, &get_option_value(app, option))
+    } else if append {
+        crate::server::option_catalog::appended_value(
+            option,
+            &crate::format::lookup_option_pub(option, app).unwrap_or_default(),
+            value,
+        )
+    } else {
+        value.to_string()
+    };
+    if let Err(error) = crate::server::option_catalog::validate_option_value(option, &new_value) {
+        return format!("ERROR: {}", error);
+    }
+    if !session_overrides(app, option) {
+        let global = app
+            .user_set_options
+            .contains(option)
+            .then(|| get_option_value(app, option));
+        app.session_option_globals.insert(option.to_string(), global);
+    }
+    match apply_set_option(app, option, &new_value, quiet) {
+        Ok(()) => String::new(),
+        Err(error) => format!("ERROR: {}", error),
+    }
+}
+
+/// `set-option -u <session option>` without `-g`: drop the session's entry and
+/// put the global it shadowed back. Nothing to do when the session has none,
+/// exactly like tmux removing an entry its table does not hold.
+pub(crate) fn unset_session_option(app: &mut AppState, option: &str) {
+    let Some(global) = app.session_option_globals.remove(option) else { return };
+    match global {
+        Some(value) => {
+            if apply_set_option(app, option, &value, true).is_err() {
+                reset_option_to_default(app, option);
+            }
+        }
+        // The global was the built in default; restore it without touching
+        // the -o bookkeeping, which still describes the global table.
+        None => {
+            let was_set = app.user_set_options.contains(option);
+            reset_option_to_default(app, option);
+            if was_set {
+                app.user_set_options.insert(option.to_string());
+            }
+        }
+    }
+}
+
+/// A `-g` write to a session option while the session overrides it (#803).
+pub(crate) enum GlobalWrite<'a> {
+    Set(&'a str),
+    Append(&'a str),
+    Unset,
+    Toggle,
+    OnlyIfUnset(&'a str),
+}
+
+/// Apply a `-g` write to the shadowed global instead of the typed field the
+/// session is using. Callers check [`session_overrides`] first; with no
+/// session entry the ordinary global path runs unchanged.
+pub(crate) fn write_shadowed_global(app: &mut AppState, option: &str, op: GlobalWrite) -> Result<(), String> {
+    let current = global_session_option_value(app, option);
+    let new_value = match op {
+        GlobalWrite::Unset => {
+            app.session_option_globals.insert(option.to_string(), None);
+            app.user_set_options.remove(option);
+            return Ok(());
+        }
+        GlobalWrite::OnlyIfUnset(_) if app.user_set_options.contains(option) => {
+            return Err(format!("already set: {}", option));
+        }
+        GlobalWrite::Set(value) | GlobalWrite::OnlyIfUnset(value) => value.to_string(),
+        GlobalWrite::Append(value) => {
+            crate::server::option_catalog::validate_option_append(option)?;
+            crate::server::option_catalog::appended_value(option, &current, value)
+        }
+        GlobalWrite::Toggle => {
+            if !is_boolean_option(option) {
+                return Err(format!("empty value for '{}'", option));
+            }
+            toggled_value(option, &current)
+        }
+    };
+    crate::server::option_catalog::validate_option_value(option, &new_value)?;
+    app.session_option_globals
+        .insert(option.to_string(), Some(canonical_global_value(option, &new_value)));
+    app.user_set_options.insert(option.to_string());
+    Ok(())
+}
+
+/// Divert a `-g` set request for an option the session overrides to the
+/// shadowed global (see [`write_shadowed_global`]). Returns the request
+/// untouched when there is nothing to divert, `None` once it is handled.
+pub(crate) fn divert_shadowed_global_request(
+    app: &mut AppState,
+    req: crate::types::CtrlReq,
+) -> Option<crate::types::CtrlReq> {
+    use crate::types::CtrlReq;
+    let option = match &req {
+        CtrlReq::SetOption(option, _)
+        | CtrlReq::SetOptionQuiet(option, _, _)
+        | CtrlReq::SetOptionAppend(option, _)
+        | CtrlReq::SetOptionUnset(option)
+        | CtrlReq::SetOptionToggle(option)
+        | CtrlReq::SetOptionOnlyIfUnset(option, _, _) => option.clone(),
+        _ => return Some(req),
+    };
+    if !session_overrides(app, &option) {
+        return Some(req);
+    }
+    match req {
+        CtrlReq::SetOption(_, value) | CtrlReq::SetOptionQuiet(_, value, _) => {
+            let _ = write_shadowed_global(app, &option, GlobalWrite::Set(&value));
+        }
+        CtrlReq::SetOptionAppend(_, value) => {
+            let _ = write_shadowed_global(app, &option, GlobalWrite::Append(&value));
+        }
+        CtrlReq::SetOptionUnset(_) => {
+            let _ = write_shadowed_global(app, &option, GlobalWrite::Unset);
+        }
+        CtrlReq::SetOptionToggle(_) => {
+            let _ = write_shadowed_global(app, &option, GlobalWrite::Toggle);
+        }
+        CtrlReq::SetOptionOnlyIfUnset(_, value, resp) => {
+            let reply = match write_shadowed_global(app, &option, GlobalWrite::OnlyIfUnset(&value)) {
+                Ok(()) => String::new(),
+                Err(error) => format!("ERROR: {}", error),
+            };
+            if let Some(resp) = resp {
+                let _ = resp.send(reply);
+            }
+        }
+        _ => unreachable!("filtered above"),
+    }
+    None
+}
+
+/// `show-options [-g] <session option>`: the global table's value with `-g`,
+/// else the value the session uses, and whether the session inherits it.
+pub(crate) fn session_option_query(app: &AppState, name: &str, global: bool) -> (String, bool) {
+    if global {
+        return (global_session_option_value(app, name), false);
+    }
+    (get_option_value(app, name), !session_overrides(app, name))
+}
+
+/// Rewrite a `show-options` listing (lines `name value`) for the table asked
+/// for: with `global` every overridden session option shows its global value
+/// instead; with `mark_inherited` every session option the session does not
+/// hold gets tmux's `*` after its name (cmd-show-options.c:197). Lines for
+/// other options pass through untouched.
+pub(crate) fn scope_session_listing(app: &AppState, text: &str, global: bool, mark_inherited: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[body.len()..];
+        let (name, rest) = match body.split_once(' ') {
+            Some((name, rest)) => (name, Some(rest)),
+            None => (body, None),
+        };
+        if !is_session_option(name) {
+            out.push_str(line);
+            continue;
+        }
+        if global && session_overrides(app, name) {
+            let value = global_session_option_value(app, name);
+            out.push_str(&format!("{} {}{}", name, crate::util::quote_arg_if_needed(&value), ending));
+            continue;
+        }
+        if mark_inherited && !global && !session_overrides(app, name) {
+            match rest {
+                Some(rest) => out.push_str(&format!("{}* {}{}", name, rest, ending)),
+                None => out.push_str(&format!("{}*{}", name, ending)),
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Effective value of an option that is stored empty or not stored at all.
 ///
 /// Several options live in `user_options` (or are simply left blank at startup)
@@ -347,6 +847,19 @@ fn effective_when_unset(name: &str) -> Option<&'static str> {
         "copy-mode-line-numbers" => "off",
         "copy-mode-line-number-style" => "fg=brightblack",
         "copy-mode-current-line-number-style" => "fg=yellow,bold",
+        // tmux's defaults, options-table.c at 3.4 to 3.7b (#694).
+        "copy-mode-match-style" => "bg=cyan,fg=black",
+        "copy-mode-current-match-style" => "bg=magenta,fg=black",
+        "copy-mode-mark-style" => "bg=red,fg=black",
+        // tmux options-table.c:402 and :411 (#846). Stored as text in
+        // user_options; a missing entry is the tmux default.
+        "extended-keys" => "off",
+        "extended-keys-format" => "xterm",
+        // tmux options-table.c:439, INPUT_BUF_DEFAULT_SIZE. Stored as text in
+        // user_options like extended-keys; the parsers read the number.
+        "input-buffer-size" => "1048576",
+        // tmux server_client_get_key_table: unset or empty is root.
+        "key-table" => "root",
         // TERM handed to panes when default-terminal was never set.
         "default-terminal" => "xterm-256color",
         // The pane borders are the exception to the `default` rule below. tmux
@@ -371,15 +884,17 @@ fn effective_when_unset(name: &str) -> Option<&'static str> {
 /// Get a single option's value by name (for `show-options -v name`).
 pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
     let value = match name {
-        "prefix" => format_key_binding(&app.prefix_key),
-        "prefix2" => app.prefix2_key.as_ref().map(|k| format_key_binding(k)).unwrap_or_else(|| "none".to_string()),
+        "prefix" => crate::config::format_option_key(&app.prefix_key),
+        "prefix2" => crate::config::format_option_key(&app.prefix2_key),
         "base-index" => app.window_base_index.to_string(),
         "pane-base-index" => app.pane_base_index.to_string(),
         "escape-time" => app.escape_time_ms.to_string(),
         "mouse" => if app.mouse_enabled { "on".into() } else { "off".into() },
         "bold-is-bright" => if app.bold_is_bright { "on".into() } else { "off".into() },
+        "sixel" => app.sixel.as_str().into(),
         "scroll-enter-copy-mode" => if app.scroll_enter_copy_mode { "on".into() } else { "off".into() },
         "mouse-drag-enter-copy-mode" => if app.mouse_drag_enter_copy_mode { "on".into() } else { "off".into() },
+        "ctrl-wheel-zoom" => if app.ctrl_wheel_zoom { "on".into() } else { "off".into() },
         "pwsh-mouse-selection" => if app.pwsh_mouse_selection { "on".into() } else { "off".into() },
         "mouse-selection" => if app.mouse_selection { "on".into() } else { "off".into() },
         "mouse-selection-force" => if app.mouse_selection_force { "on".into() } else { "off".into() },
@@ -406,9 +921,11 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "visual-activity" => if app.visual_activity { "on".into() } else { "off".into() },
         "aggressive-resize" => if app.aggressive_resize { "on".into() } else { "off".into() },
         "synchronize-panes" => if app.sync_input { "on".into() } else { "off".into() },
-        "remain-on-exit" => if app.remain_on_exit { "on".into() } else { "off".into() },
+        "remain-on-exit" => app.remain_on_exit.as_str().into(),
         "destroy-unattached" => if app.destroy_unattached { "on".into() } else { "off".into() },
         "exit-empty" => if app.exit_empty { "on".into() } else { "off".into() },
+        // #798: the mode this server runs in; a per session server is one.
+        "server-mode" => crate::server::shared::RUNNING_PER_SESSION.into(),
         "set-titles" => if app.set_titles { "on".into() } else { "off".into() },
         // Report the format that actually drives the host title. An empty stored
         // value means "use the built-in", so report the built-in, not a blank.
@@ -426,8 +943,9 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "priority" => app.priority.clone(),
         "prediction-dimming" => if app.prediction_dimming { "on".into() } else { "off".into() },
         "allow-predictions" => if app.allow_predictions { "on".into() } else { "off".into() },
-        "cursor-style" => std::env::var("PSMUX_CURSOR_STYLE").unwrap_or_else(|_| "bar".to_string()),
-        "cursor-blink" => if std::env::var("PSMUX_CURSOR_BLINK").unwrap_or_else(|_| "1".to_string()) != "0" { "on".into() } else { "off".into() },
+        "cursor-style" => std::env::var("PSMUX_CURSOR_STYLE").unwrap_or_else(|_| "default".to_string()),
+        "cursor-blink" => if crate::rendering::cursor_blink_option()
+            .unwrap_or(crate::rendering::CURSOR_BLINK_DEFAULT_BLINKS) { "on".into() } else { "off".into() },
         "default-shell" | "default-command" => {
             if app.default_shell.is_empty() {
                 crate::pane::cached_shell().unwrap_or("pwsh.exe").to_string()
@@ -441,6 +959,8 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "pane-active-border-style" => app.pane_active_border_style.clone(),
         "pane-border-hover-style" => app.pane_border_hover_style.clone(),
         "status-style" => app.status_style.clone(),
+        "status-bg" => app.status_bg.clone(),
+        "status-fg" => app.status_fg.clone(),
         "window-status-format" => app.window_status_format.clone(),
         "window-status-current-format" => app.window_status_current_format.clone(),
         "window-status-separator" => app.window_status_separator.clone(),
@@ -468,26 +988,36 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "allow-passthrough" => app.allow_passthrough.clone(),
         "copy-command" => app.copy_command.clone(),
         "set-clipboard" => app.set_clipboard.clone(),
-        "main-pane-width" => app.main_pane_width.to_string(),
-        "main-pane-height" => app.main_pane_height.to_string(),
-        "codepoint-widths" => app.codepoint_widths.join(","),
-        "terminal-overrides" => app.terminal_overrides.join(","),
-        "command-alias" => {
-            app.command_aliases.iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
-                .join(",")
+        "main-pane-width" => app.main_pane_width.clone(),
+        "main-pane-height" => app.main_pane_height.clone(),
+        // tmux options-table.c default "0" (the main pane decides).
+        "other-pane-width" | "other-pane-height" => app.user_options.get(name).cloned().unwrap_or_else(|| "0".to_string()),
+        n if is_stored_array_option(n) => array_option_value(app, n),
+        n if crate::command_alias::is_alias_option(n) => {
+            crate::command_alias::read(&app.command_aliases).value(n)
         }
         "warm" => if app.warm_enabled { "on".into() } else { "off".into() },
         "warm-pool-size" => app.warm_pane.target.to_string(),
         "alternate-screen" => if app.allow_alternate_screen { "on".into() } else { "off".into() },
+        "program-status" => if app.program_status { "on".into() } else { "off".into() },
         "claude-code-fix-tty" => if app.claude_code_fix_tty { "on".into() } else { "off".into() },
         "claude-code-force-interactive" => if app.claude_code_force_interactive { "on".into() } else { "off".into() },
         "session-group" => app.session_group.clone().unwrap_or_default(),
+        // Stored as text in user_options. An empty value is a real one (the
+        // dead pane gets no text), so only a missing entry is tmux's default
+        // (options-table.c:1713); the empty check below must not see it.
+        "remain-on-exit-format" => {
+            return app
+                .user_options
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| crate::server::option_catalog::REMAIN_ON_EXIT_FORMAT_DEFAULT.to_string());
+        }
         _ => {
             // Check user_options first (@-prefixed), then environment
             app.user_options.get(name).cloned()
                 .or_else(|| app.environment.get(name).cloned())
+                .or_else(|| app.env_scopes.hidden_value(name))
                 .unwrap_or_default()
         }
     };
@@ -531,7 +1061,13 @@ pub(crate) fn get_window_option_value_for(
     name: &str,
     target_window: Option<usize>,
 ) -> String {
-    if !is_window_option(name) {
+    if name.starts_with('@') {
+        // tmux answers `show -w @k` from the window's own table only
+        // (options_get_only): nothing when the window does not store it.
+        let idx = target_window.unwrap_or(app.active_idx);
+        return window_local_option(app, idx, name).unwrap_or("").to_string();
+    }
+    if !is_window_option(name) && !is_window_local_only(name) {
         return String::new();
     }
     let idx = target_window.unwrap_or(app.active_idx);
@@ -625,6 +1161,34 @@ pub(crate) fn render_window_options_for(
             get_window_option_value_for(app, name, Some(idx)),
         ));
     }
+    // User options after the table ones, sorted by name like tmux's option
+    // tree: the global window table's for `-wg`, the window's own for `-w`.
+    let sorted = |map: &std::collections::HashMap<String, String>| {
+        let mut entries: Vec<(String, String)> = map
+            .iter()
+            .filter(|(name, _)| name.starts_with('@'))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        entries.sort();
+        entries
+    };
+    let push = |output: &mut String, name: &str, marker: &str, value: &str| {
+        output.push_str(&format!("{}{} {}\n", name, marker, crate::util::quote_arg_if_needed(value)));
+    };
+    if listing == WindowListing::Global {
+        for (name, value) in sorted(&app.global_window_user_options) {
+            push(&mut output, &name, "", &value);
+        }
+        return output;
+    }
+    // `-A` adds nothing here: tmux's cmd_show_options_all walks the table
+    // entries for inheritance and then only the chosen table's OWN user
+    // options (measured on 3.4: `set -gw @w x; show -wA` prints no @w line).
+    if let Some(window) = app.windows.get(idx) {
+        for (name, value) in sorted(&window.window_options) {
+            push(&mut output, &name, "", &value);
+        }
+    }
     output
 }
 
@@ -642,8 +1206,11 @@ pub(crate) fn is_boolean_option(name: &str) -> bool {
         name,
         "mouse"
             | "bold-is-bright"
+            // Also takes auto, which a toggle leaves alone (toggled_value).
+            | "sixel"
             | "scroll-enter-copy-mode"
             | "mouse-drag-enter-copy-mode"
+            | "ctrl-wheel-zoom"
             | "pwsh-mouse-selection"
             | "mouse-selection"
             | "mouse-selection-force"
@@ -668,6 +1235,7 @@ pub(crate) fn is_boolean_option(name: &str) -> bool {
             | "cursor-blink"
             | "warm"
             | "alternate-screen"
+            | "program-status"
             | "claude-code-fix-tty"
             | "claude-code-force-interactive"
             | "status"
@@ -696,9 +1264,25 @@ pub(crate) fn toggle_option(app: &mut AppState, option: &str) -> bool {
     if !is_boolean_option(option) {
         return false;
     }
-    let current = get_option_value(app, option);
-    let new_value = if current == "on" { "off" } else { "on" };
-    apply_set_option(app, option, new_value, false).is_ok()
+    let new_value = toggled_value(option, &get_option_value(app, option));
+    apply_set_option(app, option, &new_value, false).is_ok()
+}
+
+/// What `set <option>` with no value writes over `current`. A flag flips.
+/// `remain-on-exit` and `sixel` are CHOICEs in tmux's sense, and tmux
+/// toggles a choice only between its first two values (options.c:1263-1266,
+/// options_from_string_choice): `off` and `on` swap, while remain-on-exit's
+/// `failed`, `key` and `failed-key` and sixel's `auto` stay where they are.
+pub(crate) fn toggled_value(option: &str, current: &str) -> String {
+    if option == "remain-on-exit" {
+        if let Some(remain) = crate::types::RemainOnExit::parse(current) {
+            return remain.toggled().as_str().to_string();
+        }
+    }
+    if option == "sixel" && current == "auto" {
+        return current.to_string();
+    }
+    if matches!(current, "on" | "true" | "1" | "yes") { "off" } else { "on" }.to_string()
 }
 
 /// Restore one option to the value a freshly started server reports for it,
@@ -758,13 +1342,32 @@ pub(crate) fn reset_option_to_default(app: &mut AppState, option: &str) {
         return;
     }
 
+    // An ARRAY element, which is removed, or the whole array, which gets its
+    // default back (options.c options_remove_or_default).
+    if crate::command_alias::is_alias_option(key) {
+        let _ = crate::command_alias::write(&app.command_aliases).unset(key);
+        return;
+    }
+    if is_stored_array_option(key) {
+        let _ = unset_array_option(app, key);
+        return;
+    }
+
     // Drop any stored override first. Options whose default is represented by
     // a missing entry are fully restored by removal; applying their catalog
     // default would turn an unset option back into an explicit override.
     app.user_options.remove(key);
+    if key == "extended-keys" {
+        vt100::set_extended_keys_option(0);
+    }
+    if key == "input-buffer-size" {
+        vt100::set_input_buffer_size(vt100::DEFAULT_INPUT_BUFFER_SIZE);
+    }
     if matches!(
         key,
         "window-style" | "window-active-style" | "pane-border-indicators"
+            | "extended-keys" | "extended-keys-format" | "remain-on-exit-format"
+            | "input-buffer-size"
     ) {
         return;
     }
@@ -772,6 +1375,22 @@ pub(crate) fn reset_option_to_default(app: &mut AppState, option: &str) {
     if let Some(default) = crate::server::option_catalog::default_for(key) {
         let _ = apply_set_option(app, key, default, true);
     }
+}
+
+/// The `extended-keys` value as tmux's choice index (options-table.c:102):
+/// off 0, on 1, always 2.  Anything else reads as off.
+pub(crate) fn extended_keys_option_number(value: &str) -> u8 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" => 1,
+        "always" | "2" => 2,
+        _ => 0,
+    }
+}
+
+/// The `extended-keys-format` option as tmux's choice index
+/// (options-table.c:105): csi-u 0, xterm 1, which is the default.
+pub(crate) fn extended_keys_format_is_xterm(app: &AppState) -> bool {
+    get_option_value(app, "extended-keys-format").trim() != "csi-u"
 }
 
 /// Apply a set-option command. If `quiet` is true, unknown options are silently ignored.
@@ -783,6 +1402,8 @@ pub(crate) fn apply_set_option(
 ) -> Result<(), String> {
     crate::server::option_catalog::validate_option_value(option, value)?;
     match option {
+        // #798: fixed when the server starts, see server/shared.
+        "server-mode" => return crate::server::shared::set_on_running_per_session_server(value),
         "status-left" => { app.status_left = value.to_string(); }
         "status-right" => { app.status_right = value.to_string(); }
         "status-left-length" => {
@@ -802,9 +1423,10 @@ pub(crate) fn apply_set_option(
                 app.pane_base_index = idx;
             }
         }
-        "codepoint-widths" => { set_codepoint_widths(app, value); }
-        "terminal-overrides" => {
-            app.terminal_overrides = crate::terminal_overrides::split_array(value);
+        // codepoint-widths, status-format, terminal-overrides and their
+        // elements (`status-format[N]`), as for any array option.
+        name if is_stored_array_option(name) => {
+            set_array_option(app, name, value, false)?;
         }
         "mouse" => { app.mouse_enabled = value == "on" || value == "true" || value == "1" || value == "yes"; }
         "bold-is-bright" => {
@@ -822,24 +1444,32 @@ pub(crate) fn apply_set_option(
                 crate::platform::set_process_priority(&app.priority);
             }
         }
+        "sixel" => {
+            if let Some(mode) = crate::types::SixelMode::parse(value) {
+                app.sixel = mode;
+            }
+        }
         "scroll-enter-copy-mode" => { app.scroll_enter_copy_mode = matches!(value, "on" | "true" | "1" | "yes"); }
         "mouse-drag-enter-copy-mode" => { app.mouse_drag_enter_copy_mode = matches!(value, "on" | "true" | "1" | "yes"); }
+        "ctrl-wheel-zoom" => { app.ctrl_wheel_zoom = matches!(value, "on" | "true" | "1" | "yes"); }
         "pwsh-mouse-selection" => { app.pwsh_mouse_selection = matches!(value, "on" | "true" | "1" | "yes"); }
         "mouse-selection" => { app.mouse_selection = matches!(value, "on" | "true" | "1" | "yes"); }
         "mouse-selection-force" => { app.mouse_selection_force = matches!(value, "on" | "true" | "1" | "yes"); }
         "paste-detection" => { app.paste_detection = matches!(value, "on" | "true" | "1" | "yes"); }
         "choose-tree-preview" => { app.choose_tree_preview = matches!(value, "on" | "true" | "1" | "yes"); }
+        // validate_option_value above already refused a bad key with tmux's
+        // "bad key: X" (options.c:1305), so the parse cannot fail here.
         "prefix" => {
-            if let Some(kc) = parse_key_string(value) {
-                app.prefix_key = kc;
+            if let Ok(key) = crate::config::parse_option_key(value, false) {
+                app.prefix_key = key;
                 crate::config::ensure_prefix_self_binding(app);
             }
         }
         "prefix2" => {
-            if value.eq_ignore_ascii_case("none") || value.is_empty() {
+            if value.is_empty() {
                 app.prefix2_key = None;
-            } else if let Some(kc) = parse_key_string(value) {
-                app.prefix2_key = Some(kc);
+            } else if let Ok(key) = crate::config::parse_option_key(value, false) {
+                app.prefix2_key = key;
             }
         }
         "escape-time" => {
@@ -861,6 +1491,9 @@ pub(crate) fn apply_set_option(
             // pane.  warm_pane_sync::for_option_change patches the
             // existing warm pane's parser and walks live panes so the
             // change takes effect immediately (psmux issue #88).
+        }
+        "program-status" => {
+            crate::program_status::set_enabled(app, matches!(value, "on" | "true" | "1" | "yes"));
         }
         "display-time" => {
             if let Ok(ms) = value.parse::<u64>() {
@@ -904,34 +1537,36 @@ pub(crate) fn apply_set_option(
         }
         "status-position" => { app.status_position = value.to_string(); }
         "status-style" => { app.status_style = value.to_string(); }
-        // Deprecated but ubiquitous: map status-bg/status-fg to status-style
-        "status-bg" => {
-            let current = &app.status_style;
-            let filtered: String = current.split(',')
-                .filter(|s| !s.trim().starts_with("bg="))
-                .collect::<Vec<_>>().join(",");
-            app.status_style = if filtered.is_empty() {
-                format!("bg={}", value)
+        // Colour options of their own, as in tmux (options-table.c:1014-1028
+        // at 3.8): kept in the form show prints, and laid over status-style
+        // only when the line is drawn (helpers::status_line_style), so
+        // status-style itself is left as it is. They used to be written into
+        // status-style's bg= and fg= here, which `-u` could not undo and a
+        // later status-style replaced, and the config file never reached.
+        "status-bg" | "status-fg" => {
+            let colour = crate::style::option_colour_name(value)
+                .ok_or_else(|| format!("bad colour: {}", value))?;
+            if option == "status-bg" {
+                app.status_bg = colour;
             } else {
-                format!("{},bg={}", filtered, value)
-            };
-        }
-        "status-fg" => {
-            let current = &app.status_style;
-            let filtered: String = current.split(',')
-                .filter(|s| !s.trim().starts_with("fg="))
-                .collect::<Vec<_>>().join(",");
-            app.status_style = if filtered.is_empty() {
-                format!("fg={}", value)
-            } else {
-                format!("{},fg={}", filtered, value)
-            };
+                app.status_fg = colour;
+            }
         }
         "focus-events" => { app.focus_events = matches!(value, "on" | "true" | "1" | "yes"); }
         "renumber-windows" => { app.renumber_windows = matches!(value, "on" | "true" | "1" | "yes"); }
-        "remain-on-exit" => { app.remain_on_exit = matches!(value, "on" | "true" | "1" | "yes"); }
+        "remain-on-exit" => {
+            if let Some(remain) = crate::types::RemainOnExit::parse(value) {
+                app.remain_on_exit = remain;
+            }
+        }
+        "remain-on-exit-format" => {
+            app.user_options.insert(option.to_string(), value.to_string());
+        }
         "destroy-unattached" => { app.destroy_unattached = matches!(value, "on" | "true" | "1" | "yes"); }
-        "exit-empty" => { app.exit_empty = matches!(value, "on" | "true" | "1" | "yes"); }
+        "exit-empty" => {
+            app.exit_empty = matches!(value, "on" | "true" | "1" | "yes");
+            crate::server::sync_held_marker(app);
+        }
         "set-titles" => { app.set_titles = matches!(value, "on" | "true" | "1" | "yes"); }
         "set-titles-string" => { app.set_titles_string = value.to_string(); }
         "default-command" | "default-shell" => {
@@ -983,10 +1618,10 @@ pub(crate) fn apply_set_option(
         }
         "cursor-style" => { std::env::set_var("PSMUX_CURSOR_STYLE", value); }
         "cursor-blink" => {
+            // Stored only; see the same arm in config.rs for why the DEC
+            // private mode 12 write that used to live here was removed.
             let on = matches!(value, "on"|"true"|"1");
             std::env::set_var("PSMUX_CURSOR_BLINK", if on { "1" } else { "0" });
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), if on { b"\x1b[?12h" } else { b"\x1b[?12l" });
-            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         "pane-border-style" => { app.pane_border_style = value.to_string(); }
         "pane-active-border-style" => { app.pane_active_border_style = value.to_string(); }
@@ -1018,13 +1653,10 @@ pub(crate) fn apply_set_option(
         "allow-passthrough" => { app.allow_passthrough = value.to_string(); }
         "copy-command" => { app.copy_command = value.to_string(); }
         "set-clipboard" => { app.set_clipboard = value.to_string(); }
-        "command-alias" => {
-            // Format: "alias=expansion" e.g. "splitp=split-window"
-            if let Some(pos) = value.find('=') {
-                let alias = value[..pos].trim().to_string();
-                let expansion = value[pos+1..].trim().to_string();
-                app.command_aliases.insert(alias, expansion);
-            }
+        // `command-alias[N]` too: it fell to the catch all below and was kept
+        // as text, so a tmux config's aliases never existed.
+        name if crate::command_alias::is_alias_option(name) => {
+            crate::command_alias::write(&app.command_aliases).set(name, value, false)?;
         }
         "warm-pool-size" => {
             set_warm_pool_size(app, value);
@@ -1076,17 +1708,24 @@ pub(crate) fn apply_set_option(
                 app.session_group = Some(value.to_string());
             }
         }
-        _ => {
-            // Handle status-format[N] patterns
-            if option.starts_with("status-format[") && option.ends_with(']') {
-                if let Ok(idx) = option["status-format[".len()..option.len()-1].parse::<usize>() {
-                    while app.status_format.len() <= idx {
-                        app.status_format.push(String::new());
-                    }
-                    app.status_format[idx] = value.to_string();
-                    return Ok(());
-                }
+        "extended-keys" => {
+            // Kept as text for `show`, and handed to the pane parsers, which
+            // consult it when an application asks for a key mode exactly as
+            // tmux's input.c reads `global_options` (issue #860).
+            app.user_options.insert(option.to_string(), value.to_string());
+            vt100::set_extended_keys_option(extended_keys_option_number(value));
+        }
+        "input-buffer-size" => {
+            // Kept as text for `show`, and handed to the pane parsers, which
+            // hold a sixel DCS to it as tmux's input_input holds its strings
+            // (input.c); tmux's options.c calls input_set_buffer_size the
+            // same way when the option changes.
+            if let Ok(bytes) = value.trim().parse::<usize>() {
+                app.user_options.insert(option.to_string(), value.to_string());
+                vt100::set_input_buffer_size(bytes);
             }
+        }
+        _ => {
             // Store @user-options in dedicated map (NOT environment) to avoid
             // leaking into child shell env vars (#105).
             if option.starts_with('@') {
@@ -1094,16 +1733,20 @@ pub(crate) fn apply_set_option(
             } else if option == "default-terminal" {
                 // tmux sets the TERM env var from this option (#137)
                 app.environment.insert("TERM".to_string(), value.to_string());
-            } else if option.contains('-') {
-                // Options with hyphens (e.g. terminal-overrides, allow-rename)
-                // are tmux config options, NOT environment variables.  Storing
-                // them in app.environment causes PowerShell ParserErrors when
-                // injected via $env:NAME syntax (#137).  Store in user_options.
+            } else if crate::server::option_catalog::is_valid_option_name(option) {
+                // A name tmux's table knows that psmux has no setter for
+                // (visual-silence, lock-command, backspace): kept as text so
+                // `show` reads it back as tmux would. Never the environment,
+                // whatever the spelling: an option is not a shell variable
+                // (#137 for hyphenated names, #846 for plain ones).
                 app.user_options.insert(option.to_string(), value.to_string());
             } else {
-                // Simple names without hyphens are likely real env vars
-                // (set via `set-environment` or plugin compat)
-                app.environment.insert(option.to_string(), value.to_string());
+                // tmux options_match finds no table entry and refuses the
+                // name: cmd-set-option.c:269 "invalid option: %s" (#846).
+                // The old fallback stored a plain name in the environment
+                // map, where `show -gv NAME` read it back and `set -gu NAME`
+                // could not clear it.
+                return Err(format!("invalid option: {}", option));
             }
         }
     }
@@ -1113,14 +1756,174 @@ pub(crate) fn apply_set_option(
 /// Catalog options psmux stores per pane, in the order `show-options -p`
 /// prints them.
 ///
-/// `set-option -p` accepts exactly two names (server/mod.rs
-/// `CtrlReq::SetPaneOption`): `remain-on-exit`, which is a catalog option a
-/// pane can inherit from its window and then the global store, and
-/// `@mouse-force`, which is a USER option. tmux prints a user option from the
+/// `set-option -p` accepts two catalog names ([`apply_set_pane_option`]):
+/// `remain-on-exit` and `remain-on-exit-format`, which a pane can inherit
+/// from its window and then the global store. Everything else it stores is a USER option (`@mouse-force`,
+/// and since #728 any `@name`). tmux prints a user option from the
 /// table's own entries (cmd-show-options.c:249-254, the `options_table_entry(o)
 /// == NULL` walk) and never invents an inherited one for it, so only the
 /// catalog name belongs here.
-pub(crate) const PANE_OPTION_NAMES: &[&str] = &["remain-on-exit"];
+pub(crate) const PANE_OPTION_NAMES: &[&str] = &["remain-on-exit", "remain-on-exit-format"];
+
+/// Resolve a `set-option -p` / `show-options -p` target to the pane it names.
+///
+/// `raw` is "" for the active pane, or a `%N` / `N` pane id. The TCP routes
+/// resolve and focus a richer spelling before they get here (connection.rs
+/// `pane_scope_target`), but the command prompt and config route hand over
+/// what was typed, so a `sess:win.pane` spec is resolved like any other pane
+/// target rather than silently meaning the active pane.
+pub(crate) fn resolve_option_target_pane<'a>(
+    app: &'a mut AppState,
+    raw: &str,
+) -> Option<&'a mut crate::types::Pane> {
+    let raw = raw.trim().trim_matches('"');
+    if raw.is_empty() {
+        let window = app.windows.get_mut(app.active_idx)?;
+        return crate::tree::active_pane_mut(&mut window.root, &window.active_path);
+    }
+    let id = match raw.trim_start_matches('%').parse::<usize>() {
+        Ok(id) => id,
+        Err(_) => {
+            let (window_pos, path) = crate::window_ops::resolve_pane_spec(app, raw).ok()?;
+            let window = app.windows.get(window_pos)?;
+            crate::tree::get_active_pane_id_at_path(&window.root, &path)?
+        }
+    };
+    crate::tree::find_pane_mut_by_id_global(app, id)
+}
+
+/// The whole of `set-option -p [-u|-a|-o] [-q] [-t pane] <name> [value]`,
+/// shared by the TCP/CLI routes, the in-TUI command prompt and the config
+/// file so every route lands the same write (#728).
+///
+/// tmux keeps an options table on every pane and puts ANY `@name` user option
+/// there (cmd-set-option.c with `-p` picks `wp->options`; a user option has no
+/// table entry so it takes the scope of the flags). `#{@name}` for that pane
+/// then resolves pane, window, session, global in that order (options.c
+/// `options_get` walks `oo->parent`). psmux used to accept only
+/// `remain-on-exit` and `@mouse-force` here and refused every other user
+/// option, which broke `omx team` and the Claude Code teammate backend.
+///
+/// Semantics, each verified against tmux 3.4:
+/// * `-u` removes the pane's own entry (an absent one is not an error), so the
+///   pane inherits again.
+/// * `-a` appends to the pane's OWN value only (options_set_string looks the
+///   name up with options_get_only), never to an inherited one.
+/// * `-o` on a name the pane already owns is `already set: <name>`, silent
+///   under `-q`.
+/// * A non `@` name other than the per pane catalog options psmux implements
+///   stays a loud refusal, never a silently stored no-op (#580).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_set_pane_option(
+    app: &mut AppState,
+    target: &str,
+    option: &str,
+    value: &str,
+    unset: bool,
+    append: bool,
+    only_if_unset: bool,
+    quiet: bool,
+) -> String {
+    let Some(pane) = resolve_option_target_pane(app, target) else {
+        return format!("ERROR: can't find pane: {}", target);
+    };
+    let store = &mut pane.pane_options;
+    match option {
+        "remain-on-exit" | "@mouse-force" => {
+            // These two predate the general store and keep their validation.
+            // An empty value without -u still means "unset", as it always did.
+            if unset || value.is_empty() {
+                store.remove(option);
+                return String::new();
+            }
+            let valid = if option == "remain-on-exit" {
+                crate::types::RemainOnExit::parse(value).is_some()
+            } else {
+                matches!(value, "on" | "off" | "1" | "0" | "true" | "false" | "yes" | "no")
+            };
+            if !valid {
+                return if option == "remain-on-exit" {
+                    format!("ERROR: set-option -p remain-on-exit: bad value '{}' (want on, off, failed, key or failed-key)", value)
+                } else {
+                    format!("ERROR: set-option -p @mouse-force: bad value '{}' (want on or off)", value)
+                };
+            }
+            if only_if_unset && store.contains_key(option) {
+                return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+            }
+            store.insert(option.to_string(), value.to_string());
+            String::new()
+        }
+        // tmux's window and pane option (options-table.c:1710): a pane's own
+        // text wins over its window's. An empty value is a real value here,
+        // which writes nothing on the dead pane, so only -u removes it.
+        "remain-on-exit-format" => {
+            if unset {
+                store.remove(option);
+                return String::new();
+            }
+            if only_if_unset && store.contains_key(option) {
+                return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+            }
+            let stored = if append {
+                format!("{}{}", store.get(option).map(String::as_str).unwrap_or(""), value)
+            } else {
+                value.to_string()
+            };
+            store.insert(option.to_string(), stored);
+            String::new()
+        }
+        name if name.starts_with('@') && name.len() > 1 => {
+            if unset {
+                store.remove(name);
+                return String::new();
+            }
+            if only_if_unset && store.contains_key(name) {
+                return if quiet { String::new() } else { format!("ERROR: already set: {}", name) };
+            }
+            let stored = if append {
+                format!("{}{}", store.get(name).map(String::as_str).unwrap_or(""), value)
+            } else {
+                value.to_string()
+            };
+            store.insert(name.to_string(), stored);
+            String::new()
+        }
+        // Loud refusal, never a silent stored no-op: the Claude Code teammate
+        // backend checked nothing but exit codes and a swallowed pane option
+        // looked exactly like success (#580).
+        other => format!(
+            "ERROR: pane-scoped option '{}' is not supported (supported: remain-on-exit, remain-on-exit-format, @mouse-force, any @user option)",
+            other
+        ),
+    }
+}
+
+/// A pane's own value for a user option, then the value it inherits.
+///
+/// tmux resolves `#{@name}` for a pane through its options table, whose parent
+/// chain is the window's table and then `global_w_options`, and only then
+/// through the session's table and `global_s_options` (format.c format_find).
+/// psmux keeps the same order: the pane, the window (`setw @name`), the global
+/// window table (`set -gw @name`), then `user_options`, which holds both the
+/// session and the global session values (a psmux server holds one session).
+pub(crate) fn pane_user_option(
+    app: &AppState,
+    window: Option<&crate::types::Window>,
+    pane: Option<&crate::types::Pane>,
+    name: &str,
+) -> Option<String> {
+    if let Some(value) = pane.and_then(|p| p.pane_options.get(name)) {
+        return Some(value.clone());
+    }
+    if let Some(value) = window.and_then(|w| w.window_options.get(name)) {
+        return Some(value.clone());
+    }
+    if let Some(value) = app.global_window_user_options.get(name) {
+        return Some(value.clone());
+    }
+    app.user_options.get(name).cloned()
+}
 
 /// Body of `show-options -p [-A]` for one pane.
 ///
@@ -1222,13 +2025,50 @@ where
     String::new()
 }
 
+/// [`select_pane_option_line`] plus tmux's verdict on a user option the pane
+/// does not have (#728).
+///
+/// tmux 3.4 cmd-show-options.c: when the named option is not found and the
+/// name starts with `@`, `-q` prints nothing at exit 0 and anything else is
+/// `invalid option: @name` at exit 1. A catalog name the pane does not own
+/// still prints nothing, which is what the #647 contract already does.
+pub(crate) fn pane_option_query_reply<F>(
+    listing: &str,
+    name: &str,
+    values_only: bool,
+    include_inherited: bool,
+    quiet: bool,
+    inherited: F,
+) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let out = select_pane_option_line(listing, name, values_only, include_inherited, inherited);
+    if out.is_empty() && name.starts_with('@') && !quiet {
+        return format!("ERROR: invalid option: {}\n", name);
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue647_show_options_value.rs"]
 mod tests_issue647_show_options_value;
 
 #[cfg(test)]
+#[path = "../../tests-rs/test_issue728_pane_user_options.rs"]
+mod tests_issue728_pane_user_options;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue803_session_options.rs"]
+mod tests_issue803_session_options;
+
+#[cfg(test)]
 #[path = "../../tests-rs/test_issue648_window_scoped_options.rs"]
 mod tests_issue648_window_scoped_options;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue795_followup_scope.rs"]
+mod tests_issue795_followup_scope;
 
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue655_show_options_window_listing.rs"]
@@ -1249,3 +2089,23 @@ mod tests_issue535_setoption_no_value;
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue559_monitor_silence_options.rs"]
 mod tests_issue559_monitor_silence_options;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue923_remain_on_exit.rs"]
+mod tests_issue923_remain_on_exit;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue919_input_buffer_size.rs"]
+mod tests_issue919_input_buffer_size;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_codepoint_widths_array.rs"]
+mod tests_codepoint_widths_array;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue947_status_format_array.rs"]
+mod tests_issue947_status_format_array;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue948_status_line_options.rs"]
+mod tests_issue948_status_line_options;

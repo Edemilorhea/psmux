@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod types;
+mod terminal_features;
 mod platform;
 mod cli;
 mod session;
@@ -16,14 +17,20 @@ mod render_state;
 mod rendering;
 mod config;
 mod commands;
+mod run_shell;
 mod pane;
+mod pipe_pane;
 mod warm_pane_sync;
 mod warm_trace;
 mod popup;
 mod pane_border;
 mod clipboard;
 mod copy_mode;
+mod grid_reader;
+mod mouse_keys;
+mod copy_prompt;
 mod input;
+mod extended_keys;
 mod layout;
 mod window_ops;
 mod util;
@@ -32,20 +39,32 @@ mod help;
 mod server;
 mod preview;
 mod client;
+mod sixel;
 mod ssh_input;
+mod console_tap;
+mod confirm;
 mod debug_log;
 mod control;
+mod scrollback;
+mod control_ring;
 mod resize_window;
 mod proxy_pane;
 mod cross_session;
 mod cross_session_server;
 mod paths;
 mod client_env;
+mod client_frame_queue;
+mod frame_oneshot;
 mod timer_res;
 mod pty_trace;
 mod startup_trace;
 mod wsl_path;
 mod terminal_overrides;
+mod command_alias;
+mod option_array;
+mod socket_path;
+mod environ;
+mod program_status;
 
 use std::io::{self, Write, Read as _, BufRead as _, IsTerminal};
 use std::time::Duration;
@@ -56,7 +75,6 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use crossterm::terminal::{enable_raw_mode, disable_raw_mode};
 use crossterm::{execute};
-use crossterm::cursor::{EnableBlinking, DisableBlinking};
 use crossterm::event::{EnableMouseCapture, DisableMouseCapture, EnableBracketedPaste, DisableBracketedPaste};
 
 use crate::platform::enable_virtual_terminal_processing;
@@ -196,7 +214,7 @@ fn cli_pane_index_exists(idx_spec: &str) -> Option<bool> {
 /// its window identity (a bare `list-panes` is scoped to the ACTIVE window,
 /// which is not necessarily the target). Issue #554: needed because focus
 /// commands (select-pane/select-window) use the permanent focus path, which
-/// has no reply channel — the server-side FocusTargetTemp check that covers
+/// has no reply channel, so the server-side ValidateTarget check that covers
 /// targeted commands never runs for them, so a stale numeric pane index in
 /// an explicit window had no error signal at all.
 fn cli_pane_index_exists_in_window(window_spec: &str, idx_spec: &str) -> Option<bool> {
@@ -232,7 +250,7 @@ fn cli_pane_index_exists_in_window(window_spec: &str, idx_spec: &str) -> Option<
 /// definitively does not resolve. Conservative by design: relative/special
 /// specifiers (+, -, ^, !, $, {, *, =) are never validated, and an
 /// unreachable server (None from the validators) never blocks the command.
-/// The server-side FocusTargetTemp check independently prevents execution
+/// The server-side ValidateTarget check independently prevents execution
 /// against the wrong window for anything not validated here.
 /// Return the sessions in this namespace that contain the given `%<id>` pane id.
 ///
@@ -450,6 +468,12 @@ fn cli_validate_window_pane_target(ns: Option<&str>) {
                 eprintln!("psmux: can't find pane: {}", p);
                 std::process::exit(1);
             }
+            if p.chars().all(|c| c.is_ascii_digit())
+                && cli_pane_index_exists_in_window(win_part, p) == Some(false)
+            {
+                eprintln!("psmux: can't find pane: {}", p);
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -493,13 +517,18 @@ fn cli_validate_window_pane_target(ns: Option<&str>) {
                     eprintln!("psmux: can't find pane: {}", p);
                     std::process::exit(1);
                 }
+            } else if win_part.is_empty() {
+                if cli_pane_index_exists(p) == Some(false) {
+                    eprintln!("psmux: can't find pane: {}", p);
+                    std::process::exit(1);
+                }
             } else if !win_part.is_empty()
                 && !special(win_part)
                 && cli_pane_index_exists_in_window(win_part, p) == Some(false)
             {
                 // Numeric pane index inside an explicit window (issue #554).
                 // Targeted commands get this from the server-side
-                // FocusTargetTemp check, but focus commands (select-pane)
+                // ValidateTarget check, but focus commands (select-pane)
                 // take the permanent focus path with no reply channel, so
                 // the CLI must resolve it for an exit-code signal.
                 eprintln!("psmux: can't find pane: {}", p);
@@ -553,6 +582,22 @@ fn probe_session_alive(session_name: &str) -> bool {
 /// reading cannot starve a healthy-but-busy server.
 fn probe_session_alive_strict(session_name: &str) -> bool {
     probe_session_alive_inner(session_name, false)
+}
+
+/// A handle on the server behind `port_path`, from its `.pid` anchor, opened
+/// only when the recorded creation time proves the pid is still that server
+/// (a recycled pid must never be waited on in its place).
+fn kill_session_exit_waiter(port_path: &str) -> Option<crate::platform::ExitWaiter> {
+    let pid_path = std::path::Path::new(port_path).with_extension("pid");
+    let (pid, recorded) = crate::session::parse_pid_file_contents(&std::fs::read_to_string(pid_path).ok()?)?;
+    let recorded = recorded?;
+    let waiter = crate::platform::ExitWaiter::open(pid)?;
+    // Checked after the open, so the handle is known to be the process whose
+    // creation time matched.
+    if crate::platform::process_kill::process_creation_time(pid)? != recorded {
+        return None;
+    }
+    Some(waiter)
 }
 
 fn probe_session_alive_inner(session_name: &str, connect_failure_means_alive: bool) -> bool {
@@ -704,12 +749,241 @@ fn build_send_paste_control(cmd_args: &[&str]) -> io::Result<String> {
     Ok(format!("send-paste {}\n", payload))
 }
 
+/// Send `line` to the server of every live session in the namespace and keep
+/// each one that answered, in session name order (issue #724). tmux has one
+/// server for all of them; psmux has one per session, so a server wide query
+/// is a fan out. The routing variables are restored afterwards.
+fn query_every_session(ns: Option<&str>, line: &str) -> Vec<(String, String)> {
+    let saved_session = env::var("PSMUX_TARGET_SESSION").ok();
+    let saved_full = env::var("PSMUX_TARGET_FULL").ok();
+    env::remove_var("PSMUX_TARGET_FULL");
+    let mut out = Vec::new();
+    for name in crate::session::list_session_names_ns(ns) {
+        env::set_var("PSMUX_TARGET_SESSION", &name);
+        if let Ok(text) = send_control_with_response(line.to_string()) {
+            out.push((name, text));
+        }
+    }
+    match saved_session {
+        Some(v) => env::set_var("PSMUX_TARGET_SESSION", v),
+        None => env::remove_var("PSMUX_TARGET_SESSION"),
+    }
+    if let Some(v) = saved_full { env::set_var("PSMUX_TARGET_FULL", v); }
+    out
+}
+
+/// The tty a client `-t` names, if it names a client: a tty path as given, or
+/// `%N` for `/dev/pts/N`. Anything else is not a client spec.
+fn client_target_tty(target: &str) -> Option<String> {
+    match target.strip_prefix('%') {
+        Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => Some(format!("/dev/pts/{}", n)),
+        _ if target.starts_with('/') => Some(target.to_string()),
+        _ => None,
+    }
+}
+
+/// The session (port file base name) whose server has the client `spec`
+/// attached, by name or tty as tmux's cmd_find_client accepts them.
+fn session_holding_client(ns: Option<&str>, spec: &str) -> Option<String> {
+    let line = format!("list-clients -F {}\n", crate::util::quote_arg("#{client_name}"));
+    query_every_session(ns, &line)
+        .into_iter()
+        .find(|(_, text)| text.lines().any(|tty| crate::cli::client_spec_matches(tty.trim(), spec)))
+        .map(|(name, _)| name)
+}
+
+/// A CLI command list (see [`crate::cli::split_cli_command_list`]): `args`
+/// cut to its first command, and the one line the whole list goes to the
+/// server as. `None` dispatches `args` whole, as before. Control mode reads
+/// its commands from stdin and keeps its argv.
+fn split_command_list_args(args: &[String]) -> Option<(Vec<String>, CommandList)> {
+    let index = process_command_index(args)?;
+    if args[1..index].iter().any(|a| a == "-C" || a == "-CC") {
+        return None;
+    }
+    let (first, queued) = crate::cli::split_cli_command_list(&args[index..])?;
+    let mut cut = args[..index].to_vec();
+    cut.extend(first.iter().cloned());
+    let mut commands = vec![first];
+    commands.extend(queued);
+    Some((
+        cut,
+        CommandList {
+            commands,
+            globals: args[1..index].to_vec(),
+            target_session: env::var_os("PSMUX_TARGET_SESSION"),
+            target_full: env::var_os("PSMUX_TARGET_FULL"),
+        },
+    ))
+}
+
+/// A CLI command list, every command (the first included), with what running
+/// one of them as its own invocation needs: the global flags (`-L ns`, ...)
+/// and the routing variables as this process found them, before the first
+/// command's routing rewrote them.
+struct CommandList {
+    commands: Vec<Vec<String>>,
+    globals: Vec<String>,
+    target_session: Option<std::ffi::OsString>,
+    target_full: Option<std::ffi::OsString>,
+}
+
+/// Run `commands` of a list after the session `routed_base` was chosen for
+/// them: the leading run that stays on that session goes down ONE connection
+/// as one line (the server's connection loop runs them in order and stops at
+/// the first that fails), and every command from the first that leaves it
+/// ([`crate::cli::command_list_shares_session`]) runs as its own invocation
+/// of this binary, with its own routing and client side arm, as the CLI runs
+/// it alone. `first_is_routed`: `commands[0]` is the command this process
+/// already routed to `routed_base`. What the commands print goes to stdout,
+/// their errors to stderr. Returns the exit status: 0, or that of the first
+/// command that failed, after which nothing else runs (tmux cmd-queue.c).
+fn run_command_list_on(
+    list: &CommandList,
+    commands: &[Vec<String>],
+    routed_base: &str,
+    first_is_routed: bool,
+    ns: Option<&str>,
+) -> i32 {
+    let mut shared = usize::from(first_is_routed && !commands.is_empty());
+    while shared < commands.len()
+        && crate::cli::command_list_shares_session(&commands[shared], ns, routed_base)
+    {
+        shared += 1;
+    }
+    if shared > 0 {
+        // Spawning commands of the list give their panes this client's PATH
+        // (#829), as each would run alone.
+        let path = env::var_os("PATH");
+        let with_path: Vec<Vec<String>> = commands[..shared]
+            .iter()
+            .map(|c| crate::cli::with_client_path(c, path.as_deref()))
+            .collect();
+        let line = crate::cli::command_list_wire_line(&with_path[0], &with_path[1..]);
+        let reply = match send_control_with_response(format!("{}\n", line)) {
+            Ok(reply) => reply,
+            Err(e) => {
+                eprintln!("psmux: {}", e);
+                return 1;
+            }
+        };
+        let (out, errors) = crate::cli::command_list_reply(&reply);
+        let _ = io::stdout().write_all(out.as_bytes());
+        let _ = io::stdout().flush();
+        if !errors.is_empty() {
+            for error in errors {
+                eprintln!("psmux: {}", error);
+            }
+            return 1;
+        }
+    }
+    for command in &commands[shared..] {
+        let status = run_list_command_alone(list, command);
+        if status != 0 {
+            return status;
+        }
+    }
+    0
+}
+
+/// The commands after a `new-session` in a CLI command list, run on the
+/// session it created (or, with `-A`, found): `session_base` is its registry
+/// base. A `-t` new-session's group target is not their default target.
+/// Returns the exit status (0 when there is no list).
+fn run_new_session_list(list: Option<&CommandList>, session_base: &str, ns: Option<&str>) -> i32 {
+    let Some(list) = list else { return 0 };
+    env::set_var("PSMUX_TARGET_SESSION", session_base);
+    env::remove_var("PSMUX_TARGET_FULL");
+    run_command_list_on(list, &list.commands[1..], session_base, false, ns)
+}
+
+/// One command of a list as its own invocation of this binary: the same
+/// global flags, the routing variables this process started with, and the
+/// terminal's stdio, so it behaves exactly as `psmux <command>` would.
+fn run_list_command_alone(list: &CommandList, command: &[String]) -> i32 {
+    let exe = env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
+    let mut child = std::process::Command::new(exe);
+    child.args(&list.globals).args(command);
+    for (key, value) in [
+        ("PSMUX_TARGET_SESSION", &list.target_session),
+        ("PSMUX_TARGET_FULL", &list.target_full),
+    ] {
+        match value {
+            Some(v) => { child.env(key, v); }
+            None => { child.env_remove(key); }
+        }
+    }
+    let _ = io::stdout().flush();
+    match child.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("psmux: {}", e);
+            1
+        }
+    }
+}
+
+/// `psmux <alias> ...` for a `command-alias`. The client keeps no alias table,
+/// so it asks the server, as tmux's client leaves a name it cannot parse to
+/// the server's parser. The alias's commands go through [`run_main_with`]
+/// again, in this process, with the same global flags, so each takes its own
+/// client side arm (`display -p`, `attach`, a command list) without paying
+/// for a second process start. That run is marked expanded, so a name still
+/// unknown there is not looked up again (tmux expands an alias once).
+/// None when `args[index]` is no alias. When no server answers the lookup
+/// the error is returned, as tmux's client reports "no server running" for
+/// a name it could not parse (client.c).
+fn run_cli_alias(args: &[String], index: usize) -> Option<io::Result<()>> {
+    // The table is the server's, not the command's target's: the -t is for
+    // the alias's command to resolve in the run below. Scoped to it, a pane
+    // the routed session does not hold made the query fail and the alias an
+    // unknown command; a session that does not exist leaves the routing too.
+    let saved_full = env::var("PSMUX_TARGET_FULL").ok();
+    env::remove_var("PSMUX_TARGET_FULL");
+    let query = || send_control_with_response("show-options -s command-alias\n".to_string());
+    // When neither answers, the routed attempt's error is the one to show:
+    // it names the namespace and session the command was aimed at.
+    let reply = query().or_else(|first| {
+        let saved_session = env::var("PSMUX_TARGET_SESSION").ok();
+        env::remove_var("PSMUX_TARGET_SESSION");
+        let reply = query();
+        if let Some(v) = saved_session { env::set_var("PSMUX_TARGET_SESSION", v); }
+        reply.map_err(|_| first)
+    });
+    if let Some(v) = saved_full { env::set_var("PSMUX_TARGET_FULL", v); }
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(e) => return Some(Err(e)),
+    };
+    let commands = crate::command_alias::from_show_output(&reply).expand(&args[index..])?;
+    let mut argv: Vec<String> = Vec::new();
+    for words in &commands {
+        if !argv.is_empty() {
+            argv.push(";".to_string());
+        }
+        argv.extend(words.iter().cloned());
+    }
+    if argv.is_empty() {
+        return Some(Ok(()));
+    }
+    let mut full: Vec<String> = args[..index].to_vec();
+    full.extend(argv);
+    Some(run_main_with(full, true))
+}
+
 fn main() {
     crate::startup_trace::mark("cli.entry");
     if let Err(e) = run_main() {
         // Print a user-friendly error message instead of Rust's Debug format
         // which shows "Error: Custom { kind: Other, error: \"...\" }"  (fixes #47)
-        let msg = e.to_string();
+        let mut msg = e.to_string();
+        // Under `-S` the routing base is an internal `sock-<hash>__<session>`
+        // name; say which socket had no server, as tmux does (#730).
+        if let Some(path) = crate::socket_path::cli_socket_path() {
+            if msg.starts_with("no server running on session '") {
+                msg = format!("no server running on {}", path);
+            }
+        }
         eprintln!("psmux: {}", msg);
         std::process::exit(1);
     }
@@ -864,15 +1138,242 @@ fn surface_config_warnings(since_epoch: u64, detached: bool) {
         eprintln!("psmux:   {}", w);
     }
 }
+/// Make sure namespace `ns` has its `__warm__` standby (`warm_base`) running,
+/// spawning one if not. With `wait`, return only once it answers commands,
+/// because `start-server` is about to hand it its queued commands (#734).
+fn ensure_standby_server(ns: Option<&str>, warm_base: &str, wait: bool) -> io::Result<()> {
+    let warm_port_path = crate::paths::port_file(warm_base);
+    let answering = || -> bool {
+        let Some(port) = std::fs::read_to_string(&warm_port_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+        else {
+            return false;
+        };
+        let Some(key) = crate::session::read_session_key(warm_base).ok().filter(|k| !k.is_empty()) else {
+            return false;
+        };
+        let addr = format!("127.0.0.1:{}", port);
+        matches!(
+            crate::session::send_auth_cmd_response(&addr, &key, b"display-message -p '#{pid}'\n"),
+            Ok(ref r) if r.trim().parse::<u32>().is_ok()
+        )
+    };
+    let reachable = std::fs::read_to_string(&warm_port_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .map(|port| {
+            std::net::TcpStream::connect_timeout(
+                &format!("127.0.0.1:{}", port).parse().unwrap(),
+                Duration::from_millis(100),
+            )
+            .is_ok()
+        })
+        .unwrap_or(false);
+    let mut spawned_pid: Option<u32> = None;
+    if !reachable {
+        // Clean up a stale port file if any, then spawn the standby.
+        let _ = std::fs::remove_file(&warm_port_path);
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
+        let mut server_args: Vec<String> = vec!["server".into(), "-s".into(), "__warm__".into()];
+        if let Some(l) = ns {
+            server_args.push("-L".into());
+            server_args.push(l.to_string());
+        }
+        // Detect terminal size for the warm server
+        if let Ok((tw, th)) = crossterm::terminal::size() {
+            let h = th.saturating_sub(1);
+            if tw > 0 && h > 0 {
+                server_args.push("-x".into());
+                server_args.push(tw.to_string());
+                server_args.push("-y".into());
+                server_args.push(h.to_string());
+            }
+        }
+        #[cfg(windows)]
+        {
+            spawned_pid = Some(crate::platform::spawn_server_hidden(&exe, &server_args)?);
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new(&exe);
+            for a in &server_args { cmd.arg(a); }
+            cmd.stdin(std::process::Stdio::null());
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
+            let child = cmd.spawn().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to spawn warm server: {e}")))?;
+            spawned_pid = Some(child.id());
+        }
+    }
+    if !wait {
+        return Ok(());
+    }
+    // Same bound as new-session's readiness wait: a healthy server answers in
+    // well under a second, and a dead one is caught by the pid check.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if answering() {
+            return Ok(());
+        }
+        if let Some(pid) = spawned_pid {
+            if !crate::platform::process_is_alive(pid) {
+                break;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!("psmux: server failed to start");
+    std::process::exit(1);
+}
+
+/// Whether a std handle (-10 stdin, -11 stdout, -12 stderr) is a real Windows
+/// console. Unlike `is_terminal()`, an MSYS2 or Cygwin pty pipe is not one.
+#[cfg(windows)]
+fn std_handle_is_console(id: i32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut std::ffi::c_void;
+        fn GetConsoleMode(h: *mut std::ffi::c_void, m: *mut u32) -> i32;
+    }
+    let mut mode = 0u32;
+    unsafe { GetConsoleMode(GetStdHandle(id as u32), &mut mode) != 0 }
+}
+
+/// The CLI's run-shell as psmux ran it before the native reply, for when no
+/// server is reachable or it is from an older psmux (nothing has been sent to
+/// it). A plain foreground command runs here and takes its exit code; a
+/// command with a format, or any `-b`, goes to the server as the legacy line;
+/// with no server those run here too, the format text unexpanded.
+fn run_shell_legacy_cli(parsed: &crate::commands::RunShellArgs, shell_cmd_str: &str) -> io::Result<()> {
+    let background = parsed.background;
+    let delay = parsed.delay;
+    if shell_cmd_str.trim().is_empty() {
+        // `-d` with no command only waits (cmd-run-shell.c:125).
+        if let Some(delay) = delay {
+            if !background {
+                std::thread::sleep(delay);
+            }
+        }
+        return Ok(());
+    }
+    if crate::commands::cli_run_shell_goes_to_server(shell_cmd_str, background) {
+        let line = crate::commands::cli_run_shell_legacy_line(
+            background, delay, parsed.cwd.as_deref(), shell_cmd_str);
+        match crate::session::send_control_with_response_wait(line) {
+            Ok(resp) => {
+                if !resp.is_empty() {
+                    io::stdout().write_all(resp.as_bytes())?;
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("run-shell: {} (running without format expansion)", e);
+            }
+        }
+    }
+    let shell_cmd = crate::util::expand_run_shell_path(shell_cmd_str);
+    let job_env = crate::commands::fetch_server_job_environment();
+    let cwd = crate::commands::resolve_run_shell_cwd(parsed.cwd.as_deref());
+    let build = |cmd: &str| {
+        let mut c = crate::commands::build_run_shell_command(cmd, cwd.as_deref());
+        if let Some(env) = &job_env {
+            crate::commands::apply_server_job_environment(&mut c, env);
+        }
+        c
+    };
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+    if background {
+        let mut c = build(&shell_cmd);
+        crate::commands::null_job_output(&mut c);
+        if let Err(e) = c.spawn() {
+            eprintln!("run-shell: {}: {}", shell_cmd, e);
+            std::process::exit(1);
+        }
+        Ok(())
+    } else {
+        let output = build(&shell_cmd).output()?;
+        write_shell_output(io::stdout(), -11, &output.stdout)?;
+        write_shell_output(io::stderr(), -12, &output.stderr)?;
+        std::process::exit(output.status.code().unwrap_or(0));
+    }
+}
+
+fn write_shell_output(mut stream: impl Write, _std_handle: i32, bytes: &[u8]) -> io::Result<()> {
+    // Windows console stdio requires UTF-8. Redirected output, an MSYS2 pty
+    // pipe included, retains the child's bytes.
+    #[cfg(windows)]
+    if std_handle_is_console(_std_handle) {
+        return stream.write_all(String::from_utf8_lossy(bytes).as_bytes());
+    }
+    stream.write_all(bytes)
+}
+
 fn run_main() -> io::Result<()> {
+    run_main_with(env::args().collect(), false)
+}
+
+/// One CLI run over `argv` (program name first). `alias_expanded` is set on
+/// the run that carries a `command-alias`'s commands (run_cli_alias).
+fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
     // `-L=foo` first (flag_equals), then `-Lfoo` (attached globals), then
     // command-level `-tname` (attached target): running attached passes
     // first would mis-split `-L=foo` into `-L` + `=foo`.
     let args: Vec<String> = crate::cli::normalize_attached_target_flag(
         crate::cli::normalize_attached_global_args(
-            crate::cli::normalize_flag_equals(env::args().collect()),
+            crate::cli::normalize_flag_equals(argv),
         ),
     );
+    // `psmux a \; b`: from here on `args` is the first command alone, which
+    // decides routing and the client side target check; the whole list goes
+    // to the server as one line just before dispatch (run_command_list).
+    let (mut args, command_list) = match split_command_list_args(&args) {
+        Some((first, list)) => (first, Some(list)),
+        None => (args, None),
+    };
+    // `-t s:1.` is `-t s:1` (tmux reads an empty pane part as none), for the
+    // command's own targets and a global `-t` before it, so routing, the
+    // target checks below and the line sent to the server all see one form.
+    // A list's later commands are canonicalized by the server.
+    if let Some(index) = process_command_index(&args) {
+        // A command whose arm reads flags as exact tokens gets its clusters
+        // split first, so `new-window -dt :1` and `kill-window -at :1` reach
+        // routing, the arm and the server as `-d -t :1` and `-a -t :1` (#938).
+        if let Some(split) = crate::cli::split_command_flag_clusters(&args[index], &args[index + 1..]) {
+            args.truncate(index + 1);
+            args.extend(split);
+        }
+        crate::cli::canonicalize_target_values(&mut args[index..]);
+        let mut i = 1;
+        while i + 1 < index {
+            if args[i] == "-t" {
+                if let Some(v) = crate::cli::drop_empty_pane_part(&args[i + 1]) {
+                    args[i + 1] = v;
+                }
+            }
+            i += if matches!(args[i].as_str(), "-t" | "-L" | "-f" | "-S") { 2 } else { 1 };
+        }
+    }
+    // A list led by a command that runs alone (`ls \; ...`, `run-shell ...
+    // \; ...`) runs command by command, each its own invocation, before this
+    // process routes anything. new-session runs its own arm and then the rest
+    // on the session it made (see the new-session arm).
+    if let Some(list) = &command_list {
+        let first = list.commands[0][0].as_str();
+        if crate::cli::command_list_runs_alone(first) && !matches!(first, "new-session" | "new") {
+            for command in &list.commands {
+                let status = run_list_command_alone(list, command);
+                if status != 0 {
+                    std::process::exit(status);
+                }
+            }
+            return Ok(());
+        }
+    }
 
     // Issue #635: a value-taking flag with NO value must be rejected before
     // anything else happens, exactly as tmux's arguments.c does. This must be
@@ -905,9 +1406,12 @@ fn run_main() -> io::Result<()> {
     // IMPORTANT: Only recognize -L as a global flag when it appears BEFORE the subcommand.
     // This avoids conflict with subcommand flags (e.g. select-pane -L, resize-pane -L).
     let mut l_socket_name: Option<String> = None;
+    let mut s_socket_path: Option<String> = None;
     let mut f_config_file: Option<String> = None;
     let mut precommand_target: Option<String> = None;
     let mut control_mode: u8 = 0; // 0=off, 1=-C (echo), 2=-CC (no echo)
+    // `-f scrollback` on attach-session or new-session (crate::scrollback).
+    let mut scrollback: Option<crate::cli::ClientFlags> = None;
     {
         let mut i = 1; // skip binary name
         while i < args.len() {
@@ -928,7 +1432,8 @@ fn run_main() -> io::Result<()> {
                 precommand_target = Some(args[i + 1].clone());
                 i += 2;
             } else if arg == "-S" && i + 1 < args.len() {
-                i += 2; // skip other global flag-value pairs
+                s_socket_path = Some(args[i + 1].clone());
+                i += 2;
             } else if arg.starts_with('-') {
                 i += 1; // skip single global flags (e.g. -v, -V)
             } else {
@@ -936,6 +1441,38 @@ fn run_main() -> io::Result<()> {
             }
         }
     }
+
+    // A `-L` name starts the file name of every registry entry it holds, so a
+    // character Windows cannot keep in a file name (`-L x:y`) wrote the
+    // entries where nothing finds them and orphaned the server. Refuse it
+    // before anything is spawned or written.
+    if let Some(msg) = l_socket_name.as_deref().and_then(crate::session::invalid_socket_name_error) {
+        eprintln!("psmux: {}", msg);
+        std::process::exit(1);
+    }
+
+    // Issue #730: `-S <path>` names a server just as `-L` does, and wins over
+    // `-L` like tmux (tmux.c main: a path, when given, is used as is and the
+    // label is never expanded). It used to be skipped here, so every `-S`
+    // command reached the DEFAULT server, `kill-server` included. The path is
+    // exported for the server this client may spawn, which reports it as
+    // `#{socket_path}`. The variable is not cleared when `-S` is absent: the
+    // `server` invocation a client spawns carries only `-L <ns>` and reads it
+    // from here, and a server trusts it only when it hashes to its own
+    // namespace, so a copy inherited from anywhere else is inert.
+    if let Some(path) = s_socket_path.as_deref() {
+        match crate::socket_path::namespace_for_socket_path(path, &crate::paths::psmux_dir()) {
+            Ok(ns) => l_socket_name = ns,
+            Err(e) => {
+                eprintln!("psmux: {}", e);
+                std::process::exit(1);
+            }
+        }
+        env::set_var(crate::socket_path::SOCKET_PATH_ENV, path);
+        crate::socket_path::set_cli_socket_path(path);
+    }
+    // What `no server running on ...` names: the `-S` path when one was given.
+    let shown_socket: Option<String> = s_socket_path.clone();
 
     // Set PSMUX_CONFIG_FILE if -f was provided, so load_config() picks it up.
     if let Some(ref cf) = f_config_file {
@@ -955,8 +1492,17 @@ fn run_main() -> io::Result<()> {
     // hijack the current session. See issue #485.
     let command_index = process_command_index(&args);
     let target_position = command_index.and_then(|index| process_target_position(&args, index));
+    // command-prompt's -t names a client (cmd-command-prompt.c:84) and its own
+    // arm routes and forwards it, so it stays on the line (#789 follow up).
+    // set-buffer's own -t (not one before the command) names a client,
+    // CMD_CLIENT_TFLAG|CMD_CLIENT_CANFAIL in cmd-set-buffer.c:40. Its arm
+    // sends it on, so the server can refuse one that names another session.
+    let set_buffer_own_target = command_index.is_some_and(|index| {
+        matches!(args[index].as_str(), "set-buffer" | "setb")
+            && target_position.is_some_and(|position| position > index)
+    });
     let strip_target_position = command_index
-        .filter(|index| !matches!(args[*index].as_str(), "detach-client" | "detach"))
+        .filter(|index| !matches!(args[*index].as_str(), "detach-client" | "detach" | "command-prompt"))
         .and(target_position);
     let is_set_option_command = command_index
         .and_then(|index| args.get(index))
@@ -1010,9 +1556,18 @@ fn run_main() -> io::Result<()> {
             let session = parsed_target.session.unwrap_or_else(|| "default".to_string());
             // Store the full target for the server to parse, with $N resolved
             // to the actual session name so the server can look up port files.
+            // A lone `$N` of a window or pane command becomes `name:`: bare,
+            // the server reads the name as a window of its session first and
+            // the on disk name never matches. Session commands take it bare.
+            let window_or_pane_command = command_index
+                .is_some_and(|i| crate::commands::in_server_target_kind(&args[i]).is_some()
+                    || crate::cli::window_target_command(&args[i])
+                    || matches!(args[i].as_str(), "unlink-window" | "unlinkw" | "link-window" | "linkw"));
             let resolved_full = if target.starts_with('$') {
                 if let Some(colon_pos) = target.find(':') {
                     format!("{}{}", session, &target[colon_pos..])
+                } else if window_or_pane_command {
+                    format!("{}:", session)
                 } else {
                     session.clone()
                 }
@@ -1024,12 +1579,7 @@ fn run_main() -> io::Result<()> {
             // already been resolved to the on disk name, which carries the
             // prefix, so do not add it a second time: `-L ns cmd -t $N` used
             // to route to `ns__ns__name`, a server that does not exist.
-            let port_file_base = match l_socket_name {
-                Some(ref l) if !session.starts_with(&format!("{}__", l)) => {
-                    format!("{}__{}", l, session)
-                }
-                _ => session.clone(),
-            };
+            let port_file_base = crate::session::namespaced_session_base(l_socket_name.as_deref(), &session);
             // If the -t target includes an explicit session name, use it
             // directly. Otherwise (e.g. -t %2, -t :1.0) fall through to
             // the TMUX env var resolution below so we connect to the right
@@ -1046,8 +1596,45 @@ fn run_main() -> io::Result<()> {
             // `detach-client -t /dev/pts/3` route as session '/dev/pts/3' and
             // fail with "no session" (issue #565). Route it like switch-client:
             // fall through to -s / $TMUX resolution.
-            let is_detach_client = args.iter().any(|a| a == "detach-client" || a == "detach");
-            if has_explicit_session && !is_switch_client && !is_detach_client {
+            let is_detach_client = args.iter().any(|a| a == "detach-client" || a == "detach")
+                // A command-prompt or show-messages -t that is a client name
+                // (a tty, or %N) routes the same way; its arm finds that
+                // client's session.
+                || (command_index.is_some_and(|i| matches!(args[i].as_str(), "command-prompt" | "show-messages" | "showmsgs"))
+                    && client_target_tty(&target).is_some());
+            // A bare `-t` of a window or pane command (`rename-window -t w2`,
+            // `kill-pane -t 1`) is a window or pane of the current session
+            // before it is a session name (cmd-find.c:1093 to :1110). Unless
+            // a session of that name exists, it routes like no `-t` at all
+            // and the server resolves it; it used to die here with "no server
+            // running on session '<ns>__w2'".
+            let bare_window_or_pane = window_or_pane_command
+                && crate::cli::bare_target_token(&target)
+                && !std::path::Path::new(&crate::paths::port_file(&port_file_base)).exists();
+            // set-buffer's -t is only used for -w in tmux, and a client that
+            // does not exist is not an error. psmux keeps buffers per session,
+            // so a -t naming a session still picks that session's buffers;
+            // anything else routes like no -t at all instead of ending in
+            // "no server running on session '<ns>__<client>'". The -t itself
+            // still goes on the line, and that server refuses it if it names
+            // another session after all.
+            let set_buffer_client = set_buffer_own_target
+                && !std::path::Path::new(&crate::paths::port_file(&port_file_base)).exists();
+            if set_buffer_client {
+                env::remove_var("PSMUX_TARGET_FULL");
+            }
+            if has_explicit_session && !is_switch_client && !is_detach_client && !bare_window_or_pane && !set_buffer_client {
+                // tmux matches a session name exactly and case-sensitively
+                // (`session_find` is a strcmp, and the prefix and fnmatch
+                // fallbacks of `cmd_find_get_session` are case-sensitive too).
+                // The registry lookup opens `<name>.port` on a case-insensitive
+                // directory, so `-t =REPRO-CASE` used to land on `repro-case`
+                // and even kill it (issue #774). A target whose stored spelling
+                // differs is not that session.
+                if crate::session::registry_case_variant(&port_file_base).is_some() {
+                    eprintln!("psmux: can't find session: {}", session);
+                    std::process::exit(1);
+                }
                 env::set_var("PSMUX_TARGET_SESSION", &port_file_base);
                 explicit_session_target = true;
             }
@@ -1064,10 +1651,15 @@ fn run_main() -> io::Result<()> {
         // most-recent-session fallback are applied inside resolve_routing_target.
         let psmux_dir = std::path::PathBuf::from(crate::paths::psmux_dir());
         let tmux_env = env::var("TMUX").ok();
-        if let Some(name) = crate::session::resolve_routing_target(
+        // A command queued after `start-server` (issue #734) carries the
+        // standby that start-server brought up, so it reaches that server
+        // even before anything has made it the namespace's held one.
+        let route_warm = env::var(crate::session::ROUTE_WARM_ENV).ok();
+        if let Some(name) = crate::session::resolve_routing_target_with(
             l_socket_name.as_deref(),
             tmux_env.as_deref(),
             &psmux_dir,
+            route_warm.as_deref(),
         ) {
             env::set_var("PSMUX_TARGET_SESSION", &name);
         }
@@ -1117,11 +1709,33 @@ fn run_main() -> io::Result<()> {
         // pane ("ERROR: can't find pane: %N" from the wrong session) and
         // select-layout silently re-laid-out the other session's active
         // window at exit 0.
-        | "split-window" | "splitw" | "split-pane" | "splitp"
+        | "split-window" | "splitw"
         | "select-layout" | "selectl" | "next-layout" | "nextl"
-        | "previous-layout" | "prevl")
+        | "previous-layout" | "prevl"
+        // Issue #793 follow up: these four go to the server fire and forget,
+        // so the server's "can't find pane/window" never reached the caller
+        // and `copy-mode -t %99` or `rotate-window -t s:9` exited 0 having
+        // done nothing. tmux refuses all four (CMD_FIND_PANE/WINDOW, no
+        // CANFAIL).
+        | "rotate-window" | "rotatew" | "resize-window" | "resizew"
+        | "copy-mode" | "send-prefix"
+        | "list-windows" | "lsw" | "list-clients" | "lsc"
+        | "choose-buffer" | "chooseb" | "choose-client"
+        | "find-window" | "findw")
     {
         cli_validate_window_pane_target(l_socket_name.as_deref());
+    }
+
+    // A command list goes to the server whole, past the first command's arm,
+    // which would rebuild the request from its own flags and drop the rest.
+    // Commands that leave the session it was routed to run on their own.
+    if let Some(list) = &command_list {
+        if !matches!(cmd, "new-session" | "new") {
+            let routed = env::var("PSMUX_TARGET_SESSION").unwrap_or_else(|_| "default".to_string());
+            std::process::exit(run_command_list_on(
+                list, &list.commands, &routed, true, l_socket_name.as_deref(),
+            ));
+        }
     }
 
     // Handle help and version flags first
@@ -1243,19 +1857,28 @@ fn run_main() -> io::Result<()> {
             } else {
                 crate::session::KillScope::Namespace(l_socket_name.as_deref())
             };
+            // A held standby (#734) is the namespace's live, empty server:
+            // killing it is a kill, as tmux's kill-server of an empty server
+            // exits 0.
+            let held_before = crate::session::held_warm_base_in(
+                std::path::Path::new(&psmux_dir),
+                l_socket_name.as_deref(),
+            )
+            .is_some();
             let killed = crate::session::kill_servers_in_scope(
                 std::path::Path::new(&psmux_dir),
                 scope,
                 None,
             );
-            if killed == 0 && !kill_all {
+            if killed == 0 && !kill_all && !held_before {
                 // tmux's client cannot connect and prints `no server running on
                 // <socket>` at exit 1; scripts (`tmux kill-server 2>/dev/null ||
                 // true`) lean on that code, and an exit 0 here used to claim a
                 // kill that never happened.
-                match l_socket_name.as_deref() {
-                    Some(l) => eprintln!("psmux: no server running on {} (-L {})", psmux_dir, l),
-                    None => eprintln!("psmux: no server running on {}", psmux_dir),
+                match (shown_socket.as_deref(), l_socket_name.as_deref()) {
+                    (Some(s), _) => eprintln!("psmux: no server running on {}", s),
+                    (None, Some(l)) => eprintln!("psmux: no server running on {} (-L {})", psmux_dir, l),
+                    (None, None) => eprintln!("psmux: no server running on {}", psmux_dir),
                 }
                 std::process::exit(1);
             }
@@ -1304,6 +1927,8 @@ fn run_main() -> io::Result<()> {
                 // matches nothing on a live server is an empty listing at
                 // exit 0, and the two must stay distinguishable to scripts.
                 let mut live_servers: usize = 0;
+                // Servers we could not read (#809): reported on stderr as found.
+                let mut unreadable_servers: usize = 0;
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for e in entries.flatten() {
                         if let Some(name) = e.file_name().to_str() {
@@ -1360,17 +1985,23 @@ fn run_main() -> io::Result<()> {
                                                 };
                                                 let _ = std::io::Write::write_all(&mut s, query.as_bytes());
                                                 let mut br = std::io::BufReader::new(s);
-                                                let mut line = String::new();
-                                                // Skip "OK" response from AUTH
-                                                let _ = br.read_line(&mut line);
-                                                if line.trim() == "OK" {
-                                                    line.clear();
-                                                    let _ = br.read_line(&mut line);
-                                                }
-                                                if line.trim() == "ERROR: Authentication required" {
-                                                    // Auth failed, skip this session
-                                                    continue;
-                                                }
+                                                // A server that refused us or did not answer in
+                                                // time gets no row: an empty row or its ERROR
+                                                // reply would read as a session (issue #809). It
+                                                // is named on stderr and the exit code is 1, while
+                                                // the servers that answered are still listed.
+                                                let line = match crate::session::read_registry_reply(&mut br) {
+                                                    crate::session::RegistryReply::Line(l) => l,
+                                                    other => {
+                                                        let shown = ns_prefix.as_ref()
+                                                            .and_then(|p| base.strip_prefix(p.as_str()))
+                                                            .unwrap_or(base);
+                                                        if crate::session::report_unreadable_registry_server("list-sessions", base, shown, &other) {
+                                                            unreadable_servers += 1;
+                                                        }
+                                                        continue;
+                                                    }
+                                                };
                                                 live_servers += 1;
                                                 // When -F format is provided, the server already
                                                 // expanded it; use the result even if empty (tmux
@@ -1434,15 +2065,28 @@ fn run_main() -> io::Result<()> {
                         }
                     }
                 }
-                if live_servers == 0 {
+                // A held standby (#734) is a live server with no session:
+                // tmux lists nothing and exits 0 for it.
+                let held_server = crate::session::held_warm_base_in(
+                    std::path::Path::new(&dir),
+                    l_socket_name.as_deref(),
+                )
+                .is_some();
+                if unreadable_servers > 0 {
+                    // A listing with a server missing is not a complete answer.
+                    let _ = io::stdout().flush();
+                    std::process::exit(1);
+                }
+                if live_servers == 0 && !held_server {
                     // Nothing answered: no user session in this namespace (a
                     // `__warm__` standby is not a session). tmux prints
                     // `no server running on <socket>` and exits 1 here, and
                     // scripts lean on that code (`tmux ls || start`), so an
                     // empty listing at exit 0 was a portability trap.
-                    match l_socket_name.as_deref() {
-                        Some(l) => eprintln!("psmux: no server running on {} (-L {})", dir, l),
-                        None => eprintln!("psmux: no server running on {}", dir),
+                    match (shown_socket.as_deref(), l_socket_name.as_deref()) {
+                        (Some(s), _) => eprintln!("psmux: no server running on {}", s),
+                        (None, Some(l)) => eprintln!("psmux: no server running on {} (-L {})", dir, l),
+                        (None, None) => eprintln!("psmux: no server running on {}", dir),
                     }
                     std::process::exit(1);
                 }
@@ -1507,9 +2151,10 @@ fn run_main() -> io::Result<()> {
                 // so `attach-session` works even with no server running. psmux has
                 // no persistent server, so when no session exists yet and the
                 // config requests a new-session, bootstrap it: delegate to our own
-                // `new-session` (which loads the config — the `new-session` line is
-                // a no-op during config load, so there is no recursion — then
-                // creates the session and attaches in this same console). Honour
+                // `new-session` (which loads the config, then creates the session
+                // and attaches in this same console). The child is marked as the
+                // config's session (below), so it does not run the config's
+                // `new-session` line again and there is no recursion. Honour
                 // the config's new-session args (e.g. -s NAME) but drop -d/-D so we
                 // attach rather than leave it detached.
                 if crate::session::list_session_names_ns(l_socket_name.as_deref()).is_empty() {
@@ -1517,6 +2162,11 @@ fn run_main() -> io::Result<()> {
                         let exe = env::current_exe()?;
                         let mut child = std::process::Command::new(exe);
                         if let Some(ref l) = l_socket_name { child.arg("-L").arg(l); }
+                        // This is the config's `new-session`, run for it, so
+                        // the session runs only some of the config's commands
+                        // (config::made_session_runs): its own `new-session`
+                        // line would be a duplicate of this one.
+                        child.env(crate::config::CONFIG_SESSION_ENV, "1");
                         child.arg("new-session");
                         for a in ns_args.iter().filter(|a| a.as_str() != "-d" && a.as_str() != "-D") {
                             child.arg(a);
@@ -1554,22 +2204,60 @@ fn run_main() -> io::Result<()> {
                     // never typed by the user (it came from last_session or the
                     // `0` default), so echoing it back would blame a session
                     // they never asked for.
+                    // A control client gets it as the %error reply to its
+                    // command line command (issue #857).
                     if !explicit_target
                         && crate::session::list_session_names_ns(l_socket_name.as_deref()).is_empty()
                     {
-                        eprintln!("psmux: no sessions");
+                        command_line_error_exit(control_mode, "psmux: ", "no sessions");
                     } else {
-                        eprintln!("psmux: can't find session: {}", shown);
+                        command_line_error_exit(
+                            control_mode, "psmux: ", &format!("can't find session: {}", shown));
                     }
-                    std::process::exit(1);
+                }
+                // tmux cmd-attach-session.c: a -t naming a window or pane
+                // (`s:1`, `s:@3`, `s:0.1`) is looked up as a pane, and that
+                // window becomes the session's current one and that pane its
+                // active pane before the client attaches. Only the session
+                // half was read here, so `attach -t s:0` showed whatever window
+                // was current. A window or pane that is not there is an error,
+                // as in tmux (`can't find window: 9`).
+                if let Some(raw) = args.iter().position(|a| a == "-t").and_then(|i| args.get(i + 1)) {
+                    let pt = crate::cli::parse_target(raw);
+                    if pt.window.is_some() || pt.window_name.is_some() || pt.pane.is_some() {
+                        if let Ok((port, key)) = crate::cross_session::resolve_session(&name) {
+                            if let Err(e) = crate::cross_session::validate_switch_target(port, &key, &pt) {
+                                command_line_error_exit(control_mode, "psmux: ", &e);
+                            }
+                            crate::cross_session::preselect_window_pane(port, &key, raw, &pt);
+                        }
+                    }
                 }
                 env::set_var("PSMUX_SESSION_NAME", name);
                 env::set_var("PSMUX_SESSION_DISPLAY_NAME", shown);
                 env::set_var("PSMUX_REMOTE_ATTACH", "1");
+                // `attach -r` / `attach -f read-only` (issue #724). The flag was
+                // parsed and dropped, so a read only client could type and no
+                // tool could tell it apart from a writable one.
+                let flags = crate::cli::attach_client_flags(sub_args.iter().map(|s| s.as_str()));
+                if flags.read_only {
+                    env::set_var("PSMUX_CLIENT_READONLY", "1");
+                } else {
+                    env::remove_var("PSMUX_CLIENT_READONLY");
+                }
+                scrollback = flags.scrollback.then_some(flags);
             }
             "server" => {
+                // #798: every server process starts here; only per-session goes on.
+                crate::server::shared::gate_server_process();
                 // Internal command - run headless server (used when spawning background server)
                 let name = args.iter().position(|a| a == "-s").and_then(|i| args.get(i+1)).map(|s| s.clone()).unwrap_or_else(|| "default".to_string());
+                // Last line of defence for a name no registry file can carry:
+                // every client refuses it first, so this is a direct spawn.
+                if crate::session::unstorable_name_char(&name).is_some() {
+                    eprintln!("invalid session name: {}", crate::util::visual_escape_message(&name));
+                    std::process::exit(1);
+                }
                 // Parse -L socket name for namespace isolation
                 let server_socket_name = args.iter().position(|a| a == "-L").and_then(|i| args.get(i+1)).map(|s| s.clone());
                 // Check for initial command via -c flag (shell-wrapped)
@@ -1602,10 +2290,17 @@ fn run_main() -> io::Result<()> {
                 if let Some(spec) = args.iter().position(|a| a == "--spawner").and_then(|i| args.get(i + 1)) {
                     crate::server::set_warm_spawner(spec);
                 }
+                // A session a config file's `new-session` made; run_server
+                // reads the mark from the environment, as from the CLI's.
+                if args.iter().any(|a| a == crate::config::CONFIG_SESSION_ARG) {
+                    env::set_var(crate::config::CONFIG_SESSION_ENV, "1");
+                }
                 return run_server(name, server_socket_name, initial_cmd, raw_cmd, srv_start_dir, srv_window_name, srv_init_size, srv_group_target, srv_env_vars);
             }
             "new-session" | "new" => {
                 crate::startup_trace::mark("cli.dispatch");
+                // #798: shared mode never reaches the per session code below.
+                crate::server::shared::gate_server_start(l_socket_name.as_deref());
                 // Nesting guard is applied AFTER flag parsing below, once we know
                 // whether -d (detached) was requested. A detached session never
                 // grabs the current terminal, so nesting it is harmless and must
@@ -1625,6 +2320,7 @@ fn run_main() -> io::Result<()> {
                 let mut window_name: Option<String> = None;
                 let mut start_dir: Option<String> = None;
                 let mut attach_if_exists = false;
+                let mut client_flags = crate::cli::ClientFlags::default();
                 let mut init_width: Option<u16> = None;
                 let mut init_height: Option<u16> = None;
                 let mut group_target: Option<String> = None;
@@ -1698,7 +2394,7 @@ fn run_main() -> io::Result<()> {
                                 }
                                 break;
                             }
-                            'f' => { let _ = consume_value!(); break; /* skip value */ }
+                            'f' => { let (v, _) = consume_value!(); client_flags.apply(&v); break; }
                             't' => { let (v, _) = consume_value!(); group_target = Some(v); break; }
                             // Boolean flags
                             'd' => { detached = true; }
@@ -1727,17 +2423,23 @@ fn run_main() -> io::Result<()> {
                     eprintln!("psmux: sessions should be nested with care, unset PSMUX_SESSION to force");
                     return Ok(());
                 }
+                scrollback = client_flags.scrollback.then_some(client_flags);
+                // `-f read-only` is set for the client only where it attaches
+                // (below): set here, the server spawned further down would
+                // inherit it and hand it to every pane shell.
 
                 let name = session_name.unwrap_or_else(|| {
                     // tmux-compatible: auto-generate numeric name (0, 1, 2, ...)
                     crate::session::next_session_name(l_socket_name.as_deref())
                 });
+                // Discussion #844: a default namespace name with `__` would
+                // share its registry files with a session of an -L namespace.
+                if let Some(msg) = crate::session::reserved_session_name_error(l_socket_name.as_deref(), &name) {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
                 // Compute port file base name: with -L namespace prefix if specified
-                let port_file_base = if let Some(ref l) = l_socket_name {
-                    format!("{}__{}", l, name)
-                } else {
-                    name.clone()
-                };
+                let port_file_base = crate::session::session_name_base(l_socket_name.as_deref(), &name);
                 // Check for -- separator: everything after it is a raw command (direct execution)
                 let raw_cmd_args: Option<Vec<String>> = raw_cmd_after_dd.filter(|v| !v.is_empty());
                 // Parse initial command from positional args (legacy mode, no --)
@@ -1754,6 +2456,8 @@ fn run_main() -> io::Result<()> {
                 // a warm server or attach to a remote one). The readiness gate
                 // below uses it to fail fast if the freshly spawned server dies.
                 let mut server_pid: Option<u32> = None;
+                // Set when a held standby (#734) was claimed for this session.
+                let mut held_claim_taken = false;
                 if std::path::Path::new(&port_path).exists() {
                     // Verify server is actually running
                     let server_alive = if let Ok(port_str) = std::fs::read_to_string(&port_path) {
@@ -1766,16 +2470,40 @@ fn run_main() -> io::Result<()> {
                         } else { false }
                     } else { false };
                     
+                    // Issue #774: the lookup above is case-insensitive, so a
+                    // live `repro-case` answers for `REPRO-CASE`. tmux would
+                    // create a second session; psmux keys every registry file,
+                    // the single-server mutex and the warm claim on the name in
+                    // a case-insensitive namespace, so it cannot keep the two
+                    // apart. Refuse, name the session that is in the way, and
+                    // never let `-A` attach to a session with another name.
+                    let case_variant = if server_alive {
+                        crate::session::registry_case_variant(&port_file_base)
+                    } else {
+                        None
+                    };
+                    if let Some(stored) = case_variant {
+                        command_line_error_exit(control_mode, "", &format!(
+                            "duplicate session: {} (differs only in case from session {}, which psmux cannot keep apart on Windows)",
+                            name,
+                            crate::session::display_session_name(l_socket_name.as_deref(), &stored)
+                        ));
+                    }
                     if server_alive {
                         if attach_if_exists {
                             // -A flag: attach to existing session instead of erroring
                             env::set_var("PSMUX_SESSION_NAME", &port_file_base);
                             env::set_var("PSMUX_REMOTE_ATTACH", "1");
+                            if client_flags.read_only {
+                                env::set_var("PSMUX_CLIENT_READONLY", "1");
+                            }
+                            // The rest of a command list runs on it first.
+                            let _ = run_new_session_list(command_list.as_ref(), &port_file_base, l_socket_name.as_deref());
                             // Skip server creation, jump straight to attach
                             // (handled at the bottom of this match block)
                         } else {
-                            eprintln!("duplicate session: {}", name);
-                            std::process::exit(1);
+                            command_line_error_exit(
+                                control_mode, "", &format!("duplicate session: {}", name));
                         }
                     } else {
                         // Stale port file - remove it and continue
@@ -1800,7 +2528,29 @@ fn run_main() -> io::Result<()> {
                 let warm_disabled = std::env::var("PSMUX_NO_WARM").map(|v| v == "1" || v == "true").unwrap_or(false)
                     || crate::config::is_warm_disabled_by_config();
                 let has_custom_config = f_config_file.is_some() || std::env::var("PSMUX_CONFIG_FILE").is_ok();
-                let claimed_warm = if !warm_disabled && !has_custom_config && initial_cmd.is_none() && raw_cmd_args.is_none() && start_dir.is_none() && env_vars.is_empty() && init_width.is_none() && init_height.is_none() {
+                // A session a config file's `new-session` makes runs only some
+                // of the config's commands, and a claimed standby loads the
+                // config again with all of them (config::CONFIG_SESSION_ENV),
+                // so it starts a server of its own, which inherits the mark.
+                let config_session = env::var_os(crate::config::CONFIG_SESSION_ENV).is_some();
+                // Issue #734: when the namespace's standby is its live EMPTY
+                // server (held by `start-server` + `exit-empty off`, or just
+                // started by the `start-server` this command is queued
+                // behind), it is the server tmux would create this session
+                // in, so the session must land in it whatever the flags are:
+                // a caller that captured the server's pid relies on it. The
+                // eligibility rules below exist because a pool spare must be
+                // indistinguishable from a cold spawn; here the opposite is
+                // asked for, and the flags a claim cannot carry are applied
+                // to the claimed session afterwards. `-f` is ignored exactly
+                // as tmux ignores it for a server that is already running.
+                let held_claim = group_target.is_none()
+                    && crate::session::cli_must_claim_standby(
+                        &std::path::PathBuf::from(&psmux_dir),
+                        l_socket_name.as_deref(),
+                        env::var(crate::session::ROUTE_WARM_ENV).ok().as_deref(),
+                    );
+                let claimed_warm = if held_claim || (!warm_disabled && !has_custom_config && !config_session && initial_cmd.is_none() && raw_cmd_args.is_none() && start_dir.is_none() && env_vars.is_empty() && init_width.is_none() && init_height.is_none()) {
                     let warm_base = if let Some(ref l) = l_socket_name {
                         format!("{}____warm__", l)
                     } else {
@@ -1827,9 +2577,14 @@ fn run_main() -> io::Result<()> {
                             ).is_ok() {
                                 let warm_key = crate::session::read_session_key(&warm_base).unwrap_or_default();
                                 if !warm_key.is_empty() {
-                                    let client_cwd = std::env::current_dir()
-                                        .ok()
-                                        .and_then(|p| p.to_str().map(|s| s.to_string()));
+                                    // A held claim (#734) may carry `-c`: the
+                                    // standby re-homes to it as it would to the
+                                    // client's directory.
+                                    let client_cwd = start_dir.clone().or_else(|| {
+                                        std::env::current_dir()
+                                            .ok()
+                                            .and_then(|p| p.to_str().map(|s| s.to_string()))
+                                    });
                                     // -p carries this shell's PSMUX_PRIORITY (or the
                                     // config value) onto the standby, which set its
                                     // own class before this shell existed (#608).
@@ -1857,10 +2612,15 @@ fn run_main() -> io::Result<()> {
                                         Some(ref wn) => format!(" -n {}", crate::util::quote_arg(wn)),
                                         None => String::new(),
                                     };
+                                    // -E carries the same block inline, last on the line so a
+                                    // standby that predates it ignores the value as a third
+                                    // positional; a current one never opens the -e file (see
+                                    // client_env::own_environment_hex).
+                                    let inline_flag = format!(" -E {}", crate::client_env::own_environment_hex());
                                     let claim_cmd = if let Some(ref cwd) = client_cwd {
-                                        format!("claim-session {} {} -p {}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(cwd), crate::util::quote_arg(&claim_prio), env_flag, name_flag)
+                                        format!("claim-session {} {} -p {}{}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(cwd), crate::util::quote_arg(&claim_prio), env_flag, name_flag, inline_flag)
                                     } else {
-                                        format!("claim-session {} -p {}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(&claim_prio), env_flag, name_flag)
+                                        format!("claim-session {} -p {}{}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(&claim_prio), env_flag, name_flag, inline_flag)
                                     };
                                     match crate::session::send_auth_cmd_response(
                                         &warm_addr, &warm_key,
@@ -1936,6 +2696,8 @@ fn run_main() -> io::Result<()> {
                     } else { false }
                 } else { false };
 
+                held_claim_taken = held_claim && claimed_warm;
+                if claimed_warm { crate::startup_trace::mark("cli.warm.claimed"); }
                 if !claimed_warm {
                 // Cold path: spawn a background server from scratch
                 let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
@@ -2138,7 +2900,7 @@ fn run_main() -> io::Result<()> {
                     // default-shell path) there before exiting; echo it so the
                     // user isn't left guessing why their config "silently" failed.
                     if let Some((reason, log_path)) =
-                        crate::server::read_fresh_startup_error(attempt_start_epoch)
+                        crate::server::read_fresh_startup_error(attempt_start_epoch, &port_file_base)
                     {
                         eprintln!("psmux: {}", reason);
                         eprintln!("psmux: full startup diagnostics in {}", log_path);
@@ -2153,6 +2915,35 @@ fn run_main() -> io::Result<()> {
                 // is visible in the terminal / scrollback.
                 surface_config_warnings(attempt_start_epoch, detached);
 
+                // A held claim (#734) took the standby whatever the flags were;
+                // what the claim itself could not carry is applied now, so the
+                // session matches what a cold spawn with these flags creates.
+                if held_claim_taken {
+                    for line in crate::session::held_claim_followups(
+                        initial_cmd.as_deref(),
+                        raw_cmd_args.as_deref(),
+                        start_dir.as_deref(),
+                        init_width,
+                        init_height,
+                    ) {
+                        match send_control_with_response(line) {
+                            Ok(resp) if resp.trim_start().starts_with("ERROR") => {
+                                eprintln!("psmux: {}", resp.trim_start().trim_start_matches("ERROR:").trim());
+                                std::process::exit(1);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("psmux: {}", e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+
+                // `new-session -d -s x \; split-window`: the rest of the list
+                // runs on the session just made, as in tmux, after -P's line
+                // and before attaching. It used to become the new pane's shell
+                // command, which failed at once and took the session with it.
                 if detached {
                     // The readiness wait above already confirmed the initial
                     // window exists. If -P, print the pane info before returning.
@@ -2164,16 +2955,29 @@ fn run_main() -> io::Result<()> {
                             // tmux default: new-session -P prints "session_name:"
                             "#{session_name}:".to_string()
                         };
-                        match send_control_with_response(format!("display-message -p {}\n", fmt)) {
+                        // Quoted, so the server's tokenizer does not re-split
+                        // the format: tabs and runs of spaces in a `-F` record
+                        // used to come back as single spaces (#734 follow up).
+                        match send_control_with_response(format!("display-message -p {}\n", crate::util::quote_arg(&fmt))) {
                             Ok(resp) => { let trimmed = resp.trim(); if !trimmed.is_empty() { println!("{}", trimmed); } }
                             Err(_) => {}
                         }
                     }
+                    let list_status = run_new_session_list(command_list.as_ref(), &port_file_base, l_socket_name.as_deref());
+                    if list_status != 0 {
+                        std::process::exit(list_status);
+                    }
                     return Ok(());
                 } else {
+                    // The client attaches whatever the list did, as tmux's
+                    // does (it is attached before the rest of the list runs).
+                    let _ = run_new_session_list(command_list.as_ref(), &port_file_base, l_socket_name.as_deref());
                     // User wants attached session - set env vars to attach
                     env::set_var("PSMUX_SESSION_NAME", &port_file_base);
                     env::set_var("PSMUX_REMOTE_ATTACH", "1");
+                    if client_flags.read_only {
+                        env::set_var("PSMUX_CLIENT_READONLY", "1");
+                    }
                     // Continue to attach below...
                 }
             }
@@ -2190,6 +2994,7 @@ fn run_main() -> io::Result<()> {
                 let mut env_args: Vec<String> = Vec::new();
                 let mut nw_positional: Vec<String> = Vec::new();
                 let mut nw_saw_ddash = false;
+                let mut placement_flags = String::new();
                 {
                     let mut i = 1;
                     while i < cmd_args.len() {
@@ -2203,11 +3008,30 @@ fn run_main() -> io::Result<()> {
                             "-T" => { i += 1; if i < cmd_args.len() { title_arg = Some(cmd_args[i].trim_matches('"').to_string()); } }
                             // -e KEY=VALUE environment for the new pane (#489)
                             "-e" => { i += 1; if i < cmd_args.len() { env_args.push(cmd_args[i].trim_matches('"').to_string()); } }
-                            "-t" | "-S" => { i += 1; /* skip value */ }
+                            // -t travels as the TARGET line (PSMUX_TARGET_FULL).
+                            "-t" => { i += 1; }
                             "-d" => { detached = true; }
                             "-P" => { print_info = true; }
                             "-E" => { empty_flag = true; }
-                            "-a" | "-D" | "-k" => { /* ignored for compatibility */ }
+                            // Placement flags (tmux cmd-new-window.c): -S is a
+                            // plain flag, not one taking a value.
+                            "-a" => { placement_flags.push_str(" -a"); }
+                            "-b" => { placement_flags.push_str(" -b"); }
+                            "-k" => { placement_flags.push_str(" -k"); }
+                            "-S" => { placement_flags.push_str(" -S"); }
+                            "-D" => { /* ignored for compatibility */ }
+                            // A cluster of plain flags such as -dk or -dP.
+                            _ if a.len() > 2 && a.starts_with('-') && a[1..].chars().all(|c| "dPEabkSD".contains(c)) => {
+                                for c in a[1..].chars() {
+                                    match c {
+                                        'd' => detached = true,
+                                        'P' => print_info = true,
+                                        'E' => empty_flag = true,
+                                        'a' | 'b' | 'k' | 'S' => placement_flags.push_str(&format!(" -{}", c)),
+                                        _ => {}
+                                    }
+                                }
+                            }
                             _ if a.starts_with('-') => { /* unknown flag, skip */ }
                             _ => { nw_positional.extend(cmd_args[i..].iter().map(|s| s.to_string())); break; }
                         }
@@ -2229,12 +3053,17 @@ fn run_main() -> io::Result<()> {
                         start_dir = Some(cwd.to_string_lossy().into_owned());
                     }
                 }
+                // The new pane gets this client's PATH (#829, tmux spawn.c).
+                if let Some(kv) = crate::cli::client_path_env_value(&cmd_args, std::env::var_os("PATH").as_deref()) {
+                    env_args.insert(0, kv);
+                }
                 let cmd_arg = nw_positional.join(" ");
                 let cmd_arg = cmd_arg.as_str();
                 let mut cmd_line = "new-window".to_string();
                 if detached { cmd_line.push_str(" -d"); }
                 if print_info { cmd_line.push_str(" -P"); }
                 if empty_flag { cmd_line.push_str(" -E"); }
+                cmd_line.push_str(&placement_flags);
                 if let Some(ref fmt) = format_str {
                     cmd_line.push_str(&format!(" -F {}", crate::util::quote_arg(&fmt)));
                 }
@@ -2263,19 +3092,23 @@ fn run_main() -> io::Result<()> {
                     cmd_line.push_str(&format!(" {}", crate::util::quote_arg(&cmd_arg)));
                 }
                 cmd_line.push('\n');
+                // Always read the reply: an index in use or a window the -t
+                // cannot find is tmux's error on stderr at exit 1, where the
+                // old fire and forget send exited 0 having done nothing.
+                let resp = send_control_with_response(cmd_line)?;
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 if print_info {
-                    let resp = send_control_with_response(cmd_line)?;
                     print!("{}", resp);
-                } else {
-                    send_control(cmd_line)?;
                 }
                 return Ok(());
             }
-            "split-window" | "splitw" | "split-pane" | "splitp" => {
-                // split-pane / splitp are tmux's default command-aliases for
-                // split-window (options-table.c). psmux handles them as arm
-                // synonyms, matching how info/server-info and choose-window/
-                // choose-session are already aliased. See issue #426.
+            "split-window" | "splitw" => {
+                // split-pane and splitp are tmux's default command aliases for
+                // split-window (options-table.c, issue #426): they reach this
+                // arm through the server's alias table (run_cli_alias).
                 // Strict getopt-style parsing for split-window flags.
                 // tmux template: "bc:de:F:fhIl:p:Pt:vZ"
                 let mut flag = "-v";
@@ -2288,6 +3121,12 @@ fn run_main() -> io::Result<()> {
                 let mut title_arg: Option<String> = None;
                 let mut env_args: Vec<String> = Vec::new();
                 let mut zoom_after_split = false;
+                let mut before = false;
+                let mut full = false;
+                // -k / -m message: the new pane stays until a key is typed in
+                // it (cmd-split-window.c:256-262).
+                let mut keep = false;
+                let mut keep_message: Option<String> = None;
                 let mut sw_positional: Vec<String> = Vec::new();
                 let mut sw_saw_ddash = false;
                 {
@@ -2300,6 +3139,7 @@ fn run_main() -> io::Result<()> {
                             s if s.starts_with("-F") && s.len() > 2 => { format_str = Some(s[2..].trim_matches('"').to_string()); }
                             "-c" => { i += 1; if i < cmd_args.len() { start_dir = Some(cmd_args[i].trim_matches('"').to_string()); } }
                             "-T" => { i += 1; if i < cmd_args.len() { title_arg = Some(cmd_args[i].trim_matches('"').to_string()); } }
+                            "-m" => { i += 1; if i < cmd_args.len() { keep_message = Some(cmd_args[i].to_string()); } }
                             "-p" => { i += 1; if i < cmd_args.len() { size_pct = Some(cmd_args[i].to_string()); size_cells = None; } }
                             "-l" => { i += 1; if i < cmd_args.len() { let v = cmd_args[i].to_string(); if v.ends_with('%') { size_pct = Some(v); size_cells = None; } else { size_cells = Some(v); size_pct = None; } } }
                             // -e KEY=VALUE environment for the new pane (#489)
@@ -2310,7 +3150,23 @@ fn run_main() -> io::Result<()> {
                             "-d" => { detached = true; }
                             "-P" => { print_info = true; }
                             "-Z" => { zoom_after_split = true; }
-                            "-b" | "-f" | "-I" => { /* ignored for compatibility */ }
+                            // -b: new pane before (top/left); -f: full window
+                            // width/height (tmux SPAWN_BEFORE / SPAWN_FULLSIZE).
+                            "-b" => { before = true; }
+                            "-f" => { full = true; }
+                            "-k" => { keep = true; }
+                            "-I" => { /* ignored for compatibility */ }
+                            // A cluster of argument-less flags (`-hb`, `-fvd`).
+                            _ if a.len() > 2 && a[1..].chars().all(|c| "bdfhIkPvZ".contains(c)) => {
+                                for c in a[1..].chars() {
+                                    match c {
+                                        'h' => flag = "-h", 'v' => flag = "-v",
+                                        'd' => detached = true, 'P' => print_info = true,
+                                        'Z' => zoom_after_split = true, 'b' => before = true,
+                                        'f' => full = true, 'k' => keep = true, _ => {}
+                                    }
+                                }
+                            }
                             _ if a.starts_with('-') => { /* unknown flag, skip */ }
                             _ => { sw_positional.extend(cmd_args[i..].iter().map(|s| s.to_string())); break; }
                         }
@@ -2326,12 +3182,23 @@ fn run_main() -> io::Result<()> {
                         start_dir = Some(cwd.to_string_lossy().into_owned());
                     }
                 }
+                // The new pane gets this client's PATH (#829, tmux spawn.c).
+                if let Some(kv) = crate::cli::client_path_env_value(&cmd_args, std::env::var_os("PATH").as_deref()) {
+                    env_args.insert(0, kv);
+                }
                 let cmd_arg = sw_positional.join(" ");
                 let cmd_arg = cmd_arg.as_str();
                 let mut cmd_line = format!("split-window {}", flag);
                 if detached { cmd_line.push_str(" -d"); }
                 if print_info { cmd_line.push_str(" -P"); }
                 if zoom_after_split { cmd_line.push_str(" -Z"); }
+                if before { cmd_line.push_str(" -b"); }
+                if full { cmd_line.push_str(" -f"); }
+                if let Some(message) = &keep_message {
+                    cmd_line.push_str(&format!(" -m {}", crate::util::quote_arg(message)));
+                } else if keep {
+                    cmd_line.push_str(" -k");
+                }
                 if let Some(ref fmt) = format_str {
                     cmd_line.push_str(&format!(" -F {}", crate::util::quote_arg(&fmt)));
                 }
@@ -2383,7 +3250,35 @@ fn run_main() -> io::Result<()> {
                 }
                 return Ok(());
             }
-            "kill-pane" | "killp" => { send_control("kill-pane\n".to_string())?; return Ok(()); }
+            "kill-pane" | "killp" => {
+                // A -t naming nothing is the server's "can't find pane" (exit 1
+                // in tmux); the fire-and-forget send dropped it and exited 0.
+                // -a keeps the target and kills the window's other panes
+                // (cmd-kill-pane.c:61); it was dropped here (#964).
+                // Read as getopt reads it: `kill-pane -- -a` has no -a.
+                let rest: Vec<&str> = cmd_args.iter().skip(1).map(|a| a.as_str()).collect();
+                let all = crate::commands::own_flag_set("kill-pane", &rest, 'a');
+                // -f filters the panes -a kills; without -a it is an error and
+                // nothing is killed (cmd-kill-pane.c:56). It was dropped here
+                // too, so `-a -f` killed every other pane.
+                let filter = crate::commands::own_flag_value("kill-pane", &rest, 'f');
+                if filter.is_some() && !all {
+                    eprintln!("psmux: {}", crate::commands::KILL_PANE_F_WITHOUT_A);
+                    std::process::exit(1);
+                }
+                let mut line = if all { "kill-pane -a".to_string() } else { "kill-pane".to_string() };
+                if let Some(f) = filter {
+                    line.push_str(" -f ");
+                    line.push_str(&crate::util::quote_arg_if_needed(f));
+                }
+                line.push('\n');
+                let resp = send_control_with_response(line)?;
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             "capture-pane" | "capturep" => {
                 // Parse optional flags - cmd_args[0] is command, start from 1
                 let mut cmd = "capture-pane".to_string();
@@ -2413,6 +3308,13 @@ fn run_main() -> io::Result<()> {
                         "-e" => { cmd.push_str(" -e"); }
                         "-J" => { cmd.push_str(" -J"); }
                         "-N" => { cmd.push_str(" -N"); }
+                        // -P (pending partial sequence), -C (octal escape),
+                        // -a (saved normal screen), -q (quiet) reach the
+                        // server too (issue #810).
+                        "-P" => { cmd.push_str(" -P"); }
+                        "-C" => { cmd.push_str(" -C"); }
+                        "-a" => { cmd.push_str(" -a"); }
+                        "-q" => { cmd.push_str(" -q"); }
                         "-b" => {
                             if let Some(buf) = cmd_args.get(i + 1) {
                                 cmd.push_str(&format!(" -b {}", buf));
@@ -2422,7 +3324,7 @@ fn run_main() -> io::Result<()> {
                         a if a.len() > 2
                             && a.starts_with('-')
                             && !a.starts_with("--")
-                            && a.chars().skip(1).all(|c| matches!(c, 'p' | 'e' | 'J' | 'N')) =>
+                            && a.chars().skip(1).all(|c| matches!(c, 'p' | 'e' | 'J' | 'N' | 'P' | 'C' | 'a' | 'q')) =>
                         {
                             // POSIX cluster of capture-pane booleans (-ep, -pe, -pJ, -eJ,
                             // -epJ, ...). -t/-S/-E/-b take a value, so they are NOT
@@ -2431,6 +3333,9 @@ fn run_main() -> io::Result<()> {
                             if a.contains('e') { cmd.push_str(" -e"); }
                             if a.contains('J') { cmd.push_str(" -J"); }
                             if a.contains('N') { cmd.push_str(" -N"); }
+                            for f in ['P', 'C', 'a', 'q'] {
+                                if a.contains(f) { cmd.push_str(&format!(" -{}", f)); }
+                            }
                         }
                         // Cluster ending in a value-taking flag: -pt <target>,
                         // -pet <target>, -pS <start>, etc.
@@ -2440,7 +3345,7 @@ fn run_main() -> io::Result<()> {
                             && {
                                 let last = a.chars().last().unwrap_or(' ');
                                 matches!(last, 't' | 'S' | 'E' | 'b')
-                                    && a[1..a.len()-1].chars().all(|c| matches!(c, 'p' | 'e' | 'J' | 'N'))
+                                    && a[1..a.len()-1].chars().all(|c| matches!(c, 'p' | 'e' | 'J' | 'N' | 'P' | 'C' | 'a' | 'q'))
                             } =>
                         {
                             let last = a.chars().last().unwrap();
@@ -2449,6 +3354,9 @@ fn run_main() -> io::Result<()> {
                             if a.contains('e') { cmd.push_str(" -e"); }
                             if a.contains('J') { cmd.push_str(" -J"); }
                             if a.contains('N') { cmd.push_str(" -N"); }
+                            for f in ['P', 'C', 'a', 'q'] {
+                                if a.contains(f) { cmd.push_str(&format!(" -{}", f)); }
+                            }
                             // Consume the next arg as the value for the trailing flag
                             if let Some(val) = cmd_args.get(i + 1) {
                                 cmd.push_str(&format!(" -{} {}", last, val));
@@ -2462,6 +3370,11 @@ fn run_main() -> io::Result<()> {
                 cmd.push('\n');
                 if print_stdout {
                     let resp = send_control_with_response(cmd)?;
+                    // `-a` with no alternate screen is tmux's error.
+                    if let Some(msg) = resp.strip_prefix("ERROR: ") {
+                        eprintln!("psmux: {}", msg.trim_end());
+                        std::process::exit(1);
+                    }
                     print!("{}", resp);
                 } else {
                     send_control(cmd)?;
@@ -2538,6 +3451,11 @@ fn run_main() -> io::Result<()> {
             }
             // select-pane - Select the active pane
             "select-pane" | "selectp" => {
+                // The match below reads exact tokens, so split clusters first:
+                // `select-pane -dt %2` reached the server as a bare select-pane.
+                let cmd_args: Vec<String> = std::iter::once(cmd_args[0].clone())
+                    .chain(crate::cli::expand_flag_clusters("select-pane", &cmd_args[1..]))
+                    .collect();
                 let mut cmd = "select-pane".to_string();
                 let mut i = 1;
                 while i < cmd_args.len() {
@@ -2604,6 +3522,10 @@ fn run_main() -> io::Result<()> {
                         "-l" => { cmd.push_str(" -l"); }
                         "-n" => { cmd.push_str(" -n"); }
                         "-p" => { cmd.push_str(" -p"); }
+                        // -T: the current window as target toggles to the
+                        // last one (cmd-select-window.c:131-138); it was
+                        // dropped here, so the server never saw it.
+                        "-T" => { cmd.push_str(" -T"); }
                         _ => {}
                     }
                     i += 1;
@@ -2658,6 +3580,7 @@ fn run_main() -> io::Result<()> {
                     // Iterate over all session port files (like list-sessions does)
                     let dir = crate::paths::psmux_dir();
                     let ns_prefix = l_socket_name.as_ref().map(|l| format!("{l}__"));
+                    let mut unreadable_servers: usize = 0;
                     if let Ok(entries) = std::fs::read_dir(&dir) {
                         for e in entries.flatten() {
                             if let Some(name) = e.file_name().to_str() {
@@ -2692,13 +3615,21 @@ fn run_main() -> io::Result<()> {
                                                 let _ = std::io::Write::write_all(&mut s, query.as_bytes());
                                                 let _ = s.flush();
                                                 let mut br = std::io::BufReader::new(s);
-                                                let mut line = String::new();
-                                                let _ = std::io::BufRead::read_line(&mut br, &mut line);
-                                                if line.trim() == "OK" {
-                                                    line.clear();
-                                                    let _ = std::io::BufRead::read_line(&mut br, &mut line);
-                                                }
-                                                if line.trim() == "ERROR: Authentication required" { continue; }
+                                                // A refusal or a stalled server is named on
+                                                // stderr and fails the listing, instead of its
+                                                // ERROR reply being printed as a row (#809).
+                                                let line = match crate::session::read_registry_reply(&mut br) {
+                                                    crate::session::RegistryReply::Line(l) => l,
+                                                    other => {
+                                                        let shown = ns_prefix.as_ref()
+                                                            .and_then(|p| base.strip_prefix(p.as_str()))
+                                                            .unwrap_or(base);
+                                                        if crate::session::report_unreadable_registry_server("list-panes", base, shown, &other) {
+                                                            unreadable_servers += 1;
+                                                        }
+                                                        continue;
+                                                    }
+                                                };
                                                 // Print all lines from this session
                                                 if !line.trim().is_empty() {
                                                     print!("{}", line);
@@ -2724,6 +3655,10 @@ fn run_main() -> io::Result<()> {
                                 }
                             }
                         }
+                    }
+                    if unreadable_servers > 0 {
+                        let _ = io::stdout().flush();
+                        std::process::exit(1);
                     }
                 } else {
                     // Single session: build command and send to target session
@@ -2776,6 +3711,7 @@ fn run_main() -> io::Result<()> {
                     // Iterate over all session port files (like list-sessions does)
                     let dir = crate::paths::psmux_dir();
                     let ns_prefix = l_socket_name.as_ref().map(|l| format!("{l}__"));
+                    let mut unreadable_servers: usize = 0;
                     if let Ok(entries) = std::fs::read_dir(&dir) {
                         for e in entries.flatten() {
                             if let Some(name) = e.file_name().to_str() {
@@ -2812,13 +3748,21 @@ fn run_main() -> io::Result<()> {
                                                 let _ = std::io::Write::write_all(&mut s, query.as_bytes());
                                                 let _ = s.flush();
                                                 let mut br = std::io::BufReader::new(s);
-                                                let mut line = String::new();
-                                                let _ = std::io::BufRead::read_line(&mut br, &mut line);
-                                                if line.trim() == "OK" {
-                                                    line.clear();
-                                                    let _ = std::io::BufRead::read_line(&mut br, &mut line);
-                                                }
-                                                if line.trim() == "ERROR: Authentication required" { continue; }
+                                                // A refusal or a stalled server is named on
+                                                // stderr and fails the listing, instead of its
+                                                // ERROR reply being printed as a row (#809).
+                                                let line = match crate::session::read_registry_reply(&mut br) {
+                                                    crate::session::RegistryReply::Line(l) => l,
+                                                    other => {
+                                                        let shown = ns_prefix.as_ref()
+                                                            .and_then(|p| base.strip_prefix(p.as_str()))
+                                                            .unwrap_or(base);
+                                                        if crate::session::report_unreadable_registry_server("list-windows", base, shown, &other) {
+                                                            unreadable_servers += 1;
+                                                        }
+                                                        continue;
+                                                    }
+                                                };
                                                 if !line.trim().is_empty() {
                                                     print!("{}", line);
                                                 }
@@ -2843,6 +3787,10 @@ fn run_main() -> io::Result<()> {
                                 }
                             }
                         }
+                    }
+                    if unreadable_servers > 0 {
+                        let _ = io::stdout().flush();
+                        std::process::exit(1);
                     }
                 } else {
                     // Single session: build command and send to target session
@@ -2923,13 +3871,15 @@ fn run_main() -> io::Result<()> {
                     i += 1;
                 }
                 // Apply -L namespace prefix to -s session lookup so users can
-                // target a namespaced session by its short name.
+                // target a namespaced session by its short name. -s is a target
+                // session in tmux (cmd-detach-client.c, CMD_FIND_SESSION), so
+                // `=name` (exact match) and `$N` resolve as they do for
+                // kill-session -t (#825).
                 let session_for_routing = if let Some(s) = &s_target {
-                    if let Some(ref l) = l_socket_name {
-                        format!("{}__{}", l, s)
-                    } else {
-                        s.clone()
-                    }
+                    let resolved = crate::cli::parse_target(s)
+                        .session
+                        .unwrap_or_else(|| crate::cli::strip_exact_match_prefix(s).to_string());
+                    crate::session::namespaced_session_base(l_socket_name.as_deref(), &resolved)
                 } else {
                     env::var("PSMUX_TARGET_SESSION").unwrap_or_else(|_| {
                         if let Some(ref l) = l_socket_name {
@@ -2960,16 +3910,24 @@ fn run_main() -> io::Result<()> {
                     // flag's new correctness would come at the cost of a silent
                     // no-op, which is worse than either behaviour.
                     //
-                    // Clients are listed by tty, and tty_name is derived from the
-                    // client id, so `%3` and `/dev/pts/3` name the same client.
+                    // Clients are listed by tty, and `%3` names /dev/pts/3.
                     let wanted = match t.strip_prefix('%') {
                         Some(n) if n.chars().all(|c| c.is_ascii_digit()) => format!("/dev/pts/{}", n),
                         _ => t.clone(),
                     };
-                    if let Ok(listing) = send_control_with_response("list-clients\n".to_string()) {
-                        let known = listing.lines().any(|l| {
-                            l.split(':').next().map(|tty| tty.trim() == wanted).unwrap_or(false)
-                        });
+                    // Without -s, go to the session the client is attached to:
+                    // a client name is unique across the namespace now (#724),
+                    // the way a tmux tty is unique across its one server.
+                    if s_target.is_none() {
+                        if let Some(sess) = session_holding_client(l_socket_name.as_deref(), &wanted) {
+                            env::set_var("PSMUX_TARGET_SESSION", &sess);
+                        }
+                    }
+                    let names = format!("list-clients -F {}\n", crate::util::quote_arg("#{client_name}"));
+                    if let Ok(listing) = send_control_with_response(names) {
+                        let known = listing
+                            .lines()
+                            .any(|tty| crate::cli::client_spec_matches(tty.trim(), &wanted));
                         if !known {
                             eprintln!("psmux: can't find client: {}", t);
                             std::process::exit(1);
@@ -3010,12 +3968,7 @@ fn run_main() -> io::Result<()> {
                                 // already carries the prefix, so do not add it
                                 // twice: `-L ns kill-session -t $N` used to look
                                 // for `ns__ns__name`, find nothing, and exit 0.
-                                let namespaced = match l_socket_name {
-                                    Some(ref l) if !resolved.starts_with(&format!("{}__", l)) => {
-                                        format!("{}__{}", l, resolved)
-                                    }
-                                    _ => resolved,
-                                };
+                                let namespaced = crate::session::namespaced_session_base(l_socket_name.as_deref(), &resolved);
                                 target = Some(namespaced);
                                 i += 1;
                             }
@@ -3054,7 +4007,10 @@ fn run_main() -> io::Result<()> {
                     .and_then(|l| session_name.strip_prefix(&format!("{}__", l)))
                     .unwrap_or(&session_name)
                     .to_string();
-                if !std::path::Path::new(&port_path).exists() {
+                // `-t =REPRO-CASE` must never kill `repro-case` (issue #774).
+                if !std::path::Path::new(&port_path).exists()
+                    || crate::session::registry_case_variant(&session_name).is_some()
+                {
                     eprintln!("psmux: can't find session: {}", shown);
                     std::process::exit(1);
                 }
@@ -3071,13 +4027,27 @@ fn run_main() -> io::Result<()> {
                 }
                 let mut gone = !was_alive;
                 let mut refused = false;
+                // The server's own process, pinned by a handle opened while the
+                // `.pid` anchor still names it, so the wait below ends the moment
+                // it exits. It used to be a fixed 150 ms sleep before the first
+                // look, which was most of what kill-session cost: 300 ms from the
+                // command to the server gone, of which the server's own teardown
+                // is about 60 (measured 2026-10-21, tests/test_creation_latency_gate
+                // kill-session row 248 ms flat across every run on record).
+                let server_exit = if was_alive { kill_session_exit_waiter(&port_path) } else { None };
                 while !gone {
                     match send_control("kill-session\n".to_string()) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => { refused = true; break; }
                         Err(_) => {} // busy/timeout — keep trying until the deadline
                     }
-                    std::thread::sleep(Duration::from_millis(150));
+                    match server_exit {
+                        // A session that hands its joined panes to another
+                        // session keeps its server; that times out here and the
+                        // probe below sees the registry gone, as before.
+                        Some(ref w) => { w.wait(150); }
+                        None => std::thread::sleep(Duration::from_millis(150)),
+                    }
                     if !probe_session_alive(&session_name) { gone = true; break; }
                     if std::time::Instant::now() >= deadline { break; }
                 }
@@ -3128,6 +4098,15 @@ fn run_main() -> io::Result<()> {
                 if crate::session::is_warm_session(&target) {
                     std::process::exit(1);
                 }
+                // A name spelled differently from the stored session is not
+                // that session (issue #774, tmux strcmp).
+                if crate::session::registry_case_variant(&target).is_some() {
+                    eprintln!(
+                        "psmux: can't find session: {}",
+                        crate::session::display_session_name(l_socket_name.as_deref(), &target)
+                    );
+                    std::process::exit(1);
+                }
                 let path = crate::paths::port_file(&target);
                 if let Ok(port_str) = std::fs::read_to_string(&path) {
                     if let Ok(port) = port_str.trim().parse::<u16>() {
@@ -3176,17 +4155,29 @@ fn run_main() -> io::Result<()> {
             }
             // rename-session - Rename a session
             "rename-session" | "rename" => {
-                let mut new_name: Option<String> = None;
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    if !cmd_args[i].starts_with('-') {
-                        new_name = Some(cmd_args[i].to_string());
-                        break;
-                    }
-                    i += 1;
-                }
+                // The operand read the way tmux's getopt reads it, so a name
+                // after `--` (`rename-session -- -x=foo`) is the name rather
+                // than skipped as a flag (issue #795).
+                let operand_args: Vec<&str> = cmd_args[1..].iter().map(|s| s.as_str()).collect();
+                let new_name = crate::cli::first_operand("rename-session", &operand_args).map(str::to_string);
                 if let Some(name) = new_name {
-                    send_control(format!("rename-session {}\n", crate::util::quote_arg(&name)))?;
+                    // tmux refuses a rename onto an existing session with
+                    // `duplicate session: NAME` at exit 1. psmux wrote over the
+                    // other session's registry and orphaned it, also for a name
+                    // that differs only in case (issue #774).
+                    if let Some(msg) = crate::session::reserved_session_name_error(l_socket_name.as_deref(), &name) {
+                        eprintln!("{}", msg);
+                        std::process::exit(1);
+                    }
+                    if let Ok(current) = env::var("PSMUX_TARGET_SESSION") {
+                        // The base the renamed session gets (discussion #844).
+                        let new_base = crate::session::session_name_base(l_socket_name.as_deref(), &name);
+                        if crate::session::rename_blocker(&current, &new_base).is_some() {
+                            eprintln!("duplicate session: {}", name);
+                            std::process::exit(1);
+                        }
+                    }
+                    send_control(format!("rename-session -- {}\n", crate::util::quote_arg(&name)))?;
                 }
                 return Ok(());
             }
@@ -3321,39 +4312,33 @@ fn run_main() -> io::Result<()> {
             }
             // set-buffer - Set buffer contents
             "set-buffer" | "setb" => {
-                let mut buffer_name: Option<String> = None;
-                let mut data: Option<String> = None;
-                let mut propagate_to_clipboard = false;
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-b" => {
-                            if let Some(b) = cmd_args.get(i + 1) {
-                                buffer_name = Some(b.to_string());
-                                i += 1;
-                            }
-                        }
-                        "-w" => { propagate_to_clipboard = true; }
-                        s if !s.starts_with('-') => {
-                            data = Some(s.to_string());
-                        }
-                        _ => {}
+                // The parser every route shares: `-n` renames, a bundled
+                // `-ab NAME` keeps its `-a`, and `-t` names a client, not data.
+                let mut set = match crate::commands::parse_set_buffer_args(&cmd_args[1..]) {
+                    Ok(Some(set)) => set,
+                    // Empty data changes nothing (cmd-set-buffer.c:110).
+                    Ok(None) => return Ok(()),
+                    Err(msg) => {
+                        eprintln!("psmux: {}", msg);
+                        std::process::exit(1);
                     }
-                    i += 1;
+                };
+                // The -t came off the line with the routing scan, which finds
+                // it anywhere on the line (`set-buffer -b b data -t s` too).
+                // Send it on, so the server can refuse another session's.
+                if set.target.is_none() && set_buffer_own_target {
+                    set.target = target_position.and_then(|position| args.get(position + 1)).cloned();
                 }
-                if propagate_to_clipboard {
-                    if let Some(ref d) = data {
-                        crate::clipboard::copy_to_system_clipboard(d);
-                    }
+                if set.clipboard && set.new_name.is_none() {
+                    crate::clipboard::copy_to_system_clipboard(&set.content);
                 }
-                let mut cmd = "set-buffer".to_string();
-                if let Some(b) = buffer_name { cmd.push_str(&format!(" -b {}", b)); }
-                // Same byte-exact wire as load-buffer: `set-buffer "a  'b'"`
-                // reached the server as three bare words and came back out of
-                // paste-buffer as `a b`.
-                if let Some(d) = data { cmd.push_str(&format!(" -H {}", crate::util::hex_encode(d.as_bytes()))); }
-                cmd.push('\n');
-                send_control(cmd)?;
+                // A rename can fail ("unknown buffer: X", "no buffer"), and
+                // tmux reports it with exit 1.
+                let resp = send_control_with_response(crate::commands::set_buffer_wire_line(&set))?;
+                if let Some(msg) = resp.strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // list-buffers - List paste buffers
@@ -3402,10 +4387,11 @@ fn run_main() -> io::Result<()> {
                     i += 1;
                 }
                 let mut cmd = "show-buffer".to_string();
-                if let Some(b) = buffer_name { cmd.push_str(&format!(" -b {}", b)); }
+                if let Some(ref b) = buffer_name { cmd.push_str(&format!(" -b {}", b)); }
                 cmd.push('\n');
                 let resp = send_control_with_response(cmd)?;
-                print!("{}", resp);
+                exit_on_missing_buffer(&resp, buffer_name.as_deref());
+                print!("{}", buffer_from_show_reply(&resp));
                 return Ok(());
             }
             // delete-buffer - Delete a paste buffer
@@ -3427,7 +4413,12 @@ fn run_main() -> io::Result<()> {
                 let mut cmd = "delete-buffer".to_string();
                 if let Some(b) = buffer_name { cmd.push_str(&format!(" -b {}", b)); }
                 cmd.push('\n');
-                send_control(cmd)?;
+                // An unknown -b name is an error (cmd-set-buffer.c:73).
+                let resp = send_control_with_response(cmd)?;
+                if let Some(msg) = resp.strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // display-message - Display a message
@@ -3441,60 +4432,61 @@ fn run_main() -> io::Result<()> {
                         std::process::exit(1);
                     }
                 }
-                let mut message: Vec<String> = Vec::new();
-                let mut target: Option<String> = None;
-                let mut print_to_stdout = false;
-                let mut duration_ms: Option<u64> = None;
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-t" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                target = Some(t.to_string());
-                                i += 1;
-                            }
-                        }
-                        "-p" => { print_to_stdout = true; }
-                        "-d" => {
-                            if let Some(val) = cmd_args.get(i + 1) {
-                                duration_ms = val.parse::<u64>().ok();
-                            }
-                            i += 1;
-                        }
-                        "-I" => { i += 1; } // consume -I <input>, skip value
-                        // POSIX cluster ending in value-taking flag: -pt <target>
-                        a if a.len() > 2
-                            && a.starts_with('-')
-                            && !a.starts_with("--")
-                            && {
-                                let last = a.chars().last().unwrap_or(' ');
-                                matches!(last, 't' | 'd' | 'I')
-                                    && a[1..a.len()-1].chars().all(|c| matches!(c, 'p'))
-                            } =>
-                        {
-                            let last = a.chars().last().unwrap();
-                            if a.contains('p') { print_to_stdout = true; }
-                            if let Some(val) = cmd_args.get(i + 1) {
-                                match last {
-                                    't' => { target = Some(val.to_string()); }
-                                    'd' => { duration_ms = val.parse::<u64>().ok(); }
-                                    _ => {}
-                                }
-                                i += 1;
-                            }
-                        }
-                        s => { message.push(s.to_string()); }
+                // Every tmux flag (`aCc:d:lINpt:F:v`) is parsed as a flag and
+                // an unknown one is refused ("unknown flag -x", rc 1) rather
+                // than printed as message text; `display -p -- -x` is the way
+                // to print one (#795 follow up).
+                let parsed = match crate::cli::parse_display_message_args(&cmd_args[1..]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        eprintln!("psmux: display-message: {}", error);
+                        std::process::exit(1);
                     }
-                    i += 1;
-                }
-                let msg = message.join(" ");
+                };
+                let target = parsed.target.clone();
+                let client = parsed.client.clone();
+                // `-a` and `-v` print to the caller, so the reply is awaited
+                // the same way `-p` is.
+                let print_to_stdout = parsed.print || parsed.list_all || parsed.verbose;
+                let duration_ms: Option<u64> = parsed.delay.as_deref().and_then(|d| d.parse::<u64>().ok());
+                let msg = parsed.template().unwrap_or_default();
                 let mut cmd = "display-message".to_string();
+                if let Some(ref c) = client {
+                    // With no target, the format describes the named client's
+                    // own session, so ask the server that holds the client.
+                    // psmux runs one server per session; tmux has one server
+                    // and finds the session through the client.
+                    let untargeted = target.is_none()
+                        && !explicit_session_target
+                        && std::env::var("PSMUX_TARGET_FULL").is_err();
+                    if untargeted {
+                        if let Some(session) = session_holding_client(l_socket_name.as_deref(), c) {
+                            env::set_var("PSMUX_TARGET_SESSION", session);
+                        }
+                    }
+                    cmd.push_str(&format!(" -c {}", crate::util::quote_arg(c)));
+                }
                 if let Some(t) = target { cmd.push_str(&format!(" -t {}", t)); }
-                if print_to_stdout { cmd.push_str(" -p"); }
+                if parsed.print { cmd.push_str(" -p"); }
                 if let Some(d) = duration_ms { cmd.push_str(&format!(" -d {}", d)); }
+                for (on, flag) in [
+                    (parsed.list_all, " -a"),
+                    (parsed.no_freeze, " -C"),
+                    (parsed.literal, " -l"),
+                    (parsed.ignore_keys, " -N"),
+                    (parsed.verbose, " -v"),
+                ] {
+                    if on { cmd.push_str(flag); }
+                }
                 // Quote the message to preserve literal whitespace (tabs etc)
                 // that would otherwise be split by the server's command parser.
-                cmd.push_str(&format!(" {}", crate::util::quote_arg(&msg)));
+                // `--` first, so a message that starts with `-` reaches the
+                // server as the message and not as a flag (issue #795).
+                if msg.is_empty() {
+                    cmd.push_str(&format!(" {}", crate::util::quote_arg(&msg)));
+                } else {
+                    cmd.push_str(&format!(" -- {}", crate::util::quote_arg(&msg)));
+                }
                 cmd.push('\n');
                 if print_to_stdout {
                     let resp = send_control_with_response(cmd)?;
@@ -3505,11 +4497,11 @@ fn run_main() -> io::Result<()> {
                     // real value, and left the shell believing the command had
                     // succeeded. Route it to stderr with the same "psmux: "
                     // prefix the client's own target errors use, and exit 1.
-                    if resp.trim_start().starts_with("ERROR:") {
-                        eprintln!(
-                            "psmux: {}",
-                            resp.trim().trim_start_matches("ERROR:").trim()
-                        );
+                    // Only the server's own target error counts (#865): a
+                    // message that merely starts with "ERROR" is output, as
+                    // in tmux.
+                    if let Some(e) = crate::cli::display_reply_error(&resp, &msg, parsed.literal) {
+                        eprintln!("psmux: {}", e);
                         std::process::exit(1);
                     }
                     print!("{}", resp);
@@ -3520,74 +4512,43 @@ fn run_main() -> io::Result<()> {
             }
             // run-shell - Run a shell command
             "run-shell" | "run" => {
-                let mut cmd_to_run: Vec<String> = Vec::new();
-                let mut background = false;
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-b" => { background = true; }
-                        s => { cmd_to_run.push(s.to_string()); }
-                    }
-                    i += 1;
-                }
-                let shell_cmd_str = cmd_to_run.join(" ");
-                if shell_cmd_str.trim().is_empty() {
-                    eprintln!("usage: run-shell [-b] shell-command");
-                    std::process::exit(1);
-                }
-                // `#{...}` can only be resolved against live server state, which
-                // this process does not have — the CLI path runs the command
-                // itself rather than going through the server. So when the
-                // command references a format variable, hand the whole thing to
-                // the server and let it run there (connection.rs expands, then
-                // executes). Without this, `psmux run-shell "x #{pane_id}"`
-                // passed the helper that literal text, exactly as the bind path
-                // used to.
-                if shell_cmd_str.contains("#{") {
-                    let mut line = String::from("run-shell");
-                    if background {
-                        line.push_str(" -b");
-                    }
-                    line.push(' ');
-                    line.push_str(&shell_cmd_str);
-                    line.push('\n');
-                    match crate::session::send_control_with_response(line) {
-                        Ok(resp) => {
-                            if !resp.is_empty() {
-                                io::stdout().write_all(resp.as_bytes())?;
-                            }
-                            return Ok(());
-                        }
-                        // No server reachable: fall through and run locally with
-                        // the format text unexpanded. That is the pre-existing
-                        // behaviour, and it beats refusing to run at all.
-                        Err(e) => {
-                            eprintln!("run-shell: {} (running without format expansion)", e);
-                        }
-                    }
-                }
-                let shell_cmd = crate::util::expand_run_shell_path(&shell_cmd_str);
-                // Run the command using the resolved shell
-                if background {
-                    let mut c = crate::commands::build_run_shell_command(&shell_cmd);
-                    // Report a failure to START the command. `-b` waives the
-                    // output, not the error.
-                    if let Err(e) = c.spawn() {
-                        eprintln!("run-shell: {}: {}", shell_cmd, e);
+                // `-b` and `-d delay` (cmd-run-shell.c:47); the rest is the
+                // shell command.
+                let parsed = match crate::commands::parse_run_shell_args(&cmd_args[1..]) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        eprintln!("psmux: {}", e);
                         std::process::exit(1);
                     }
-                } else {
-                    let mut c = crate::commands::build_run_shell_command(&shell_cmd);
-                    let output = c.output()?;
-                    io::stdout().write_all(&output.stdout)?;
-                    io::stderr().write_all(&output.stderr)?;
-                    std::process::exit(output.status.code().unwrap_or(0));
+                };
+                let shell_cmd = parsed.command.join(" ");
+                if shell_cmd.trim().is_empty() && parsed.delay.is_none() {
+                    eprintln!("usage: run-shell [-b] [-d delay] shell-command");
+                    std::process::exit(1);
                 }
-                return Ok(());
+                let line = crate::commands::cli_run_shell_server_line(
+                    parsed.background, parsed.delay, parsed.cwd.as_deref(), &shell_cmd);
+                let cwd = env::current_dir()?;
+                match crate::session::send_run_shell_with_response(&line, &cwd)? {
+                    crate::session::RunShellRoute::Native(reply) => {
+                        write_shell_output(io::stdout(), -11, &reply.stdout)?;
+                        write_shell_output(io::stderr(), -12, &reply.stderr)?;
+                        std::process::exit(reply.code);
+                    }
+                    // No server, or one from an older psmux: nothing was sent,
+                    // so do exactly what psmux did before the native reply.
+                    crate::session::RunShellRoute::Legacy => {
+                        return run_shell_legacy_cli(&parsed, &shell_cmd);
+                    }
+                }
             }
             // respawn-pane - Restart the pane's process
             "respawn-pane" | "respawnp" | "resp" => {
                 let mut cmd = "respawn-pane".to_string();
+                // The respawned process gets this client's PATH (#829).
+                if let Some(kv) = crate::cli::client_path_env_value(&cmd_args, std::env::var_os("PATH").as_deref()) {
+                    cmd.push_str(&format!(" -e {}", crate::util::quote_arg(&kv)));
+                }
                 let mut i = 1;
                 while i < cmd_args.len() {
                     match cmd_args[i].as_str() {
@@ -3631,7 +4592,13 @@ fn run_main() -> io::Result<()> {
             }
             // last-window - Select last used window
             "last-window" | "last" => {
-                send_control("last-window\n".to_string())?;
+                // tmux: `no last window` at exit 1 (cmd-select-window.c:118).
+                // Fire and forget here exited 0 with nothing to go back to.
+                let resp = send_control_with_response("last-window\n".to_string())?;
+                if resp.trim_start().starts_with("ERROR") {
+                    eprintln!("psmux: {}", resp.trim_start().trim_start_matches("ERROR:").trim());
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // last-pane - Select last used pane
@@ -3639,7 +4606,34 @@ fn run_main() -> io::Result<()> {
                 // tmux errors "no last pane" at exit 1 when the window has
                 // none (cmd-select-pane.c:176); psmux exited 0 in silence
                 // (#693 item 5).
-                let resp = send_control_with_response("last-pane\n".to_string())?;
+                // -d / -e toggle the last pane's input (tmux's last-pane
+                // shares cmd_select_pane_exec with select-pane -l), so they
+                // and -t travel with the command; they used to be dropped,
+                // which made `last-pane -d` SELECT the last pane.
+                // A plain `last-pane -t` keeps acting on the current window as
+                // it always has here; only the toggle carries its -t.
+                let mut cmd = "last-pane".to_string();
+                let expanded = crate::cli::expand_flag_clusters("last-pane", &cmd_args[1..]);
+                let toggle = expanded.iter().any(|a| a == "-d" || a == "-e");
+                let mut i = 0;
+                while i < expanded.len() {
+                    match expanded[i].as_str() {
+                        "-t" => {
+                            if let Some(t) = expanded.get(i + 1) {
+                                if toggle {
+                                    cmd.push_str(&format!(" -t {}", t));
+                                }
+                                i += 1;
+                            }
+                        }
+                        "-d" => cmd.push_str(" -d"),
+                        "-e" => cmd.push_str(" -e"),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                cmd.push('\n');
+                let resp = send_control_with_response(cmd)?;
                 if resp.trim_start().starts_with("ERROR") {
                     eprintln!("psmux: {}", resp.trim_start().trim_start_matches("ERROR:").trim());
                     std::process::exit(1);
@@ -3728,6 +4722,8 @@ fn run_main() -> io::Result<()> {
                 let mut source_spec = String::new();
                 let mut horizontal = false;
                 let mut detach = false;
+                let mut before = false;
+                let mut size_arg: Option<String> = None;
                 let mut i = 1;
                 while i < cmd_args.len() {
                     match cmd_args[i].as_str() {
@@ -3738,6 +4734,16 @@ fn run_main() -> io::Result<()> {
                         // (cmd-join-pane.c:515). Dropping it here is why
                         // join-pane -d switched anyway (#689).
                         "-d" => detach = true,
+                        // -b is forwarded for the same reason (#725).
+                        "-b" => before = true,
+                        // -l size / -p percentage: forwarded, the server sizes
+                        // the joined pane (layout_get_tiled_cell).
+                        "-l" | "-p" => {
+                            if let Some(v) = cmd_args.get(i + 1) {
+                                size_arg = Some(format!(" {} {}", cmd_args[i], v));
+                                i += 1;
+                            }
+                        }
                         "-s" => {
                             if let Some(t) = cmd_args.get(i + 1) {
                                 source_spec = t.to_string();
@@ -3751,18 +4757,28 @@ fn run_main() -> io::Result<()> {
                 // Get -t from the saved env var (global handler stripped it from cmd_args)
                 let target_spec = std::env::var("PSMUX_TARGET_FULL").unwrap_or_default();
                 // Check if source and target reference different sessions
-                let src_session = if source_spec.contains(':') {
-                    source_spec.split(':').next().unwrap_or("").to_string()
-                } else {
-                    String::new()
+                // Session halves are compared as registry identities: the routed
+                // session (PSMUX_TARGET_SESSION) is the on disk `<ns>__name`
+                // under -L while a typed `sess:1` carries the short name, so a
+                // raw string compare sent every same session move down the
+                // cross session path, which then looked for a server named by
+                // the bare name and failed. Normalising both sides also gives
+                // the genuine cross session path names it can resolve.
+                let session_half = |spec: &str| -> String {
+                    let Some((s, _)) = spec.split_once(':') else { return String::new() };
+                    let s = crate::cli::strip_exact_match_prefix(s);
+                    if s.is_empty() { return String::new(); }
+                    let s = match s.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) {
+                        Some(id) => crate::session::resolve_session_by_id(id).unwrap_or_else(|| s.to_string()),
+                        None => s.to_string(),
+                    };
+                    crate::session::namespaced_session_base(l_socket_name.as_deref(), &s)
                 };
-                let tgt_session = if target_spec.contains(':') {
-                    target_spec.split(':').next().unwrap_or("").to_string()
-                } else {
-                    String::new()
-                };
+                let src_session = session_half(&source_spec);
+                let tgt_session = session_half(&target_spec);
                 let current_session = std::env::var("PSMUX_TARGET_SESSION")
                     .or_else(|_| std::env::var("PSMUX_SESSION"))
+                    .map(|s| crate::session::namespaced_session_base(l_socket_name.as_deref(), &s))
                     .unwrap_or_default();
                 let effective_src = if src_session.is_empty() { current_session.clone() } else { src_session.clone() };
                 let effective_tgt = if tgt_session.is_empty() { current_session.clone() } else { tgt_session.clone() };
@@ -3780,8 +4796,12 @@ fn run_main() -> io::Result<()> {
                 let tgt_after_colon_check = if target_spec.contains(':') {
                     target_spec.split(':').nth(1).unwrap_or("")
                 } else { target_spec.as_str() };
-                let same_session = effective_src == effective_tgt && !effective_src.is_empty();
-                if same_session && !src_after_colon_check.is_empty() && !tgt_after_colon_check.is_empty() {
+                let same_session = !effective_src.is_empty()
+                    && crate::session::same_session_identity(l_socket_name.as_deref(), &effective_src, &effective_tgt);
+                // move-pane may stay in its window ("like join-pane but allows
+                // the same window"); the server refuses the same pane.
+                let move_pane = matches!(cmd, "move-pane" | "movep");
+                if same_session && !move_pane && !src_after_colon_check.is_empty() && !tgt_after_colon_check.is_empty() {
                     // Prefix with ':' so parse_target reads "0.2" as window=0,pane=2
                     // (a bare "0.2" is otherwise read as session="0", pane=2).
                     let sp_chk = crate::cli::parse_target(&format!(":{}", src_after_colon_check));
@@ -3793,31 +4813,18 @@ fn run_main() -> io::Result<()> {
                         }
                     }
                 }
-                if !effective_src.is_empty() && !effective_tgt.is_empty() && effective_src != effective_tgt {
-                    // Cross-session join-pane: orchestrate via TCP
-                    let src_after_colon = if source_spec.contains(':') {
-                        source_spec.split(':').nth(1).unwrap_or("0.0")
-                    } else if !source_spec.is_empty() {
-                        &source_spec
-                    } else {
-                        "0.0"
-                    };
-                    let tgt_after_colon = if target_spec.contains(':') {
-                        target_spec.split(':').nth(1).unwrap_or("")
-                    } else if !target_spec.is_empty() {
-                        &target_spec
-                    } else {
-                        ""
-                    };
-                    let sp = crate::cli::parse_target(src_after_colon);
-                    let tp = crate::cli::parse_target(tgt_after_colon);
+                if !effective_src.is_empty() && !effective_tgt.is_empty()
+                    && !crate::session::same_session_identity(l_socket_name.as_deref(), &effective_src, &effective_tgt)
+                {
+                    // Cross-session join-pane: orchestrate via TCP. The window
+                    // and pane halves travel as specs (`:1.0`, `%3`): parsed
+                    // here without their colon, `1.0` read as session "1"
+                    // pane 0, and the target half was dropped entirely.
                     match crate::cross_session::orchestrate_cross_session_join(
                         &effective_src,
-                        sp.window.unwrap_or(0),
-                        sp.pane.unwrap_or(0),
+                        &crate::cross_session::window_pane_half(&source_spec),
                         &effective_tgt,
-                        tp.window,
-                        tp.pane,
+                        &crate::cross_session::window_pane_half(&target_spec),
                         horizontal,
                     ) {
                         Ok(()) => {}
@@ -3827,23 +4834,41 @@ fn run_main() -> io::Result<()> {
                         }
                     }
                 } else {
-                    // Same-session join-pane: forward to server as before
-                    let mut cmd = "join-pane".to_string();
+                    // Same-session join-pane: forward to server as before,
+                    // under its own name: move-pane may stay in its window.
+                    let mut cmd = if move_pane { "move-pane" } else { "join-pane" }.to_string();
                     if horizontal { cmd.push_str(" -h"); }
                     if detach { cmd.push_str(" -d"); }
+                    if before { cmd.push_str(" -b"); }
+                    if let Some(ref s) = size_arg { cmd.push_str(s); }
                     if !source_spec.is_empty() { cmd.push_str(&format!(" -s {}", source_spec)); }
                     if !target_spec.is_empty() { cmd.push_str(&format!(" -t {}", target_spec)); }
                     cmd.push('\n');
-                    send_control(cmd)?;
+                    // The server resolves `%id` ends and answers tmux's
+                    // refusals (`can't join a pane to its own window` for
+                    // `-s %3 -t sess:0` when %3 is in window 0): print them
+                    // at exit 1 instead of a silent exit 0.
+                    let resp = send_control_with_response(cmd)?;
+                    if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                        eprintln!("psmux: {}", msg.trim_end());
+                        std::process::exit(1);
+                    }
                 }
                 return Ok(());
             }
             // rename-window - Rename current window
             "rename-window" | "renamew" => {
-                // cmd_args[0] is the command, cmd_args[1] should be the new name
-                if let Some(name) = cmd_args.get(1) {
-                    if !name.starts_with('-') {
-                        send_control(format!("rename-window {}\n", crate::util::quote_arg(name)))?;
+                // The operand read the way tmux's getopt reads it: after `--`
+                // a dash-leading name is the name (issue #795), and `--` on
+                // the wire keeps the server from reading it as a flag.
+                let operand_args: Vec<&str> = cmd_args[1..].iter().map(|s| s.as_str()).collect();
+                if let Some(name) = crate::cli::first_operand("rename-window", &operand_args) {
+                    // Read the reply: a -t naming no window is the server's
+                    // "can't find window" (exit 1 in tmux), not a silent 0.
+                    let resp = send_control_with_response(format!("rename-window -- {}\n", crate::util::quote_arg(name)))?;
+                    if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                        eprintln!("psmux: {}", msg.trim_end());
+                        std::process::exit(1);
                     }
                 }
                 return Ok(());
@@ -3853,39 +4878,83 @@ fn run_main() -> io::Result<()> {
                 send_control("zoom-pane\n".to_string())?;
                 return Ok(());
             }
-            // source-file - Load a configuration file
+            // source-file - Load configuration files
             "source-file" | "source" => {
-                let mut quiet = false;
-                let mut file_path: Option<String> = None;
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-q" => { quiet = true; }
-                        "-n" => { /* parse only, don't execute */ }
-                        "-v" => { /* verbose */ }
-                        s if !s.starts_with('-') => { file_path = Some(s.to_string()); }
-                        _ => {}
-                    }
-                    i += 1;
+                // tmux's flags `Fnqv` and `-t target`, then one or more paths
+                // (cmd-source-file.c:42). Every path is read, in order; the CLI
+                // used to keep only the last one.
+                let mut spec = crate::config::source_spec_from_args(&cmd_args[1..]);
+                if spec.paths.is_empty() {
+                    eprintln!("psmux: source-file: too few arguments (need at least 1)");
+                    std::process::exit(1);
                 }
-                if let Some(path) = file_path {
-                    // Expand ~ to home directory
-                    let expanded = if path.starts_with('~') {
-                        let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
-                        path.replacen('~', &home, 1)
+                let cwd = env::current_dir().unwrap_or_default();
+                let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
+                let mut failed = false;
+                let mut paths = Vec::new();
+                for path in std::mem::take(&mut spec.paths) {
+                    // A format is expanded by the server (-F goes along).
+                    if spec.format {
+                        paths.push(path);
+                        continue;
+                    }
+                    let expanded = if path.starts_with('~') { path.replacen('~', &home, 1) } else { path };
+                    // Relative to this client's directory, as tmux resolves a
+                    // path against the client's cwd (cmd-source-file.c:201, :218).
+                    let expanded = if std::path::Path::new(&expanded).is_relative() {
+                        cwd.join(&expanded).display().to_string()
                     } else {
-                        path
+                        expanded
                     };
-                    if let Err(e) = std::fs::read_to_string(&expanded) {
-                        if !quiet {
-                            eprintln!("psmux: {}: {}", expanded, e);
-                            std::process::exit(1);
+                    // A glob is expanded by the server, which reports a pattern
+                    // that matches nothing.
+                    if expanded.contains('*') || expanded.contains('?') {
+                        paths.push(expanded);
+                        continue;
+                    }
+                    // A path that cannot be read is reported here and left out;
+                    // the others are still read, and the exit status is 1, as
+                    // tmux reports each one (cmd-source-file.c:221 to :236).
+                    // With -q a missing path is skipped without a word.
+                    match std::fs::read_to_string(&expanded) {
+                        Ok(_) => paths.push(expanded),
+                        Err(e) => {
+                            if !spec.quiet {
+                                eprintln!("psmux: {}: {}", expanded, e);
+                                failed = true;
+                            }
                         }
-                    } else {
-                        // Send source-file command to server if attached
-                        send_control(format!("source-file {}\n", crate::util::quote_arg(&expanded)))?;
                     }
                 }
+                // -n: parse only. tmux runs nothing from the files
+                // (cmd-source-file.c:193, cfg.c:182). psmux has no parse only
+                // mode that reports a file's parse errors, so a readable file
+                // is all -n checks here.
+                if !spec.parse_only && !paths.is_empty() {
+                    spec.paths = paths;
+                    // The server answers once the files have run (#734 follow
+                    // up), so this returns when their commands are done, as
+                    // tmux's client does (cmd-source-file.c waits for the
+                    // inserted commands before the item continues).
+                    let resp = crate::session::send_control_with_response_wait(
+                        format!("source-file {}\n", spec.wire()))?;
+                    // The commands' output goes to stdout. A command that
+                    // failed is an `ERROR:` line: its message goes to
+                    // stderr and the exit status is 1, as tmux's client
+                    // reports cmdq_error (issue #842).
+                    let mut out = String::new();
+                    for l in resp.split_inclusive('\n') {
+                        match l.strip_prefix("ERROR: ") {
+                            Some(msg) => {
+                                eprintln!("psmux: {}", msg.trim_end());
+                                failed = true;
+                            }
+                            None => out.push_str(l),
+                        }
+                    }
+                    if !out.is_empty() { print!("{}", out); }
+                }
+                if failed { std::process::exit(1); }
                 return Ok(());
             }
             // list-keys - List all key bindings
@@ -3917,7 +4986,15 @@ fn run_main() -> io::Result<()> {
                 }
                 cmd.push('\n');
                 match send_control_with_response(cmd) {
-                    Ok(resp) => { print!("{}", resp); }
+                    Ok(resp) => {
+                        // A table that is none: "table %s doesn't exist" at
+                        // exit 1 (cmd-list-keys.c:201 at tag 3.8).
+                        if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                            eprintln!("psmux: {}", msg.trim_end());
+                            std::process::exit(1);
+                        }
+                        print!("{}", resp);
+                    }
                     Err(_) => {
                         // No running server — emit built-in defaults filtered by -T and key.
                         // Real tmux supports this without a server for the prefix table.
@@ -3946,7 +5023,7 @@ fn run_main() -> io::Result<()> {
             "bind-key" | "bind" => {
                 reject_unknown_key_name(&cmd_args, "bind-key");
                 reject_dangling_bound_command(&cmd_args);
-                let cmd_str: String = cmd_args.iter().map(|s| s.as_str()).collect::<Vec<&str>>().join(" ");
+                let cmd_str = crate::util::bind_key_wire_line(&cmd_args);
                 match send_control(format!("{}\n", cmd_str)) {
                     Ok(()) => {},
                     Err(e) if e.to_string().contains("no session") => {
@@ -3960,8 +5037,15 @@ fn run_main() -> io::Result<()> {
             "unbind-key" | "unbind" => {
                 reject_unknown_key_name(&cmd_args, "unbind-key");
                 let cmd_str: String = cmd_args.iter().map(|s| s.as_str()).collect::<Vec<&str>>().join(" ");
-                match send_control(format!("{}\n", cmd_str)) {
-                    Ok(()) => {},
+                match send_control_with_response(format!("{}\n", cmd_str)) {
+                    // A table that is none: "table %s doesn't exist" at exit 1
+                    // (cmd-unbind-key.c:89-96 at tag 3.8).
+                    Ok(resp) => {
+                        if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                            eprintln!("psmux: {}", msg.trim_end());
+                            std::process::exit(1);
+                        }
+                    },
                     Err(e) if e.to_string().contains("no session") => {
                         eprintln!("warning: no active session; unbind-key will take effect when set inside a session or via config file");
                     },
@@ -4126,13 +5210,14 @@ fn run_main() -> io::Result<()> {
                 let mut cmd_true: Option<String> = None;
                 let mut cmd_false: Option<String> = None;
                 let mut format_mode = false;
+                let mut target: Option<String> = None;
                 let mut i = 1;
                 
                 while i < cmd_args.len() {
                     match cmd_args[i].as_str() {
                         "-b" => { background = true; }
                         "-F" => { format_mode = true; }
-                        "-t" => { i += 1; } // Skip target
+                        "-t" => { i += 1; target = cmd_args.get(i).map(|s| s.to_string()); }
                         s if !s.starts_with('-') => {
                             if condition.is_none() {
                                 condition = Some(s.to_string());
@@ -4148,6 +5233,58 @@ fn run_main() -> io::Result<()> {
                 }
                 
                 if let (Some(cond), Some(true_cmd)) = (condition, cmd_true) {
+                    // tmux format expands the shell command before it runs
+                    // (cmd-if-shell.c:86), against the target or, on an empty
+                    // server, against no session at all. Only the server can
+                    // expand, so a condition with a `#` in it goes to the
+                    // server whole and runs there, as run-shell's does. This
+                    // process used to run it verbatim: `if-shell 'guard
+                    // #{pid}'` handed the guard the literal `#{pid}` (issue
+                    // #734 follow up).
+                    // `-F` with a -t goes whole to the server too (issue #793
+                    // follow up): its -t is tmux's CMD_FIND_CANFAIL, which the
+                    // server honours, while expanding the format here sent a
+                    // targeted display-message that a missing pane refuses,
+                    // and that refusal text then counted as a true condition.
+                    // The -t itself was peeled off into PSMUX_TARGET_FULL (the
+                    // TARGET line) before this arm ran.
+                    let has_target = target.is_some()
+                        || std::env::var("PSMUX_TARGET_FULL").is_ok_and(|t| !t.is_empty());
+                    if (!format_mode && cond.contains('#')) || (format_mode && has_target) {
+                        let mut line = String::from("if-shell");
+                        if background { line.push_str(" -b"); }
+                        if format_mode { line.push_str(" -F"); }
+                        if let Some(t) = &target {
+                            line.push_str(" -t ");
+                            line.push_str(&crate::util::quote_arg(t));
+                        }
+                        for a in [Some(&cond), Some(&true_cmd), cmd_false.as_ref()].into_iter().flatten() {
+                            line.push(' ');
+                            line.push_str(&crate::util::quote_arg(a));
+                        }
+                        line.push('\n');
+                        // Waits however long the condition and the branch take
+                        // (#734 follow up). A 3 s read bound turned a slow one
+                        // into "no response", and the fallback below then ran
+                        // the condition and the branch a second time while the
+                        // server was still on the first: a duplicate session.
+                        match crate::session::send_control_with_response_wait(line) {
+                            Ok(resp) => {
+                                if !resp.is_empty() { print!("{}", resp); }
+                                return Ok(());
+                            }
+                            // No server reachable: run it here unexpanded, the
+                            // old behaviour, rather than not at all.
+                            Err(e) => eprintln!("if-shell: {} (running without format expansion)", e),
+                        }
+                    }
+                    // A shell condition is a job: tmux runs it in the server,
+                    // with the server's environment and $TMUX (#804).
+                    let job_env = if !format_mode && !["true", "1", "false", "0"].contains(&cond.as_str()) {
+                        crate::commands::fetch_server_job_environment()
+                    } else {
+                        None
+                    };
                     if background && !format_mode {
                         // -b flag: run the condition check in a background thread
                         // and dispatch the result command asynchronously (like tmux)
@@ -4158,8 +5295,12 @@ fn run_main() -> io::Result<()> {
                                 let mut c = std::process::Command::new(&shell_prog);
                                 for a in &shell_args { c.arg(a); }
                                 c.arg(&cond);
+                                c.stdin(std::process::Stdio::null());
                                 c.stdout(std::process::Stdio::null());
                                 c.stderr(std::process::Stdio::null());
+                                if let Some(env) = &job_env {
+                                    crate::commands::apply_server_job_environment(&mut c, env);
+                                }
                                 { use crate::platform::HideWindowCommandExt; c.hide_window(); }
                                 c.status().map(|s| s.success()).unwrap_or(false)
                             };
@@ -4190,8 +5331,12 @@ fn run_main() -> io::Result<()> {
                             let mut c = std::process::Command::new(&shell_prog);
                             for a in &shell_args { c.arg(a); }
                             c.arg(&cond);
+                            c.stdin(std::process::Stdio::null());
                             c.stdout(std::process::Stdio::null());
                             c.stderr(std::process::Stdio::null());
+                            if let Some(env) = &job_env {
+                                crate::commands::apply_server_job_environment(&mut c, env);
+                            }
                             { use crate::platform::HideWindowCommandExt; c.hide_window(); }
                             c.status().map(|s| s.success()).unwrap_or(false)
                         }
@@ -4210,7 +5355,9 @@ fn run_main() -> io::Result<()> {
                             format!("{}\n", cmd)
                         };
                         // Use send_control_with_response to capture any output from the chosen command
-                        let resp = send_control_with_response(tcp_cmd)?;
+                        // The branch may create a session (#734 follow up),
+                        // which can take longer than the 3 s read bound.
+                        let resp = crate::session::send_control_with_response_wait(tcp_cmd)?;
                         if !resp.is_empty() {
                             print!("{}", resp);
                         }
@@ -4359,10 +5506,43 @@ fn run_main() -> io::Result<()> {
                 }
                 return Ok(());
             }
-            // list-clients - List all clients
+            // list-clients [-F format] [-f filter] [-O order] [-r] [-t session]
             "list-clients" | "lsc" => {
-                let resp = send_control_with_response("list-clients\n".to_string())?;
-                print!("{}", resp);
+                // Every flag was dropped here, so `-F` never reached the server
+                // and every line was the default one (issue #724).
+                let mut cmd = "list-clients".to_string();
+                let mut i = 1;
+                while i < cmd_args.len() {
+                    let a = cmd_args[i].as_str();
+                    match a {
+                        "-F" | "-f" | "-O" => {
+                            if let Some(v) = cmd_args.get(i + 1) {
+                                cmd.push_str(&format!(" {} {}", a, crate::util::quote_arg(v)));
+                                i += 1;
+                            }
+                        }
+                        "-r" => cmd.push_str(" -r"),
+                        _ if a.len() > 2 && (a.starts_with("-F") || a.starts_with("-f") || a.starts_with("-O")) => {
+                            cmd.push_str(&format!(" {} {}", &a[..2], crate::util::quote_arg(&a[2..])));
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                cmd.push('\n');
+                if explicit_session_target {
+                    print!("{}", send_control_with_response(cmd)?);
+                } else {
+                    // tmux lists the clients of EVERY session on the server.
+                    // psmux runs one server per session, so ask each of them.
+                    let replies = query_every_session(l_socket_name.as_deref(), &cmd);
+                    if replies.is_empty() {
+                        print!("{}", send_control_with_response(cmd)?);
+                    }
+                    for (_, text) in replies {
+                        print!("{}", text);
+                    }
+                }
                 return Ok(());
             }
             // switch-client - Switch the current client to another session
@@ -4457,52 +5637,28 @@ fn run_main() -> io::Result<()> {
                 print!("{}", resp);
                 return Ok(());
             }
-            // set-environment / setenv - Set environment variable
-            "set-environment" | "setenv" => {
-                let mut cmd = "set-environment".to_string();
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-g" => { cmd.push_str(" -g"); }
-                        "-r" => { cmd.push_str(" -r"); }
-                        "-u" => { cmd.push_str(" -u"); }
-                        "-h" => { cmd.push_str(" -h"); }
-                        "-t" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                cmd.push_str(&format!(" -t {}", t));
-                                i += 1;
-                            }
-                        }
-                        s => { cmd.push_str(&format!(" {}", s)); }
-                    }
-                    i += 1;
-                }
-                cmd.push('\n');
-                send_control(cmd)?;
-                return Ok(());
-            }
-            // show-environment / showenv - Show environment variables
-            "show-environment" | "showenv" => {
-                let mut cmd = "show-environment".to_string();
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-g" => { cmd.push_str(" -g"); }
-                        "-s" => { cmd.push_str(" -s"); }
-                        "-h" => { cmd.push_str(" -h"); }
-                        "-t" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                cmd.push_str(&format!(" -t {}", t));
-                                i += 1;
-                            }
-                        }
-                        s if !s.starts_with('-') => { cmd.push_str(&format!(" {}", s)); }
-                        _ => {}
-                    }
-                    i += 1;
+            // set-environment / setenv, show-environment / showenv (#775).
+            // Every argument is forwarded (quoted when it needs it) and the
+            // server's parser applies tmux's flags; a refusal such as
+            // `unknown variable: NAME` or `no value specified` is printed on
+            // stderr at exit 1, like tmux's cmdq_error.
+            "set-environment" | "setenv" | "show-environment" | "showenv" => {
+                let verb = if matches!(cmd_args[0].as_str(), "set-environment" | "setenv") {
+                    "set-environment"
+                } else {
+                    "show-environment"
+                };
+                let mut cmd = verb.to_string();
+                for a in &cmd_args[1..] {
+                    cmd.push(' ');
+                    cmd.push_str(&crate::util::quote_arg_if_needed(a));
                 }
                 cmd.push('\n');
                 let resp = send_control_with_response(cmd)?;
+                if let Some(err) = resp.trim_start().strip_prefix("ERROR:") {
+                    eprintln!("{}", err.trim());
+                    std::process::exit(1);
+                }
                 print!("{}", resp);
                 return Ok(());
             }
@@ -4585,11 +5741,13 @@ fn run_main() -> io::Result<()> {
                 }
                 if let Some(path) = file_path {
                     let mut cmd = "show-buffer".to_string();
-                    if let Some(b) = buffer_name {
+                    if let Some(ref b) = buffer_name {
                         cmd.push_str(&format!(" -b {}", b));
                     }
                     cmd.push('\n');
                     let content = send_control_with_response(cmd)?;
+                    exit_on_missing_buffer(&content, buffer_name.as_deref());
+                    let content = buffer_from_show_reply(&content).to_string();
                     if path == "-" {
                         print!("{}", content);
                     } else if append {
@@ -4627,12 +5785,15 @@ fn run_main() -> io::Result<()> {
             "pipe-pane" | "pipep" => {
                 let mut cmd = "pipe-pane".to_string();
                 let mut i = 1;
+                let mut options = true;
                 while i < cmd_args.len() {
                     match cmd_args[i].as_str() {
-                        "-I" => { cmd.push_str(" -I"); }
-                        "-O" => { cmd.push_str(" -O"); }
-                        "-o" => { cmd.push_str(" -o"); }
-                        "-t" => {
+                        "--" if options => { cmd.push_str(" --"); options = false; }
+                        "-IO" | "-OI" if options => { cmd.push_str(" -I -O"); }
+                        "-I" if options => { cmd.push_str(" -I"); }
+                        "-O" if options => { cmd.push_str(" -O"); }
+                        "-o" if options => { cmd.push_str(" -o"); }
+                        "-t" if options => {
                             if let Some(t) = cmd_args.get(i + 1) {
                                 cmd.push_str(&format!(" -t {}", t));
                                 i += 1;
@@ -4645,7 +5806,10 @@ fn run_main() -> io::Result<()> {
                         // arrive as several arguments (issue #563). Quoting through
                         // quote_arg_if_needed makes that join an identity and
                         // escapes backslashes to match parse_command_line.
-                        s => { cmd.push_str(&format!(" {}", crate::util::quote_arg_if_needed(s))); }
+                        s => {
+                            options = false;
+                            cmd.push_str(&format!(" {}", crate::util::quote_arg_if_needed(s)));
+                        }
                     }
                     i += 1;
                 }
@@ -4687,14 +5851,32 @@ fn run_main() -> io::Result<()> {
             }
             // set-hook - Set a hook
             "set-hook" => {
-                let cmd_str: String = cmd_args.iter().map(|s| s.as_str()).collect::<Vec<&str>>().join(" ");
-                send_control(format!("{}\n", cmd_str))?;
+                // Each argument that needs it goes quoted, so the hook's
+                // command stays ONE argument: `set-hook -g h 'cmd1 \; cmd2'`
+                // stores the whole list, as tmux does (an argv element is only
+                // split when it ENDS in `;`, cmd-parse.y:1094-1103). Joined
+                // bare, the server's line splitter cut it at the `\;`, stored
+                // `cmd1` and ran `cmd2` there and then. A lone `;` or `\;`
+                // argument is left as it was.
+                let cmd_str = crate::util::quoted_wire_line(&cmd_args);
+                // A name that is no hook: "invalid option: NAME" at exit 1,
+                // as tmux's set-hook is set-option (cmd-set-option.c:269).
+                let resp = send_control_with_response(format!("{}\n", cmd_str))?;
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // show-hooks - Show hooks
             "show-hooks" => {
                 let cmd_str: String = cmd_args.iter().map(|s| s.as_str()).collect::<Vec<&str>>().join(" ");
                 let resp = send_control_with_response(format!("{}\n", cmd_str))?;
+                // A name that is no hook: "invalid option: NAME" at exit 1.
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 print!("{}", resp);
                 return Ok(());
             }
@@ -4708,52 +5890,57 @@ fn run_main() -> io::Result<()> {
                 send_control("previous-layout\n".to_string())?;
                 return Ok(());
             }
-            // choose-tree / choose-window / choose-session — interactive TUI choosers.
-            // From the CLI just forward to the server so the attached client
-            // (if any) can display the chooser.  Return exit 0.
-            "choose-tree" | "choose-window" | "choose-session" => {
-                send_control(format!("{}\n", cmd))?;
+            // choose-tree opens a chooser on an attached client. The flags go
+            // to the server as given, since `-s` picks the session list over
+            // the tree. choose-window and choose-session are default aliases.
+            "choose-tree" => {
+                let line = std::iter::once(cmd.to_string())
+                    .chain(cmd_args[1..].iter().map(|a| crate::util::quote_arg_if_needed(a)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                send_control(format!("{}\n", line))?;
                 return Ok(());
             }
             // command-prompt - Open interactive command prompt
             "command-prompt" => {
-                let mut cmd = "command-prompt".to_string();
-                let mut i = 1;
-                while i < cmd_args.len() {
-                    match cmd_args[i].as_str() {
-                        "-I" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                cmd.push_str(&format!(" -I {}", t));
-                                i += 1;
+                // The prompt opens on an attached client, which runs it as it
+                // runs a prefix binding's (#789 follow up). Every argument goes
+                // to the server as given: this arm used to rebuild the line
+                // from -I, -p, -1, -N, -T and -t alone, so the template, -k,
+                // -F and -b never arrived.
+                let rest: Vec<&str> = cmd_args[1..].iter().map(|s| s.as_str()).collect();
+                let spec = crate::client::parse_command_prompt_args(
+                    &rest.iter().map(|a| crate::util::quote_arg_if_needed(a)).collect::<Vec<_>>().join(" "),
+                );
+                // `-t` names a CLIENT (cmd-command-prompt.c:84). A tty name
+                // routes to the session that client is attached to, as
+                // detach-client's does; anything else was routed as a session.
+                if let Some(t) = spec.target.as_deref() {
+                    if let Some(wanted) = client_target_tty(t) {
+                        match session_holding_client(l_socket_name.as_deref(), &wanted) {
+                            Some(sess) => env::set_var("PSMUX_TARGET_SESSION", &sess),
+                            None => {
+                                eprintln!("psmux: can't find client: {}", t);
+                                std::process::exit(1);
                             }
                         }
-                        "-p" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                cmd.push_str(&format!(" -p {}", t));
-                                i += 1;
-                            }
-                        }
-                        "-1" => { cmd.push_str(" -1"); }
-                        "-N" => { cmd.push_str(" -N"); }
-                        "-W" => { cmd.push_str(" -W"); }
-                        "-T" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                cmd.push_str(&format!(" -T {}", t));
-                                i += 1;
-                            }
-                        }
-                        "-t" => {
-                            if let Some(t) = cmd_args.get(i + 1) {
-                                cmd.push_str(&format!(" -t {}", t));
-                                i += 1;
-                            }
-                        }
-                        _ => {}
                     }
-                    i += 1;
                 }
-                cmd.push('\n');
-                send_control(cmd)?;
+                let line = format!(
+                    "command-prompt {}\n",
+                    rest.iter().map(|a| crate::util::quote_arg_if_needed(a)).collect::<Vec<_>>().join(" ")
+                );
+                // Without -b the command waits until the prompt closes, as
+                // tmux's does, however long that takes.
+                let resp = if spec.background {
+                    send_control_with_response(line)?
+                } else {
+                    crate::session::send_control_with_response_wait(line)?
+                };
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // display-menu - Display a menu
@@ -4766,6 +5953,12 @@ fn run_main() -> io::Result<()> {
             }
             // display-popup - Display a popup window
             "display-popup" | "popup" => {
+                // A bad -b (or a flag missing its value) fails here at exit 1
+                // with tmux's wording instead of being sent and dropped (#792).
+                if let Err(e) = crate::popup::parse_display_popup_args(cmd_args.get(1..).unwrap_or(&[])) {
+                    eprintln!("psmux: {}", e);
+                    std::process::exit(1);
+                }
                 let parts: Vec<String> = cmd_args.iter().map(|s| {
                     crate::util::quote_arg_if_needed(s)
                 }).collect();
@@ -4773,22 +5966,39 @@ fn run_main() -> io::Result<()> {
                 return Ok(());
             }
             "new-pane" | "newp" => {
-                let parts: Vec<String> = cmd_args.iter().map(|s| {
+                // The floating pane gets this client's PATH (#829).
+                let owned: Vec<String> = cmd_args.iter().map(|s| s.to_string()).collect();
+                let owned = crate::cli::with_client_path(&owned, std::env::var_os("PATH").as_deref());
+                let parts: Vec<String> = owned.iter().map(|s| {
                     crate::util::quote_arg_if_needed(s)
                 }).collect();
                 let line = format!("{}\n", parts.join(" "));
-                // -P prints the new pane id, so read the server's response.
-                if cmd_args.iter().any(|a| a.as_str() == "-P") {
-                    let resp = send_control_with_response(line)?;
-                    print!("{}", resp);
-                } else {
-                    send_control(line)?;
+                // Read the reply either way: -P prints the new pane id, and a
+                // flag a floating pane cannot honour is refused with a message
+                // that fire and forget would have dropped at exit 0.
+                let resp = send_control_with_response(line)?;
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR:") {
+                    eprintln!("psmux: {}", msg.trim());
+                    std::process::exit(1);
                 }
+                print!("{}", resp);
                 return Ok(());
             }
-            // server-info - Show server information
-            "server-info" | "info" => {
-                let resp = send_control_with_response("server-info\n".to_string())?;
+            // show-messages prints the server information: tmux's default
+            // aliases make info and server-info `show-messages -JT`, and psmux
+            // has no message log to show.
+            "show-messages" | "showmsgs" => {
+                // show-messages -t names a client and may name none
+                // (CMD_CLIENT_CANFAIL, cmd-show-messages.c): a client found
+                // picks the session it is on, anything else routes as usual.
+                let client = env::var("PSMUX_TARGET_FULL").ok().and_then(|t| client_target_tty(&t));
+                if let Some(tty) = client {
+                    env::remove_var("PSMUX_TARGET_FULL");
+                    if let Some(sess) = session_holding_client(l_socket_name.as_deref(), &tty) {
+                        env::set_var("PSMUX_TARGET_SESSION", &sess);
+                    }
+                }
+                let resp = send_control_with_response("show-messages\n".to_string())?;
                 print!("{}", resp);
                 return Ok(());
             }
@@ -4805,60 +6015,57 @@ fn run_main() -> io::Result<()> {
                 send_control(format!("{}\n", parts.join(" ")))?;
                 return Ok(());
             }
-            // start-server / warmup - Pre-spawn a warm server
+            // start-server / warmup - start the namespace's server
             "start-server" | "start" | "warmup" => {
-                // Pre-spawn a warm __warm__ server so the next new-session is
-                // instant.  Also triggers Windows Defender's scan cache on the
-                // binary, eliminating the ~200-400ms first-run penalty.
-                let warm_base = if let Some(ref l) = l_socket_name {
-                    format!("{}____warm__", l)
-                } else {
-                    "__warm__".to_string()
-                };
-                let warm_port_path = crate::paths::port_file(&warm_base);
-                // Check if warm server is already running
-                let already_running = if std::path::Path::new(&warm_port_path).exists() {
-                    if let Ok(port_str) = std::fs::read_to_string(&warm_port_path) {
-                        if let Ok(port) = port_str.trim().parse::<u16>() {
-                            std::net::TcpStream::connect_timeout(
-                                &format!("127.0.0.1:{}", port).parse().unwrap(),
-                                Duration::from_millis(100),
-                            ).is_ok()
-                        } else { false }
-                    } else { false }
-                } else { false };
-                if already_running {
+                // #798: shared mode never reaches the per session standby below.
+                crate::server::shared::gate_server_start(l_socket_name.as_deref());
+                // psmux's form of a running server with no session is the
+                // namespace's __warm__ standby, so start-server makes sure one
+                // is up. That also pre-warms the next new-session and Windows
+                // Defender's scan cache on the binary (~200-400ms first run).
+                //
+                // Issue #734: tmux runs the commands queued after start-server
+                // (`start-server \; set -g exit-empty off`) on the server it
+                // just started (client.c sets CLIENT_STARTSERVER when any
+                // command in the list carries CMD_STARTSERVER, then sends the
+                // whole list). psmux used to return here and drop the queue,
+                // so exit-empty never changed and the empty server stayed
+                // invisible. The queue now runs, one command per invocation
+                // of this binary with the same global flags, against the
+                // standby, which is therefore waited for first.
+                let warm_base = crate::session::warm_base_for(l_socket_name.as_deref());
+                let tail_start = command_index.map(|i| i + 1).unwrap_or(args.len());
+                let queue = crate::cli::split_command_queue(&args[tail_start..]);
+                // The first group is start-server's own (empty) argument list.
+                let queued: Vec<Vec<String>> = queue.into_iter().skip(1).collect();
+                ensure_standby_server(l_socket_name.as_deref(), &warm_base, !queued.is_empty())?;
+                if queued.is_empty() {
                     return Ok(());
                 }
-                // Clean up stale port file if any
-                let _ = std::fs::remove_file(&warm_port_path);
-                // Spawn the warm server
                 let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
-                let mut server_args: Vec<String> = vec!["server".into(), "-s".into(), "__warm__".into()];
-                if let Some(ref l) = l_socket_name {
-                    server_args.push("-L".into());
-                    server_args.push(l.clone());
-                }
-                // Detect terminal size for the warm server
-                if let Ok((tw, th)) = crossterm::terminal::size() {
-                    let h = th.saturating_sub(1);
-                    if tw > 0 && h > 0 {
-                        server_args.push("-x".into());
-                        server_args.push(tw.to_string());
-                        server_args.push("-y".into());
-                        server_args.push(h.to_string());
+                let globals: Vec<String> = command_index
+                    .map(|i| args[1..i].to_vec())
+                    .unwrap_or_default();
+                // Commands before the first new-session address the standby
+                // directly. A new-session claims it, and from then on the
+                // queue follows ordinary routing to the session it became.
+                let mut route_to_standby = true;
+                for command in queued {
+                    let mut child = std::process::Command::new(&exe);
+                    child.args(&globals).args(&command);
+                    if route_to_standby {
+                        child.env(crate::session::ROUTE_WARM_ENV, &warm_base);
+                    } else {
+                        child.env_remove(crate::session::ROUTE_WARM_ENV);
                     }
-                }
-                #[cfg(windows)]
-                crate::platform::spawn_server_hidden(&exe, &server_args)?;
-                #[cfg(not(windows))]
-                {
-                    let mut cmd = std::process::Command::new(&exe);
-                    for a in &server_args { cmd.arg(a); }
-                    cmd.stdin(std::process::Stdio::null());
-                    cmd.stdout(std::process::Stdio::null());
-                    cmd.stderr(std::process::Stdio::null());
-                    let _child = cmd.spawn().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to spawn warm server: {e}")))?;
+                    let status = child.status()?;
+                    if matches!(command[0].as_str(), "new-session" | "new") {
+                        route_to_standby = false;
+                    }
+                    // tmux stops a command list at the first error.
+                    if !status.success() {
+                        std::process::exit(status.code().unwrap_or(1));
+                    }
                 }
                 return Ok(());
             }
@@ -4867,7 +6074,13 @@ fn run_main() -> io::Result<()> {
                 let parts: Vec<String> = cmd_args.iter().map(|s| {
                     crate::util::quote_arg_if_needed(s)
                 }).collect();
-                send_control(format!("{}\n", parts.join(" ")))?;
+                // With nobody attached to show the prompt, tmux fails with
+                // `no current client` (cmd-find.c:1298) at exit 1.
+                let resp = send_control_with_response(format!("{}\n", parts.join(" ")))?;
+                if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
+                    eprintln!("psmux: {}", msg.trim_end());
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // refresh-client - Refresh the client display
@@ -4914,14 +6127,6 @@ fn run_main() -> io::Result<()> {
             // send-prefix - Send the prefix key to the active pane
             "send-prefix" => {
                 send_control("send-prefix\n".to_string())?;
-                return Ok(());
-            }
-            // show-messages - Show message log
-            "show-messages" | "showmsgs" => {
-                let resp = send_control_with_response("show-messages\n".to_string())?;
-                if !resp.trim().is_empty() {
-                    print!("{}", resp);
-                }
                 return Ok(());
             }
             // suspend-client - Suspend client (no-op on Windows)
@@ -4975,6 +6180,10 @@ fn run_main() -> io::Result<()> {
                 // server (#580). Forward them the way respawn-pane does, with
                 // the opaque command quoted into one wire token.
                 let mut cmd = "respawn-window".to_string();
+                // The respawned process gets this client's PATH (#829).
+                if let Some(kv) = crate::cli::client_path_env_value(&cmd_args, std::env::var_os("PATH").as_deref()) {
+                    cmd.push_str(&format!(" -e {}", crate::util::quote_arg(&kv)));
+                }
                 let mut i = 1;
                 while i < cmd_args.len() {
                     match cmd_args[i].as_str() {
@@ -5026,6 +6235,12 @@ fn run_main() -> io::Result<()> {
                 return Ok(());
             }
             _ => {
+                // A `command-alias` of the server's, or an unknown command.
+                if let Some(index) = command_index.filter(|_| !cmd.is_empty() && !alias_expanded) {
+                    if let Some(result) = run_cli_alias(&args, index) {
+                        return result;
+                    }
+                }
                 // Unknown command - print error and exit
                 if !cmd.is_empty() {
                     eprintln!("psmux: unknown command: {}", cmd);
@@ -5076,6 +6291,12 @@ fn run_main() -> io::Result<()> {
         let session_name = env::var("PSMUX_SESSION_NAME").unwrap_or_else(|_| {
             crate::session::next_session_name(l_socket_name.as_deref())
         });
+        // PSMUX_SESSION_NAME names the registry files of the server spawned
+        // below, so a name no file name can carry is refused before it is.
+        if crate::session::unstorable_name_char(&session_name).is_some() {
+            eprintln!("invalid session name: {}", crate::util::visual_escape_message(&session_name));
+            std::process::exit(1);
+        }
         let port_file_base = if let Some(ref l) = l_socket_name {
             format!("{}__{}", l, session_name)
         } else {
@@ -5106,6 +6327,11 @@ fn run_main() -> io::Result<()> {
                 Duration::from_millis(100),
             ).is_ok())
             .unwrap_or(false);
+
+        // #798: about to claim or spawn a server; shared mode never does that here.
+        if !server_already_alive {
+            crate::server::shared::gate_server_start(l_socket_name.as_deref());
+        }
 
         // Try warm server claim first (fast path)
         // Skipped when PSMUX_NO_WARM=1 is set or config has 'set -g warm off',
@@ -5286,6 +6512,11 @@ fn run_main() -> io::Result<()> {
     if control_mode > 0 {
         return run_control_mode(control_mode);
     }
+    // Scrollback client: the host terminal gets the active pane's own output
+    // bytes instead of frames, so its scrollback works (crate::scrollback).
+    if let Some(flags) = scrollback {
+        return crate::scrollback::run(flags);
+    }
 
     // Raw VT pipe detection: under mintty (Git Bash/MSYS2, issue #474) and
     // under `ssh -T` (the Win10 SSH mouse workaround), stdin/stdout are pipes,
@@ -5365,7 +6596,19 @@ fn run_main() -> io::Result<()> {
     // `terminal-overrides` (`*:smcup@:rmcup@` keeps the host terminal on its
     // main screen), and that value arrives with the first frame.
     crate::terminal_overrides::arm_client_screen();
-    execute!(stdout, EnableBlinking, EnableMouseCapture, EnableBracketedPaste)?;
+    // No `EnableBlinking` here. It is DEC private mode 12, `\x1b[?12h`, and it
+    // turned the cursor's blinking on for every attach, whatever the terminal
+    // was set to, which is the opposite of leaving the cursor alone. tmux
+    // sends no such thing: `tty_start_tty` (tty.c) sends `cnorm`, which is
+    // visibility, and the blink rides along with the shape in DECSCUSR when a
+    // shape is asked for at all.
+    execute!(stdout, EnableMouseCapture)?;
+    if crate::ssh_input::host_bracketed_paste(
+        use_vt_input || pipe_vt,
+        crate::ssh_input::is_conemu_host(),
+    ) {
+        execute!(stdout, EnableBracketedPaste)?;
+    }
     apply_cursor_style(&mut stdout)?;
 
     let input = if pipe_vt {
@@ -5465,13 +6708,61 @@ fn run_main() -> io::Result<()> {
     // Without this, the last ratatui frame's foreground color can persist
     // into the main screen, making typed text invisible.
     let _ = execute!(out, crossterm::style::Print("\x1b[0m"));
-    // Reset cursor style to terminal default (\x1b[0 q)
-    let _ = execute!(out, crossterm::style::Print("\x1b[0 q"));
-    let _ = execute!(out, DisableBlinking, DisableMouseCapture, DisableBracketedPaste);
+    // Put the cursor back the way this client found it, and only when it
+    // moved it at all. A session that never asked for a shape or a blink
+    // leaves the terminal the cursor its user configured, on the way out as on
+    // the way in, which is why `DisableBlinking` is gone with its counterpart
+    // at attach.
+    //
+    // The shape first, then the blink, because on Windows Terminal a DECSCUSR
+    // code carries the blink with it: measured, `ESC [ 6 q` turned the
+    // reported mode 12 from set to reset and `ESC [ 0 q` turned it back.
+    //
+    // tmux stops at the equivalent of `ESC [ 0 q` here (`tty_stop_tty`,
+    // tty.c, sends `Se` or `Ss 0`), which is the TERMINAL's default and not
+    // where the user was. psmux asks at attach what the terminal was drawing,
+    // so it can put that back instead, and falls back to tmux's reset for a
+    // terminal that will not say.
+    if let Some(code) = crate::rendering::shape_restore() {
+        let _ = execute!(out, crossterm::style::Print(format!("\x1b[{} q", code)));
+    }
+    if let Some(on) = crate::rendering::blink_restore() {
+        let _ = execute!(out, crossterm::style::Print(if on { "\x1b[?12h" } else { "\x1b[?12l" }));
+    }
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
     // Leaves the alternate screen, or with `rmcup@` clears the main one (#700).
     crate::terminal_overrides::client_screen_stop(out);
     let _ = terminal.show_cursor();
     result
+}
+
+/// Whether the control client diagnostics log is on (PSMUX_CC_DEBUG set to
+/// anything but empty or "0").
+fn cc_debug_enabled() -> bool {
+    matches!(env::var_os("PSMUX_CC_DEBUG"), Some(v) if !v.is_empty() && v != "0")
+}
+
+/// Write one diagnostics log line with a single write, so the stdin and
+/// relay threads, which hold separate handles, never split each other's lines.
+fn cc_log_write(f: &mut std::fs::File, args: std::fmt::Arguments) {
+    let mut line = args.to_string();
+    line.push('\n');
+    let _ = f.write_all(line.as_bytes());
+}
+
+/// The kind of a server line for the diagnostics log: the notification or
+/// guard word (`%begin`, `%output`, ...) for a `%` line, else `data`. Only
+/// the leading word is kept, so no line contents reach the log.
+fn cc_debug_line_kind(line: &[u8]) -> &str {
+    if line.first() != Some(&b'%') {
+        return "data";
+    }
+    let end = line.iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'%'))
+        .unwrap_or(line.len());
+    match std::str::from_utf8(&line[..end.min(32)]) {
+        Ok(w) if w.len() > 1 => w,
+        _ => "data",
+    }
 }
 
 /// Run as a control mode client (psmux -C or psmux -CC).
@@ -5485,17 +6776,25 @@ fn run_main() -> io::Result<()> {
 /// protocol.  To bypass ConPTY, the SSH client must disable PTY allocation
 /// so that stdin/stdout are raw pipes: `ssh -T user@host tmux -CC`.
 fn run_control_mode(mode: u8) -> io::Result<()> {
-    use std::net::TcpStream;
-
-    // Create diagnostic log FIRST, before anything else, so we can see failures.
+    // The diagnostics log is opt in (PSMUX_CC_DEBUG=1). It records event
+    // kinds, byte counts, timings and errors only: never what was read from
+    // stdin, never what the server sent, never environment values.
     let psmux_dir = crate::paths::psmux_dir();
     let _ = std::fs::create_dir_all(&psmux_dir);
-    let cc_log_path = crate::paths::psmux_dir_file("cc_debug.log");
-    let mut log_file = std::fs::File::create(&cc_log_path).ok();
+    let cc_log_file_path = crate::paths::psmux_dir_file("cc_debug.log");
+    let cc_log_path: Option<String> = if cc_debug_enabled() {
+        Some(cc_log_file_path)
+    } else {
+        // Older builds always wrote this file with full stream contents;
+        // remove one left behind (best effort).
+        let _ = std::fs::remove_file(&cc_log_file_path);
+        None
+    };
+    let mut log_file = cc_log_path.as_ref().and_then(|p| std::fs::File::create(p).ok());
     macro_rules! cclog {
         ($($arg:tt)*) => {
             if let Some(ref mut f) = log_file {
-                let _ = writeln!(f, $($arg)*);
+                cc_log_write(f, format_args!($($arg)*));
                 let _ = f.flush();
             }
         }
@@ -5503,13 +6802,9 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
     cclog!("=== psmux control mode log ===");
     cclog!("time: {:?}", std::time::SystemTime::now());
     cclog!("mode: {}", if mode == 1 { "CONTROL" } else { "CONTROL_NOECHO" });
-    cclog!("USERPROFILE: {:?}", env::var("USERPROFILE"));
-    cclog!("HOME: {:?}", env::var("HOME"));
-    cclog!("log_path: {}", cc_log_path);
-    cclog!("SSH_CLIENT: {:?}", env::var("SSH_CLIENT"));
-    cclog!("SSH_CONNECTION: {:?}", env::var("SSH_CONNECTION"));
-    cclog!("PSMUX_SESSION_NAME: {:?}", env::var("PSMUX_SESSION_NAME"));
-    cclog!("PSMUX_REMOTE_ATTACH: {:?}", env::var("PSMUX_REMOTE_ATTACH"));
+    for var in ["USERPROFILE", "HOME", "SSH_CLIENT", "SSH_CONNECTION", "PSMUX_SESSION_NAME", "PSMUX_REMOTE_ATTACH"] {
+        cclog!("{} set: {}", var, env::var_os(var).is_some());
+    }
 
     // Win32 handle diagnostics
     #[cfg(windows)]
@@ -5563,123 +6858,105 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
     // `ssh -t`. Some clients (e.g. iTerm2's tmux integration) close stdin
     // on the SSH session shortly after seeing the DCS opener when no PTY
     // is allocated, so supporting `ssh -t` is required for them.
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetStdHandle(n: u32) -> *mut std::ffi::c_void;
-            fn GetConsoleMode(h: *mut std::ffi::c_void, m: *mut u32) -> i32;
-            fn SetConsoleMode(h: *mut std::ffi::c_void, m: u32) -> i32;
-        }
-        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-        const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
-        const ENABLE_LINE_INPUT: u32 = 0x0002;
-        const ENABLE_ECHO_INPUT: u32 = 0x0004;
-        const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
-        const ENABLE_VIRTUAL_TERMINAL_PROCESSING_OUT: u32 = 0x0004;
-        const DISABLE_NEWLINE_AUTO_RETURN: u32 = 0x0008;
-        unsafe {
-            let h_in = GetStdHandle(STD_INPUT_HANDLE);
-            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
-            let mut mode_in: u32 = 0;
-            let mut mode_out: u32 = 0;
-            if GetConsoleMode(h_in, &mut mode_in) != 0 {
-                let new_in = (mode_in & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
-                    | ENABLE_VIRTUAL_TERMINAL_INPUT;
-                let r = SetConsoleMode(h_in, new_in);
-                cclog!("ConPTY stdin: mode 0x{:x} -> 0x{:x} (set ok={})", mode_in, new_in, r);
-            }
-            if GetConsoleMode(h_out, &mut mode_out) != 0 {
-                let new_out = mode_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING_OUT | DISABLE_NEWLINE_AUTO_RETURN;
-                let r = SetConsoleMode(h_out, new_out);
-                cclog!("ConPTY stdout: mode 0x{:x} -> 0x{:x} (set ok={})", mode_out, new_out, r);
-            }
-        }
+    // The guard puts the console modes back when control mode ends.
+    let console = crate::platform::RawVtConsole::enable();
+    if let Some(c) = console.stdin {
+        cclog!("ConPTY stdin: mode 0x{:x} -> 0x{:x} (set ok={})", c.before, c.after, c.set_ok as i32);
     }
+    if let Some(c) = console.stdout {
+        cclog!("ConPTY stdout: mode 0x{:x} -> 0x{:x} (set ok={})", c.before, c.after, c.set_ok as i32);
+    }
+    // Whether stdin is a console whose own echo is switched off above.
+    let stdin_console = console.stdin.is_some();
 
     let session_name = env::var("PSMUX_SESSION_NAME")
         .unwrap_or_else(|_| "default".to_string());
-    cclog!("session: {}", session_name);
 
-    // Read port and key
-    let port_path = crate::paths::port_file(&session_name);
-    let key_path = crate::paths::key_file(&session_name);
-    cclog!("port_path: {}", port_path);
-    cclog!("key_path: {}", key_path);
-    cclog!("port_path exists: {}", std::path::Path::new(&port_path).exists());
-    cclog!("key_path exists: {}", std::path::Path::new(&key_path).exists());
-
-    let port_str = match std::fs::read_to_string(&port_path) {
-        Ok(s) => { cclog!("port_str: {:?}", s.trim()); s }
-        Err(e) => { cclog!("FATAL: cannot read port file: {}", e); return Err(io::Error::new(io::ErrorKind::NotFound, format!("session '{}' not found (no port file)", session_name))); }
+    // Send CONTROL, CONTROL_QUIET or CONTROL_NOECHO.
+    //
+    // tmux itself never echoes a command line. What a `tmux -C` user at a
+    // terminal sees is the tty's own echo, and a pipe has none (issue #857).
+    // The console's echo was switched off above to read it raw, so the
+    // server stands in for it (CONTROL); a pipe, or a Cygwin pty that still
+    // echoes for itself, gets no echo at all (CONTROL_QUIET).
+    let mode_str = match (mode, stdin_console) {
+        (1, true) => "CONTROL",
+        (1, false) => "CONTROL_QUIET",
+        _ => "CONTROL_NOECHO",
     };
-    let port: u16 = match port_str.trim().parse() {
-        Ok(p) => { cclog!("port: {}", p); p }
-        Err(e) => { cclog!("FATAL: corrupted port file: {}", e); return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupted port file")); }
+    let (reader, mut write_stream) = match crate::session::open_control_connection(&session_name, mode_str) {
+        Ok(conn) => conn,
+        Err(e) => { cclog!("FATAL: {}", e); return Err(e); }
     };
-    let key = match std::fs::read_to_string(&key_path) {
-        Ok(k) => { cclog!("key: (read {} bytes)", k.trim().len()); k.trim().to_string() }
-        Err(e) => { cclog!("FATAL: cannot read key file: {}", e); return Err(io::Error::new(io::ErrorKind::NotFound, "session key file not found")); }
-    };
-
-    // Connect
-    cclog!("connecting to 127.0.0.1:{}", port);
-    let mut stream = match TcpStream::connect(format!("127.0.0.1:{}", port)) {
-        Ok(s) => { cclog!("connected OK"); s }
-        Err(e) => { cclog!("FATAL: connect failed: {}", e); return Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("cannot connect to session: {}", e))); }
-    };
-    let _ = stream.set_nodelay(true);
-
-    // Auth
-    write!(stream, "AUTH {}\n", key)?;
-    stream.flush()?;
-    cclog!("AUTH sent");
-
-    // Read OK response
-    let mut reader = io::BufReader::new(stream.try_clone()?);
-    let mut ok_line = String::new();
-    reader.read_line(&mut ok_line)?;
-    cclog!("auth response: {:?}", ok_line.trim());
-    if !ok_line.trim().starts_with("OK") {
-        cclog!("FATAL: auth failed");
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("auth failed: {}", ok_line.trim())));
-    }
-
-    // Send CONTROL or CONTROL_NOECHO
-    let mode_str = if mode == 1 { "CONTROL" } else { "CONTROL_NOECHO" };
-    let mut write_stream = reader.get_ref().try_clone()?;
-    write!(write_stream, "{}\n", mode_str)?;
-    write_stream.flush()?;
     cclog!("{} sent, starting I/O threads", mode_str);
 
     // Spawn a thread to read server responses/notifications and print to stdout
     let reader_stream = reader.get_ref().try_clone()?;
-    let cc_log_path = Some(cc_log_path);
     let cc_log_out = cc_log_path.clone();
+    // Set once stdin has ended: from then on the main thread owns the exit
+    // (it drains the reader and prints %exit itself).
+    let stdin_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdin_closed_rd = stdin_closed.clone();
+    // The last %exit line the server relayed, if the stream ended right
+    // after one, so the client does not print a second %exit.
+    let relayed_exit: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let relayed_exit_rd = relayed_exit.clone();
     let reader_thread = std::thread::spawn(move || {
-        let mut br = io::BufReader::new(reader_stream);
-        let mut line = String::new();
-        let stdout = io::stdout();
-        let start = std::time::Instant::now();
-        let mut log_file = cc_log_out.as_ref().and_then(|p| {
-            std::fs::OpenOptions::new().append(true).open(p).ok()
-        });
-        loop {
-            line.clear();
-            match br.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if let Some(ref mut f) = log_file {
-                        let _ = writeln!(f, "[{:>8.3}s] OUT ({} bytes): {:?}",
-                            start.elapsed().as_secs_f64(), line.len(),
-                            &line[..line.len().min(200)]);
+        let relay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut br = io::BufReader::new(reader_stream);
+            // Bytes, not String: a server line is relayed exactly as sent,
+            // and a stray invalid UTF-8 byte must not end the relay either.
+            let mut line: Vec<u8> = Vec::new();
+            let stdout = io::stdout();
+            let start = std::time::Instant::now();
+            let mut log_file = cc_log_out.as_ref().and_then(|p| {
+                std::fs::OpenOptions::new().append(true).open(p).ok()
+            });
+            loop {
+                line.clear();
+                match br.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(ref mut f) = log_file {
+                            cc_log_write(f, format_args!("[{:>8.3}s] OUT {} ({} bytes)",
+                                start.elapsed().as_secs_f64(), cc_debug_line_kind(&line),
+                                line.len()));
+                        }
+                        let is_exit = line.starts_with(b"%exit")
+                            && matches!(line.get(5), None | Some(b' ') | Some(b'\n') | Some(b'\r'));
+                        if let Ok(mut slot) = relayed_exit_rd.lock() {
+                            *slot = if is_exit {
+                                Some(String::from_utf8_lossy(&line).trim_end().to_string())
+                            } else {
+                                None
+                            };
+                        }
+                        let mut out = stdout.lock();
+                        let _ = out.write_all(&line);
+                        let _ = out.flush();
                     }
-                    let mut out = stdout.lock();
-                    let _ = out.write_all(line.as_bytes());
-                    let _ = out.flush();
                 }
             }
+        }));
+        // The relay is over: the server closed the connection, the read
+        // failed, or the relay itself panicked. A control client with no
+        // relay is useless, so leave like tmux's client does on losing its
+        // server (client.c: print %exit, exit) instead of lingering with
+        // stdin still forwarding into the void (#712).
+        if stdin_closed_rd.load(std::sync::atomic::Ordering::Acquire) {
+            return; // the main thread is already shutting down and prints %exit
+        }
+        let relayed = relayed_exit_rd.lock().ok().and_then(|s| s.clone());
+        let (exit_line, code) = match (&relay, &relayed) {
+            // The server said why (detach, kill-server, too far behind).
+            // tmux exits 1 when the server shut down under it.
+            (Ok(()), Some(l)) => (None, if l == "%exit server exited" { 1 } else { 0 }),
+            (Ok(()), None) => (Some("%exit server exited unexpectedly"), 1),
+            (Err(_), _) => (Some("%exit"), 1),
+        };
+        if control_mode_finish(mode, exit_line) {
+            std::process::exit(code);
         }
     });
 
@@ -5695,12 +6972,12 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
         std::fs::OpenOptions::new().append(true).open(p).ok()
     });
     if let Some(ref mut f) = stdin_log_file {
-        let _ = writeln!(f, "[{:>8.3}s] stdin reader started",
-            stdin_start.elapsed().as_secs_f64());
+        cc_log_write(f, format_args!("[{:>8.3}s] stdin reader started",
+            stdin_start.elapsed().as_secs_f64()));
         let _ = f.flush();
     }
 
-    // Use raw Win32 ReadFile for stdin to handle SSH pipe edge cases.
+    // Retain raw Win32 ReadFile for non-console input to handle SSH pipe edge cases.
     // Windows sshd may close the stdin pipe before the SSH channel is
     // fully established (race condition). We use PeekNamedPipe to
     // distinguish a genuinely broken pipe from a temporary condition.
@@ -5719,10 +6996,18 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
     let mut eof_retries: u32 = 0;
     const MAX_EOF_RETRIES: u32 = 20; // 20 * 50ms = 1 second of retries
 
+    #[cfg(windows)]
+    let mut console_reader = crate::platform::ControlConsoleReader::default();
     loop {
-        // On Windows, use ReadFile directly for better diagnostics
+        // Console reads preserve raw control characters and split UTF-16 pairs.
+        // Non-console handles retain raw reads and the SSH startup retries below.
         #[cfg(windows)]
-        let read_result = {
+        // `stdin_console` is GetConsoleMode, not is_terminal(): Rust's
+        // is_terminal() is also true for an MSYS2 or Cygwin pty pipe (mintty,
+        // Git Bash, Cygwin sshd), and ReadConsoleW fails on a pipe.
+        let read_result = if stdin_console {
+            console_reader.read(&mut stdin_buf)
+        } else {
             #[link(name = "kernel32")]
             extern "system" {
                 fn ReadFile(
@@ -5758,8 +7043,8 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
                         eof_retries += 1;
                         if let Some(ref mut f) = stdin_log_file {
                             if eof_retries <= 5 || eof_retries % 20 == 0 {
-                                let _ = writeln!(f, "[{:>8.3}s] stdin pipe broken (err={}), retry {}/{}",
-                                    stdin_start.elapsed().as_secs_f64(), err, eof_retries, MAX_EOF_RETRIES);
+                                cc_log_write(f, format_args!("[{:>8.3}s] stdin pipe broken (err={}), retry {}/{}",
+                                    stdin_start.elapsed().as_secs_f64(), err, eof_retries, MAX_EOF_RETRIES));
                                 let _ = f.flush();
                             }
                         }
@@ -5773,27 +7058,27 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
                         if peek_ok != 0 {
                             // Pipe is alive again!
                             if let Some(ref mut f) = stdin_log_file {
-                                let _ = writeln!(f, "[{:>8.3}s] stdin pipe recovered! avail={}",
-                                    stdin_start.elapsed().as_secs_f64(), avail);
+                                cc_log_write(f, format_args!("[{:>8.3}s] stdin pipe recovered! avail={}",
+                                    stdin_start.elapsed().as_secs_f64(), avail));
                                 let _ = f.flush();
                             }
                         }
                         continue;
                     }
                     if let Some(ref mut f) = stdin_log_file {
-                        let _ = writeln!(f, "[{:>8.3}s] stdin pipe broken (err={}), giving up after {} retries",
-                            stdin_start.elapsed().as_secs_f64(), err, eof_retries);
-                        let _ = writeln!(f, "HINT: check DefaultShell and SSH client settings");
+                        cc_log_write(f, format_args!("[{:>8.3}s] stdin pipe broken (err={}), giving up after {} retries",
+                            stdin_start.elapsed().as_secs_f64(), err, eof_retries));
+                        cc_log_write(f, format_args!("HINT: check DefaultShell and SSH client settings"));
                         let _ = f.flush();
                     }
                     // Do NOT print to stderr: it travels through the SSH
                     // session and corrupts iTerm2's tmux control protocol.
-                    // Diagnostics are in ~/.psmux/cc_debug.log.
+                    // Diagnostics go to cc_debug.log when PSMUX_CC_DEBUG=1.
                     Err(io::Error::from_raw_os_error(err as i32))
                 } else {
                     if let Some(ref mut f) = stdin_log_file {
-                        let _ = writeln!(f, "[{:>8.3}s] stdin ReadFile error: {}",
-                            stdin_start.elapsed().as_secs_f64(), err);
+                        cc_log_write(f, format_args!("[{:>8.3}s] stdin ReadFile error: {}",
+                            stdin_start.elapsed().as_secs_f64(), err));
                         let _ = f.flush();
                     }
                     Err(io::Error::from_raw_os_error(err as i32))
@@ -5804,8 +7089,8 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
                     eof_retries += 1;
                     if let Some(ref mut f) = stdin_log_file {
                         if eof_retries <= 5 || eof_retries % 20 == 0 {
-                            let _ = writeln!(f, "[{:>8.3}s] stdin EOF (0 bytes), retry {}/{}",
-                                stdin_start.elapsed().as_secs_f64(), eof_retries, MAX_EOF_RETRIES);
+                            cc_log_write(f, format_args!("[{:>8.3}s] stdin EOF (0 bytes), retry {}/{}",
+                                stdin_start.elapsed().as_secs_f64(), eof_retries, MAX_EOF_RETRIES));
                             let _ = f.flush();
                         }
                     }
@@ -5813,8 +7098,8 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
                     continue;
                 }
                 if let Some(ref mut f) = stdin_log_file {
-                    let _ = writeln!(f, "[{:>8.3}s] stdin EOF, giving up after {} retries",
-                        stdin_start.elapsed().as_secs_f64(), eof_retries);
+                    cc_log_write(f, format_args!("[{:>8.3}s] stdin EOF, giving up after {} retries",
+                        stdin_start.elapsed().as_secs_f64(), eof_retries));
                     let _ = f.flush();
                 }
                 Ok(0usize)
@@ -5837,18 +7122,8 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
             Ok(n) => {
                 total_bytes_read += n as u64;
                 if let Some(ref mut f) = stdin_log_file {
-                    // Log a printable ASCII dump of all bytes (replace control bytes with .)
-                    // plus the byte count. Avoids 80-byte truncation in the hex dump.
-                    let asc: String = stdin_buf[..n].iter()
-                        .map(|&b| {
-                            if b == b'\r' { "\\r".to_string() }
-                            else if b == b'\n' { "\\n".to_string() }
-                            else if b == b'\t' { "\\t".to_string() }
-                            else if (0x20..0x7f).contains(&b) { (b as char).to_string() }
-                            else { format!("\\x{:02x}", b) }
-                        }).collect::<String>();
-                    let _ = writeln!(f, "[{:>8.3}s] IN  ({} bytes): {}",
-                        stdin_start.elapsed().as_secs_f64(), n, asc);
+                    cc_log_write(f, format_args!("[{:>8.3}s] IN  ({} bytes)",
+                        stdin_start.elapsed().as_secs_f64(), n));
                     let _ = f.flush();
                 }
                 n
@@ -5877,10 +7152,11 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
     // After stdin EOF, shut down the TCP write side so the server sees
     // EOF and can clean up.  Then emit %exit + ST to stdout like real
     // tmux's client does (tmux/client.c).
+    stdin_closed.store(true, std::sync::atomic::Ordering::Release);
     let _ = write_stream.shutdown(std::net::Shutdown::Write);
     if let Some(ref mut f) = stdin_log_file {
-        let _ = writeln!(f, "[{:>8.3}s] stdin closed (total_bytes_read={}), TCP write shut down",
-            stdin_start.elapsed().as_secs_f64(), total_bytes_read);
+        cc_log_write(f, format_args!("[{:>8.3}s] stdin closed (total_bytes_read={}), TCP write shut down",
+            stdin_start.elapsed().as_secs_f64(), total_bytes_read));
         let _ = f.flush();
     }
 
@@ -5903,17 +7179,94 @@ fn run_control_mode(mode: u8) -> io::Result<()> {
     // Emit %exit and ST to stdout like real tmux's client does
     // (tmux/client.c). iTerm2 watches for %exit to leave tmux
     // integration mode cleanly.  ST (\x1b\\) terminates the DCS.
+    // If the server's own %exit was the last line relayed, do not repeat it.
+    let relayed = relayed_exit.lock().ok().and_then(|s| s.clone());
+    control_mode_finish(mode, if relayed.is_some() { None } else { Some("%exit") });
+
+    Ok(())
+}
+
+/// Print the control client's closing lines exactly once per process:
+/// `exit_line` (when the server has not already sent its own %exit) and,
+/// for `-CC`, the ST that ends the DCS. Returns false if another thread
+/// already finished, so the caller must not exit or print again.
+fn control_mode_finish(mode: u8, exit_line: Option<&str>) -> bool {
+    static FINISHED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut done = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        return false;
+    }
+    *done = true;
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if let Some(l) = exit_line {
+        let _ = out.write_all(l.as_bytes());
+        let _ = out.write_all(b"\n");
+    }
+    if mode == 2 {
+        let _ = out.write_all(b"\x1b\\");
+    }
+    let _ = out.flush();
+    true
+}
+
+/// The command on a control client's command line failed before any server
+/// took it: report it the way tmux does and exit 1.
+///
+/// tmux runs that command inside the server, so its failure is the reply to
+/// it, a `%begin` / `%error` block flagged 0 (not from the client's stdin),
+/// followed by `%exit`, all on stdout and nothing on stderr (issue #857).
+/// psmux decides these failures in the client, which used to write
+/// `psmux: can't find session: X` to stderr and leave stdout empty, so a
+/// control client never saw the reply it was waiting for.
+///
+/// Outside control mode the message goes to stderr as before, with
+/// `stderr_prefix` in front of it.
+fn command_line_error_exit(control_mode: u8, stderr_prefix: &str, msg: &str) -> ! {
+    if control_mode == 0 {
+        eprintln!("{}{}", stderr_prefix, msg);
+        std::process::exit(1);
+    }
+    let ts = chrono::Utc::now().timestamp();
+    let mut block = String::new();
+    if control_mode == 2 {
+        block.push_str("\x1bP1000p");
+    }
+    block.push_str(&crate::control::format_initial_begin(ts, 1));
+    block.push('\n');
+    block.push_str(msg);
+    block.push('\n');
+    block.push_str(&crate::control::format_initial_error(ts, 1));
+    block.push('\n');
     {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        let _ = out.write_all(b"%exit\n");
-        if mode == 2 {
-            let _ = out.write_all(b"\x1b\\");
-        }
+        let _ = out.write_all(block.as_bytes());
         let _ = out.flush();
     }
+    control_mode_finish(control_mode, Some("%exit"));
+    std::process::exit(1);
+}
 
-    Ok(())
+/// show-buffer and save-buffer with a `-b` name no buffer has: the server
+/// answers with exactly this line, which tmux reports as an error with exit 1
+/// (cmd-save-buffer.c:92). The whole reply is compared, so a buffer whose own
+/// text starts with `ERROR:` is still printed.
+fn exit_on_missing_buffer(resp: &str, name: Option<&str>) {
+    if let Some(name) = name {
+        if resp.trim_end_matches(['\r', '\n']) == format!("ERROR: no buffer {}", name) {
+            eprintln!("psmux: no buffer {}", name);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The buffer in the server's `show-buffer` reply. The reply ends with one
+/// line break of its own, which is not the buffer's: tmux writes the buffer
+/// exactly, with no line break added, for both `show-buffer` and
+/// `save-buffer` (cmd-save-buffer.c:108 and :115).
+fn buffer_from_show_reply(resp: &str) -> &str {
+    resp.strip_suffix('\n').unwrap_or(resp)
 }
 
 /// Returns `true` when stdout is a Windows console handle (ConPTY).
@@ -6053,3 +7406,11 @@ mod tests_issue627_unqualified_targets;
 #[cfg(test)]
 #[path = "../tests-rs/test_ready_poll_backoff.rs"]
 mod tests_ready_poll_backoff;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue830_show_buffer_newline.rs"]
+mod tests_issue830_show_buffer_newline;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_cc_debug_log_optin.rs"]
+mod tests_cc_debug_log_optin;

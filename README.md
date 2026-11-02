@@ -99,6 +99,14 @@ target\release\pmux.exe
 target\release\tmux.exe
 ```
 
+To install the local checkout into Cargo's default bin directory (`%USERPROFILE%\.cargo\bin`) so you can run `psmux` directly:
+
+```powershell
+cargo install --path . --force
+```
+
+`--force` replaces an existing install. If `psmux` is not found afterwards, add `%USERPROFILE%\.cargo\bin` to your `PATH`.
+
 ### Docker (build environment)
 
 A ready-made Windows container with Rust + MSVC + SSH for building psmux:

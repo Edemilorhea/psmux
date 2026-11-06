@@ -4744,6 +4744,7 @@ pub fn spawn_reader_thread(
         // The first DA1 of a pane is the console host's own, answered down
         // the PTY (`pane_replies`).
         let mut console_host_da1_open = true;
+        let mut passthrough = crate::passthrough::Unwrapper::default();
         loop {
             // Wait for at least one byte (or shutdown).
             {
@@ -4863,7 +4864,18 @@ pub fn spawn_reader_thread(
             if let Ok(mut parser) = term_reader.lock() {
                 parser.screen_mut().capture_queries(true);
                 parser.screen_mut().set_program_status_enabled(program_status);
-                parser.process(&bytes);
+                match passthrough.feed(&bytes) {
+                    None => parser.process(&bytes),
+                    Some(pieces) => for piece in pieces {
+                        match piece {
+                            crate::passthrough::Piece::Text(t) => parser.process(&t),
+                            crate::passthrough::Piece::Payload(p) => {
+                                let (row, col) = parser.screen().cursor_position();
+                                crate::passthrough::push(pane_id, row, col, &p);
+                            }
+                        }
+                    },
+                }
                 device_queries = parser.screen_mut().take_queries();
                 if !device_queries.is_empty() {
                     let mut st = DecrqmState::from_screen(parser.screen());

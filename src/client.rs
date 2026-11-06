@@ -10549,6 +10549,23 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             last_sixel_drawn = sixel_now;
             last_sixel_area = frame_area;
         }
+        // ── tmux passthrough (allow-passthrough) ─────────────────────
+        // Written after the frame at the cell the pane's cursor was on, as
+        // the program placed it there; the cursor is saved and restored.
+        let passthrough = std::mem::take(&mut drained_oneshots.passthrough);
+        if !passthrough.is_empty() {
+            let mut out = Vec::new();
+            for (pane_id, row, col, data) in crate::passthrough::parse(&passthrough) {
+                let Some(&(_, rect)) = client_pane_rects.iter().find(|(id, _)| *id == pane_id) else { continue };
+                let inner = pane_content_inner(rect, &client_border_status, &client_border_format);
+                out.extend_from_slice(format!("\x1b7\x1b[{};{}H", inner.y + row + 1, inner.x + col + 1).as_bytes());
+                out.extend_from_slice(&data);
+                out.extend_from_slice(b"\x1b8");
+            }
+            // Behind the cells in the frame's single write: written straight to
+            // stdout it went out BEFORE the queued cells, which then painted over it.
+            let _ = terminal.backend_mut().queue_drawing(&out);
+        }
         if client_log_enabled() {
             client_log("draw", &format!("draw OK, render={}us overlays: popup={} confirm={} menu={} display_panes={}",
                 _t_parse.elapsed().as_micros().saturating_sub(_parse_us as u128),

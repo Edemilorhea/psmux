@@ -28,6 +28,9 @@
 //! left the client with an image it could never draw. The frame builders
 //! write `image_blobs` just before the clipboard and the bell.
 
+/// tmux passthrough payloads (`passthrough::take_all`), written before the
+/// image blobs.
+const PASS_KEY: &str = ",\"passthrough\":\"";
 /// The image blobs field as the frame builders write it.
 const BLOBS_KEY: &str = ",\"image_blobs\":{";
 /// The clipboard field as the frame builders write it.
@@ -42,11 +45,14 @@ pub(crate) struct OneShots {
     /// Base64 clipboard text for OSC 52.
     pub clip_b64: Option<String>,
     pub bell: bool,
+    /// `pane:row:col:base64` items joined by `,`.
+    pub passthrough: String,
 }
 
 impl OneShots {
     pub(crate) fn is_empty(&self) -> bool {
         self.image_blobs.is_empty() && self.clip_b64.is_none() && !self.bell
+            && self.passthrough.is_empty()
     }
 
     /// `newer` happened after `self`: the blobs of both are kept, a bell from
@@ -57,6 +63,12 @@ impl OneShots {
                 self.image_blobs.push(',');
             }
             self.image_blobs.push_str(&newer.image_blobs);
+        }
+        if !newer.passthrough.is_empty() {
+            if !self.passthrough.is_empty() {
+                self.passthrough.push(',');
+            }
+            self.passthrough.push_str(&newer.passthrough);
         }
         self.bell |= newer.bell;
         if newer.clip_b64.is_some() {
@@ -91,6 +103,11 @@ pub(crate) fn append(frame: &mut String, shots: &OneShots) {
         return;
     }
     frame.truncate(end - 1);
+    if !shots.passthrough.is_empty() {
+        frame.push_str(PASS_KEY);
+        frame.push_str(&shots.passthrough);
+        frame.push('"');
+    }
     if !shots.image_blobs.is_empty() {
         frame.push_str(BLOBS_KEY);
         frame.push_str(&shots.image_blobs);
@@ -139,6 +156,16 @@ pub(crate) fn take(frame: &mut String) -> OneShots {
             let members = &head[pos + BLOBS_KEY.len()..head.len() - 1];
             if is_blob_members(members) {
                 shots.image_blobs = members.to_string();
+                end = pos;
+            }
+        }
+    }
+    let head = &frame[..end];
+    if head.ends_with('"') {
+        if let Some(pos) = head.rfind(PASS_KEY) {
+            let items = &head[pos + PASS_KEY.len()..head.len() - 1];
+            if is_blob_members(items) && !items.contains('"') {
+                shots.passthrough = items.to_string();
                 end = pos;
             }
         }

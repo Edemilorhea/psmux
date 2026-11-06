@@ -2416,7 +2416,7 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
             if let Ok(n) = value.parse::<usize>() { app.status_right_length = n; }
         }
         "window-size" => { app.window_size = value.to_string(); }
-        "allow-passthrough" => { app.allow_passthrough = value.to_string(); }
+        "allow-passthrough" => { app.allow_passthrough = value.to_string(); crate::passthrough::set_allowed(value); }
         "copy-command" => { app.copy_command = value.to_string(); }
         "set-clipboard" => { app.set_clipboard = value.to_string(); }
         "env-shim" => {

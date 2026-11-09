@@ -5,6 +5,8 @@
 - Before starting work, read the applicable records in `docs/agent-records/`.
 - Treat these records as project-specific operational constraints and lessons
   learned from prior development work.
+- For any release, packaging, Scoop, or upstream-sync task, read
+  `docs/agent-records/fork-release.md`.
 
 ## Test Isolation
 

@@ -218,7 +218,9 @@ through the `CreatePseudoConsole` export in `kernel32.dll`. Microsoft also publi
 component out of band, as a `conpty.dll` plus an `OpenConsole.exe`, so an application can carry a
 newer console host than the one in the box. That is how Windows Terminal and WezTerm work.
 
-psmux does not ship either file and never loads one on its own. Nothing but `kernel32.dll` is
+**Fork note:** a packaged build of this fork carries both files in a `conpty` directory beside `psmux.exe`, and uses them when `PSMUX_CONPTY_DIR` is unset or empty. `PSMUX_CONPTY_DIR=off` forces `kernel32.dll`. A plain `cargo build` has no such directory and behaves as described below.
+
+Upstream psmux does not ship either file and never loads one on its own. Nothing but `kernel32.dll` is
 touched unless you name a directory yourself, which is the point of this variable: it is an
 escape hatch for a host whose inbox `conhost.exe` has a defect you are stuck with, not a
 supported configuration. The DLL is loaded by absolute path with

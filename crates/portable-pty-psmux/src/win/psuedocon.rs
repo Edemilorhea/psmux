@@ -251,7 +251,20 @@ fn resolve_conpty(dir: Option<PathBuf>) -> ConPtyApi {
     api
 }
 
+/// The `conpty` directory beside the running psmux.exe, when it holds a
+/// `conpty.dll`.  A packaged build ships one there; a plain `cargo build` does not.
+fn bundled_conpty_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("conpty");
+    dir.join("conpty.dll").is_file().then_some(dir)
+}
+
 fn resolve_conpty_inner(dir: Option<PathBuf>) -> ConPtyApi {
+    // `off` forces the system ConPTY.  Unset or empty uses the bundled one if present.
+    let dir = match dir {
+        Some(d) if d.as_os_str().eq_ignore_ascii_case("off") => return load_conpty_kernel32(),
+        Some(d) => Some(d),
+        None => bundled_conpty_dir(),
+    };
     if let Some(dir) = dir {
         match load_conpty_from_dir(&dir) {
             Ok(api) => {
@@ -676,6 +689,14 @@ mod tests {
     #[test]
     fn conpty_defaults_to_kernel32() {
         assert_eq!(resolve_conpty(None).source, ConPtySource::Kernel32);
+    }
+
+    /// `off` forces the system implementation and is remembered as requested.
+    #[test]
+    fn conpty_dir_off_forces_kernel32() {
+        let api = resolve_conpty(Some(PathBuf::from("OFF")));
+        assert_eq!(api.source, ConPtySource::Kernel32);
+        assert_eq!(api.requested_dir, Some(PathBuf::from("OFF")));
     }
 
     /// A directory that does not exist must not fail the pane: it logs and

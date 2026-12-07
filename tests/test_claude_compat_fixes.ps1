@@ -330,11 +330,24 @@ if ($bashPath) {
         if ($paneId -match "^%\d+$") {
             Pass "3.3: Claude Code split pattern returned pane ID: $($paneId.Trim())"
 
+            # Git bash can need 20 s to its first prompt on a machine where each
+            # MSYS fork costs 300 to 400 ms (git-prompt.sh forks many times;
+            # measured the same on builds before and after #989), so wait for
+            # the prompt before typing, then poll for the echo.
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                Start-Sleep -Milliseconds 500
+                $cap = & $PSMUX capture-pane -t "${SESSION}:0.1" -p 2>&1 | Out-String
+            } while ($cap -notmatch '\$\s*$' -and $sw.ElapsedMilliseconds -lt 45000)
+
             # Now send a command to that pane using session:window.pane format
             & $PSMUX send-keys -t "${SESSION}:0.1" "echo TEAMMATE_SPAWN_OK" Enter
-            Start-Sleep -Seconds 2
-            $cap = & $PSMUX capture-pane -t "${SESSION}:0.1" -p 2>&1 | Out-String
-            if ($cap -match "TEAMMATE_SPAWN_OK") {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                Start-Sleep -Milliseconds 500
+                $cap = & $PSMUX capture-pane -t "${SESSION}:0.1" -p 2>&1 | Out-String
+            } while ($cap -notmatch "(?m)^TEAMMATE_SPAWN_OK" -and $sw.ElapsedMilliseconds -lt 25000)
+            if ($cap -match "(?m)^TEAMMATE_SPAWN_OK") {
                 Pass "3.3b: send-keys to teammate pane works correctly"
             } else {
                 Fail "3.3b: send-keys to pane ${SESSION}:0.1 failed. Output: $($cap.Substring(0,[Math]::Min(200,$cap.Length)).Trim())"
@@ -625,10 +638,10 @@ try {
     }
 
     # Step 4: Send command to teammate pane using session:window.pane format
-    & $PSMUX send-keys -t "${SESSION}:0.1" "echo E2E_AGENT_STARTED" Enter
+    & $PSMUX send-keys -t "${SESSION}:0.1" "echo ('E2E_AGENT_'+'STARTED')" Enter
     Start-Sleep -Seconds 2
     $cap = & $PSMUX capture-pane -t "${SESSION}:0.1" -p 2>&1 | Out-String
-    if ($cap -match "E2E_AGENT_STARTED") {
+    if ($cap -match "(?m)^E2E_AGENT_STARTED") {
         Pass "6.1d: Command delivered to teammate pane successfully"
     } else {
         Fail "6.1d: Command not executed in teammate pane"

@@ -129,6 +129,24 @@ function Get-ServerPid {
     return 0
 }
 
+# Children left behind by a server that is now gone. The parent pid alone is not
+# enough: Windows reuses pids, and boot processes such as csrss.exe and
+# wininit.exe keep the pid of an smss.exe instance that exited at boot as their
+# ParentProcessId. Sweep 2026-11-21_15-34-11 handed the server that same pid, so
+# this suite counted csrss and wininit as orphan pane shells and then tried to
+# Stop-Process them. Only a process created after the server started can be its
+# child.
+function Get-ServerStart([int]$ServerPid) {
+    $s = Get-CimInstance Win32_Process -Filter "ProcessId=$ServerPid" -EA SilentlyContinue
+    if ($s) { return $s.CreationDate }
+    return $null
+}
+function Get-Orphans([int]$ServerPid, $ServerStart) {
+    if (-not $ServerStart) { return @() }
+    return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ServerPid" -EA SilentlyContinue |
+             Where-Object { $_.CreationDate -ge $ServerStart })
+}
+
 Cleanup
 
 # ---------------------------------------------------------------- 1. the burst
@@ -144,20 +162,36 @@ Start-Sleep -Milliseconds 1500
 $srvPid = Get-ServerPid
 if ($srvPid -eq 0) { Write-Fail "no server started for -L $Ns"; Cleanup; exit 1 }
 
+# After each new-window, one display-message: a CLI round trip that spawns
+# nothing and never touches the pool, timed under the same load. Ten pwsh
+# shells booting at once saturate a 4 vCPU Windows 10 guest (100% CPU), and
+# there a display-message alone took p50 62 to 168 ms in the middle of a burst
+# where it takes 14 ms idle; with cmd.exe as the pane shell the same burst
+# left it at 27 ms and new-window at 38 to 47 ms. So what a burst costs on a
+# small machine is mostly the shells the user asked for competing with the
+# CLI for CPU, and this floor is how the p50 gate below tells that apart from
+# the pool stalling.
 $per = @()
+$floor = @()
 for ($i = 1; $i -le $Burst; $i++) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $Binary -L $Ns new-window -t burst: 2>&1 | Out-Null
     $sw.Stop()
     $per += [int]$sw.ElapsedMilliseconds
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & $Binary -L $Ns display-message -p x 2>&1 | Out-Null
+    $sw.Stop()
+    $floor += [int]$sw.ElapsedMilliseconds
 }
 Start-Sleep -Milliseconds 1200
 
 $sorted = $per | Sort-Object
 $p50 = $sorted[[int]([math]::Floor($sorted.Count / 2))]
 $mean = [math]::Round((($per | Measure-Object -Sum).Sum / $per.Count), 1)
+$floorP50 = @($floor | Sort-Object)[[int]([math]::Floor($floor.Count / 2))]
 Write-Info "per call: $($per -join ' ')"
 Write-Info "p50=$p50 mean=$mean max=$($sorted[-1])"
+Write-Info "display-message under the same load: $($floor -join ' ') (p50 $floorP50)"
 
 if (-not (Test-Path $TraceFile)) {
     Write-Fail "the warm trace was never written ($TraceFile); PSMUX_WARM_TRACE is how this suite sees the pool"
@@ -247,16 +281,21 @@ if ($coldClaims -ge 0) {
     } else {
         Write-Fail "$coldClaims calls in the burst cold spawned: the surge is not keeping spares in flight ahead of the claims"
     }
-    $p50Limit = [math]::Max($P50LimitMs, [int][math]::Round($osMedian + 60))
+    # Or by the CLI floor measured in the same burst plus the same 60 ms: on a
+    # machine the shells saturate, a call that spawns nothing is as slow as a
+    # new-window (Windows 10 guest, 4 vCPU: new-window p50 68 to 159 ms with
+    # display-message p50 62 to 168 ms beside it, while the trace showed every
+    # claim served at once from a spare already in the pool).
+    $p50Limit = [math]::Max([math]::Max($P50LimitMs, [int][math]::Round($osMedian + 60)), $floorP50 + 60)
     if ($p50 -le $p50Limit) {
-        Write-Pass "burst p50 ${p50}ms is within one CreateProcessW plus 60ms (limit ${p50Limit}ms)"
+        Write-Pass "burst p50 ${p50}ms is within one CreateProcessW, or the CLI floor ${floorP50}ms, plus 60ms (limit ${p50Limit}ms)"
     } else {
-        Write-Fail "burst p50 ${p50}ms exceeds one CreateProcessW plus 60ms (limit ${p50Limit}ms): the majority of a burst is stalling on the pool"
+        Write-Fail "burst p50 ${p50}ms exceeds one CreateProcessW, and the CLI floor ${floorP50}ms, plus 60ms (limit ${p50Limit}ms): the majority of a burst is stalling on the pool"
     }
-} elseif ($p50 -le $P50LimitMs) {
-    Write-Pass "burst p50 ${p50}ms is within ${P50LimitMs}ms"
+} elseif ($p50 -le [math]::Max($P50LimitMs, $floorP50 + 60)) {
+    Write-Pass "burst p50 ${p50}ms is within ${P50LimitMs}ms, or the CLI floor ${floorP50}ms plus 60ms"
 } else {
-    Write-Fail "burst p50 ${p50}ms exceeds ${P50LimitMs}ms: the majority of a burst is stalling on the pool"
+    Write-Fail "burst p50 ${p50}ms exceeds ${P50LimitMs}ms and the CLI floor ${floorP50}ms plus 60ms: the majority of a burst is stalling on the pool"
 }
 
 Cleanup
@@ -270,6 +309,7 @@ for ($r = 1; $r -le $LeakRounds; $r++) {
     Start-Sleep -Milliseconds 900
     $srvPid = Get-ServerPid
     if ($srvPid -eq 0) { Write-Fail "round ${r}: no server"; continue }
+    $srvStart = Get-ServerStart $srvPid
     # Six creations back to back open a surge, then the kill lands in the
     # middle of it: several spares exist whose spawn has not reached the
     # server loop yet.
@@ -279,9 +319,8 @@ for ($r = 1; $r -le $LeakRounds; $r++) {
 
     $stillAlive = @(Get-CimInstance Win32_Process -Filter "ProcessId=$srvPid" -EA SilentlyContinue)
     if ($stillAlive.Count -gt 0) { Write-Fail "round ${r}: server $srvPid survived kill-server" }
-    # Children of a pid that is gone: only this suite's own pane shells can
-    # match, because the parent pid is the server we just started.
-    $orph = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$srvPid" -EA SilentlyContinue)
+    # Children of a pid that is gone, created after that server started.
+    $orph = Get-Orphans $srvPid $srvStart
     if ($orph.Count -gt 0) {
         Write-Info "round ${r}: $($orph.Count) orphan(s): $(($orph | ForEach-Object { "$($_.Name)/$($_.ProcessId)" }) -join ' ')"
         $leaked += $orph.Count
@@ -314,6 +353,7 @@ for ($r = 1; $r -le $LeakRounds; $r++) {
     Start-Sleep -Milliseconds 900
     $srvPid = Get-ServerPid
     if ($srvPid -eq 0) { Write-Fail "slow round ${r}: no server"; continue }
+    $srvStart = Get-ServerStart $srvPid
     for ($i = 1; $i -le 6; $i++) { & $Binary -L $Ns new-window -t "slow${r}:" 2>&1 | Out-Null }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $Binary -L $Ns kill-server 2>&1 | Out-Null
@@ -321,7 +361,7 @@ for ($r = 1; $r -le $LeakRounds; $r++) {
     Start-Sleep -Seconds 4
     $stillAlive = @(Get-CimInstance Win32_Process -Filter "ProcessId=$srvPid" -EA SilentlyContinue)
     if ($stillAlive.Count -gt 0) { Write-Fail "slow round ${r}: server $srvPid survived kill-server" }
-    $orph = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$srvPid" -EA SilentlyContinue)
+    $orph = Get-Orphans $srvPid $srvStart
     Write-Info "slow round ${r}: kill-server took ${killMs}ms, $($orph.Count) orphan(s) $(($orph | ForEach-Object { "$($_.Name)/$($_.ProcessId)" }) -join ' ')"
     if ($orph.Count -gt 0) {
         $slowLeaked += $orph.Count

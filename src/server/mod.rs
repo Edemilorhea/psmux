@@ -6,6 +6,7 @@ pub(crate) mod temp_target;
 pub(crate) mod source_job;
 // #798: the shared server's only entry, behind PSMUX_SERVER_MODE.
 pub(crate) mod shared;
+pub(crate) mod wait_for;
 
 use std::io::{self, Write};
 use std::sync::mpsc;
@@ -20,7 +21,7 @@ use ratatui::prelude::Rect;
 #[cfg(test)]
 use crate::types::LayoutKind;
 use crate::types::{AppState, CtrlReq, Mode, FocusDir, PipePaneState,
-    WaitChannel, WaitForOp, Node, Action, Bind};
+    Node, Action, Bind};
 use crate::platform::install_console_ctrl_handler;
 use crate::pane::{create_window, create_window_with_env, create_window_raw, kill_active_pane, kill_pane_by_id};
 use crate::tree::{self, active_pane, active_pane_mut, resize_all_panes, kill_all_children,
@@ -28,7 +29,7 @@ use crate::tree::{self, active_pane, active_pane_mut, resize_all_panes, kill_all
     path_exists};
 
 use helpers::{collect_pane_paths_server, serialize_bindings_json, json_escape_string,
-    list_windows_json_with_tabs, combined_data_version, TMUX_COMMANDS};
+    list_windows_json_with_tabs, combined_data_version};
 use options::{get_option_value, render_window_options, apply_set_option};
 
 use crate::input::{send_text_to_active, send_bytes_to_active, send_key_to_active, send_key_to_active_forced, send_paste_to_active, move_focus, move_focus_preserving_zoom, find_best_pane_in_direction, find_wrap_target};
@@ -41,7 +42,7 @@ use crate::window_ops::{toggle_zoom, remote_mouse_down, remote_mouse_drag, remot
     remote_mouse_button, remote_mouse_motion, remote_scroll_up, remote_scroll_down,
     swap_pane, swap_pane_with_path, unzoom_if_zoomed, resize_pane_vertical,
     resize_pane_horizontal, resize_pane_absolute, rotate_panes, respawn_active_pane,
-    handle_pane_mouse, copy_drag_begin, handle_split_set_sizes, handle_split_resize_done};
+    copy_drag_begin, handle_split_set_sizes, handle_split_resize_done};
 use crate::config::{load_config, parse_key_string, format_key_binding, normalize_key_for_binding};
 use crate::commands::{parse_command_to_action, parse_menu_definition, execute_command_string};
 use crate::util::{list_windows_json, list_tree_json, list_windows_tmux};
@@ -119,7 +120,7 @@ pub(crate) fn sync_held_marker(app: &AppState) {
 /// One body for both kill-server routes — the one-shot CLI request and an
 /// attached client's namespace-wide kill (which fans out to its peers first,
 /// then lands here) — so the shutdown sequence cannot drift between them.
-fn shutdown_this_server(app: &mut AppState) -> ! {
+fn shutdown_this_server(app: &mut AppState, session_guard: &mut Option<crate::platform::SessionMutex>) -> ! {
     crate::warm_trace!(
         "shutdown: pooled spares={} inflight={} pending={:?}",
         app.warm_pane.len(),
@@ -154,6 +155,7 @@ fn shutdown_this_server(app: &mut AppState) -> ! {
     let _ = std::fs::remove_file(&regpath);
     let _ = std::fs::remove_file(&keypath);
     let _ = std::fs::remove_file(crate::paths::held_file(app.port_file_base()));
+    release_session_name(session_guard);
     // Kill all child processes using a single process snapshot
     tree::kill_all_children_batch(&mut app.windows);
     // ...and the panes this server hosts for other sessions (join-pane).
@@ -179,7 +181,7 @@ fn shutdown_this_server(app: &mut AppState) -> ! {
     }
     // Nobody attached: nothing to flush, so no wait.
     if crate::types::send_directive_to_all_clients("DETACH") > 0 {
-        std::thread::sleep(Duration::from_millis(50));
+        crate::types::wait_client_writers_gone(crate::types::DETACH_FLUSH_BUDGET);
     }
     crate::types::shutdown_persistent_streams();
     // A last sweep: a spare whose CreateProcessW returned while the reap above
@@ -189,6 +191,8 @@ fn shutdown_this_server(app: &mut AppState) -> ! {
     // TerminateProcess is synchronous on Windows — processes are already dead.
     // Minimal delay for OS handle cleanup.
     std::thread::sleep(std::time::Duration::from_millis(10));
+    // Let one-shot replies already answered finish their close first.
+    crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
     std::process::exit(0);
 }
 
@@ -426,16 +430,55 @@ fn spawn_plugin_scripts(app: &mut AppState) -> Vec<std::process::Child> {
     children
 }
 
+/// What a pane is spawned with, of the options a config file can change:
+/// default-shell, allow-predictions, the two Claude Code options and
+/// env-shim, in that order.
+type SpawnInputs = (String, bool, bool, bool, bool);
+
 /// What a spare shell in the pool was spawned with, of the options a config
 /// file can change: warm_pane_sync::for_option_change respawns the pool for
 /// each of them.
-fn pool_spawn_inputs(app: &AppState) -> (String, bool, bool, bool) {
+fn pool_spawn_inputs(app: &AppState) -> SpawnInputs {
     (
         app.default_shell.clone(),
         app.allow_predictions,
         app.claude_code_fix_tty,
         app.claude_code_force_interactive,
+        app.env_shim,
     )
+}
+
+/// What a claim of a standby respawns once it has loaded the config again.
+#[derive(Debug, PartialEq, Eq)]
+struct ClaimRespawn {
+    /// Window 0, before the reply: the config changed what it was spawned
+    /// with.
+    window0: bool,
+    /// Window 0, after the reply: only PATH changed (#773).
+    window0_after_reply: bool,
+    /// The spare pool, after the reply, and why.
+    pool: Option<&'static str>,
+}
+
+/// A standby spawned its window 0 pane and its pool with the config as it was
+/// when it booted (`at_boot`); the claim loaded the config again (`now`).
+/// tmux has no standby: a new session's first window runs with the config as
+/// it is, so whatever changed what a pane is spawned with respawns both
+/// (#1127). Comparing default-shell alone left env-shim, allow-predictions
+/// and the Claude Code options of the old config in the claimed session.
+fn claim_respawn(at_boot: &SpawnInputs, now: &SpawnInputs, env_adopted: bool, path_changed: bool) -> ClaimRespawn {
+    let spawn_changed = at_boot != now;
+    ClaimRespawn {
+        window0: spawn_changed,
+        window0_after_reply: path_changed && !spawn_changed,
+        pool: if spawn_changed {
+            Some("claim: spawn options changed since the standby booted")
+        } else if env_adopted {
+            Some("claim: client environment adopted")
+        } else {
+            None
+        },
+    }
 }
 
 /// Respawn the spare pool when a sourced file (a runtime `source-file`, or a
@@ -446,7 +489,7 @@ fn pool_spawn_inputs(app: &AppState) -> (String, bool, bool, bool) {
 fn reconcile_pool_after_source(
     app: &mut AppState,
     pty_system: &dyn portable_pty::PtySystem,
-    before: &(String, bool, bool, bool),
+    before: &SpawnInputs,
 ) {
     if pool_spawn_inputs(app) != *before {
         crate::warm_pane_sync::apply(
@@ -876,6 +919,32 @@ fn warm_spawner() -> Option<(u32, u64)> {
 /// How often an unclaimed standby asks whether it has been orphaned.
 const WARM_ORPHAN_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long an unclaimed standby outlives the last server of its namespace.
+///
+/// Closing the last session and opening psmux again a little later is the
+/// most common way to start it, and the standby is what makes that start warm
+/// (about 100 ms against about 500 ms cold). So an emptied namespace keeps its
+/// standby this long, then the standby ends: it never holds its shells forever.
+/// `PSMUX_WARM_EMPTY_GRACE_MS` overrides it (tests use a few seconds).
+const WARM_EMPTY_GRACE_DEFAULT: Duration = Duration::from_secs(15 * 60);
+
+fn warm_empty_grace() -> Duration {
+    static GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::env::var("PSMUX_WARM_EMPTY_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(WARM_EMPTY_GRACE_DEFAULT)
+    })
+}
+
+/// When this standby first saw its namespace empty, while it still is.
+static WARM_EMPTY_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// When the registry was last read for a live peer, once the grace is over.
+static WARM_EMPTY_LAST_WALK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 /// Whether this unclaimed standby must end, and why. See
 /// `session::warm_standby_verdict` for the rule and why it closes the
 /// kill-server race; this only gathers the facts.
@@ -883,7 +952,7 @@ fn check_warm_standby_orphaned(app: &AppState) -> crate::session::WarmStandbyVer
     let dir = crate::paths::psmux_dir();
     let dir_path = std::path::Path::new(&dir);
     let spawner = warm_spawner();
-    let facts = crate::session::WarmStandbyFacts {
+    let mut facts = crate::session::WarmStandbyFacts {
         own_creation: crate::platform::process_kill::process_creation_time(std::process::id()),
         spawner_creation: spawner.map(|(_, c)| c),
         // Creation time alone is not liveness (an exited process whose object
@@ -896,8 +965,58 @@ fn check_warm_standby_orphaned(app: &AppState) -> crate::session::WarmStandbyVer
             .unwrap_or(false),
         kill_marker: crate::session::read_kill_marker(dir_path, app.socket_name.as_deref()),
         data_dir_present: dir_path.is_dir(),
+        live_peer: None,
+        held: app.is_held_standby(),
     };
-    crate::session::warm_standby_verdict(&facts)
+    // A kill or a deleted data dir ends the standby at once, as before.
+    let base = crate::session::warm_standby_verdict(&facts);
+    let mut since = WARM_EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if base != crate::session::WarmStandbyVerdict::Keep {
+        *since = None;
+        return base;
+    }
+    // Only a standby whose spawner is gone (and is not the held empty server)
+    // can be in an emptied namespace. Everything else is master's check.
+    if facts.spawner_creation.is_none() || facts.spawner_alive || facts.held {
+        *since = None;
+        return base;
+    }
+    // The grace runs on this process's own clock, and the registry is NOT
+    // read while it runs: this check sits on the server thread that also
+    // answers claim-session, so a walk every tick slowed the warm claim the
+    // grace exists to keep (about 35 ms at p50). It is read once the grace is
+    // over, and then at most once a second: a live peer starts the grace
+    // again, none ends the standby.
+    let now = Instant::now();
+    let first = *since.get_or_insert(now);
+    if !crate::session::warm_empty_grace_over(first, now, warm_empty_grace()) {
+        return crate::session::WarmStandbyVerdict::Keep;
+    }
+    let mut last = WARM_EMPTY_LAST_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+        return crate::session::WarmStandbyVerdict::Keep;
+    }
+    *last = Some(now);
+    facts.live_peer = Some(crate::session::namespace_has_live_peer(
+        dir_path,
+        app.socket_name.as_deref(),
+        std::process::id(),
+        |pid| {
+            if crate::platform::process_is_alive(pid) {
+                crate::platform::process_kill::process_creation_time(pid)
+            } else {
+                None
+            }
+        },
+    ));
+    let verdict = crate::session::warm_standby_verdict_with_peers(&facts);
+    if verdict != crate::session::WarmStandbyVerdict::NamespaceEmpty {
+        // A server of the namespace is running again: a new grace for the
+        // next time it empties.
+        *since = Some(now);
+        return crate::session::WarmStandbyVerdict::Keep;
+    }
+    verdict
 }
 
 /// Spawn a standby "warm server" process that pre-loads config + shell.
@@ -1163,8 +1282,11 @@ fn drain_plugin_req(
             let val = get_option_value(app, &name);
             let _ = resp.send(val);
         }
-        CtrlReq::ShowArrayOption(resp, name, values_only) => {
-            let _ = resp.send(crate::server::options::array_option_show_lines(app, &name, values_only));
+        CtrlReq::ShowArrayOption(resp, name, values_only, global, mark_inherited) => {
+            let _ = resp.send(crate::server::options::array_option_show_lines_scoped(app, &name, values_only, global, mark_inherited));
+        }
+        CtrlReq::ShowPaneColours { resp, option, scope, target, inherited, values_only } => {
+            let _ = resp.send(crate::pane_colours::show(app, scope, &target, &option, inherited, values_only));
         }
         CtrlReq::ShowWindowOptionValue(resp, name, target) => {
             let val = crate::server::options::window_option_value_for_target(app, &name, &target);
@@ -1769,6 +1891,7 @@ pub(crate) fn respawn_floating_pane(
             &app.environment,
             &removals,
             app.host_colors.as_ref(),
+            &crate::format::expand_format(&app.default_shell, &app),
         )
     };
     let Some(new_pane) = new_pane else {
@@ -1807,6 +1930,17 @@ pub(crate) fn note_pane_focus_change(app: &AppState, events: &mut Vec<&'static s
 /// The (window id, pane id) the session is focused on, which is what tmux
 /// compares when it decides whether a `select-pane` changed anything
 /// (cmd-select-pane.c:269, `if (wp == w->active) return`).
+/// Whether a request waits behind a paste that is still reading a busy
+/// clipboard.  Everything a client or a command asks for does, so nothing
+/// overtakes the paste; only frame requests and the loop's own wake go on.
+pub(crate) fn holds_behind_paste(req: &CtrlReq) -> bool {
+    !matches!(req,
+        CtrlReq::DumpState(..)
+        | CtrlReq::DumpLayout(_)
+        | CtrlReq::WindowDump(..)
+        | CtrlReq::PtyWake)
+}
+
 pub(crate) fn active_pane_identity(app: &AppState) -> (usize, usize) {
     match app.windows.get(app.active_idx) {
         Some(win) => (
@@ -1938,11 +2072,13 @@ pub(crate) fn read_fresh_config_warnings(since_epoch: u64) -> Vec<String> {
 fn kill_window_at(app: &mut AppState, pos: usize) {
     if pos >= app.windows.len() { return; }
     if app.windows.len() > 1 {
-        let mut win = app.windows.remove(pos);
-        kill_all_children(&mut win.root);
-        app.on_window_removed(pos);
-        if app.active_idx > pos { app.active_idx -= 1; }
-        if app.active_idx >= app.windows.len() { app.active_idx = app.windows.len() - 1; }
+        crate::copy_mode::remove_keeping_modes(app, |app| {
+            let mut win = app.windows.remove(pos);
+            kill_all_children(&mut win.root);
+            app.on_window_removed(pos);
+            if app.active_idx > pos { app.active_idx -= 1; }
+            if app.active_idx >= app.windows.len() { app.active_idx = app.windows.len() - 1; }
+        });
     } else {
         // Last window: kill all children; reaper will detect empty session and exit
         kill_all_children(&mut app.windows[0].root);
@@ -1977,6 +2113,68 @@ fn move_window_request(
         }
     }
     app.move_window(src, dst, detach, renumber, after, before)
+}
+
+/// Give up this server's claim on its session name the moment it stops
+/// advertising it. Every teardown deletes the `.port` first, so `has-session`
+/// already says the session is gone, but the process then spends up to seconds
+/// killing pane shells and spares before it exits, and the named mutex used to
+/// be held for all of that. A `new-session` of the same name in that window
+/// (a hook running `kill-session -t D` and the next command making D again)
+/// started a server that found the mutex owned, took itself for a duplicate and
+/// exited, so the client said "failed to create session". tmux frees the name
+/// as soon as the session is destroyed; so does this.
+fn release_session_name(guard: &mut Option<crate::platform::SessionMutex>) {
+    *guard = None; // drop releases and closes the mutex
+}
+
+/// The end of a session with `destroy-unattached on` after a detach arm
+/// removed its last client (tmux server_check_unattached): stop advertising
+/// it, let the DETACH the clients were just told reach the wire, kill the
+/// panes and exit.
+fn destroy_unattached_exit(app: &mut AppState, session_guard: &mut Option<crate::platform::SessionMutex>) -> ! {
+    if !app.forwarded_panes.is_empty() { crate::cross_session_server::become_forward_host(app, session_guard.take()); }
+    let regpath = crate::paths::port_file(&app.port_file_base());
+    let keypath = crate::paths::key_file(&app.port_file_base());
+    let _ = std::fs::remove_file(&regpath);
+    let _ = std::fs::remove_file(&keypath);
+    crate::session::remove_session_id_file(&app.port_file_base());
+    release_session_name(session_guard);
+    crate::types::wait_client_writers_gone(crate::types::DETACH_FLUSH_BUDGET);
+    crate::types::shutdown_persistent_streams();
+    tree::kill_all_children_batch(&mut app.windows);
+    app.warm_pane.kill_all();
+    // ...and the spares whose spawn is still in flight, which the pool
+    // cannot see because they have not reached AppState yet (#686).
+    crate::warm_pane_sync::reap_inflight_spares();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    app.pipe_panes.clear();
+    // Let one-shot replies already answered finish their close first.
+    crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
+    std::process::exit(0);
+}
+
+/// The client a detach `-t` names: by name the way tmux's cmd_find_client
+/// matches it (#724), or `/dev/pts/N` for a client still listed under its
+/// connection id N.
+pub(crate) fn resolve_detach_target(app: &AppState, tty: &str) -> Option<u64> {
+    crate::format::find_client_by_name(app, tty).or_else(|| {
+        tty.strip_prefix("/dev/pts/")
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|cid| app.client_registry.contains_key(cid))
+    })
+}
+
+/// The clients `detach-client -a` detaches: every client but the sender
+/// `except_cid` and the client `-t` names (cmd-detach-client.c: `loop != tc`).
+pub(crate) fn detach_others_targets(app: &AppState, except_cid: u64, except_tty: Option<&str>) -> Vec<(u64, String)> {
+    let keep = except_tty.and_then(|t| resolve_detach_target(app, t));
+    let mut v: Vec<(u64, String)> = app.client_registry.iter()
+        .filter(|(cid, _)| **cid != except_cid && Some(**cid) != keep)
+        .map(|(cid, ci)| (*cid, ci.tty_name.clone()))
+        .collect();
+    v.sort();
+    v
 }
 
 fn rekey_session_guard(guard: &mut Option<crate::platform::SessionMutex>, new_base: &str) {
@@ -2316,6 +2514,7 @@ fn run_copy_mode_command_by_name(app: &mut AppState, cmd: &str) {
                 app.copy_anchor = Some(p);
                 app.copy_anchor_scroll_offset = app.copy_scroll_offset;
                 app.copy_pos = Some(a);
+                app.copy_needs_redraw = true;
             }
         }
         "clear-selection" => { crate::copy_mode::clear_selection(app); }
@@ -2403,6 +2602,20 @@ fn run_copy_mode_command_by_name(app: &mut AppState, cmd: &str) {
     }
 }
 
+/// The `prefix` and `prefix2` values of the client state JSON, escaped for a
+/// JSON string. The frame is assembled with `format!`, so a prefix whose name
+/// holds a `\` (`C-\`, issue #1118) has to be escaped here, or it ends the
+/// string early and the client cannot parse a single frame (blank screen,
+/// prefix never recognised).
+pub(crate) fn prefix_json_strings(
+    prefix: &Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+    prefix2: Option<&(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+) -> (String, String) {
+    (
+        json_escape_string(&crate::config::format_option_key(prefix)),
+        json_escape_string(&prefix2.map(format_key_binding).unwrap_or_default()),
+    )
+}
 
 pub fn run_server(session_name: String, socket_name: Option<String>, initial_command: Option<String>, raw_command: Option<Vec<String>>, start_dir: Option<String>, window_name: Option<String>, init_size: Option<(u16, u16)>, group_target: Option<String>, env_vars: Vec<(String, String)>) -> io::Result<()> {
     crate::startup_trace::mark("srv.entry");
@@ -2414,6 +2627,20 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     #[cfg(windows)]
     crate::platform::mouse_inject::SERVER_PROCESS
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    // The inbox conhost sends a buffer cell that holds a C0 control as that
+    // bare byte and counts it as one column; every pane parser of this server
+    // reads it that way, or the next relative move lands a column short
+    // (issue #972). A supplied OpenConsole (PSMUX_CONPTY_DIR) forwards the
+    // application's own bytes, where a tab is a tab, so it keeps plain VT.
+    #[cfg(windows)]
+    vt100::set_conhost_c0_cells_default(!crate::input::pane_host_is_supplied());
+    // The inbox conhost of Windows 10 also keeps a C1 control as a cell and
+    // writes `CSI 25 l` / `h` for its cursor; the newer hosts do neither.
+    #[cfg(windows)]
+    vt100::set_conhost_win10_default(
+        !crate::input::pane_host_is_supplied()
+            && crate::ssh_input::windows_build_number().is_some_and(|b| b < 22000),
+    );
     // Write crash info to a log file when stderr is unavailable (detached server)
     // and clean up port/key files so stale entries do not linger (issue #204).
     let panic_session_name = session_name.clone();
@@ -2592,7 +2819,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     } else if let Some(ref cmd) = initial_command {
         Some(crate::pane::boot_spawn_params(&mut app, crate::pane::BootCommand::Command(cmd.clone())))
     } else {
-        crate::pane::warm_spawn_params(&mut app)
+        // The pool's snapshot, but this is the session's first window, not a
+        // spare: speculative only while this server is an unclaimed standby.
+        crate::pane::warm_spawn_params(&mut app).map(|mut p| {
+            p.speculative = crate::platform::shell_is_speculative(false, app.is_warm_server());
+            p
+        })
     };
     let boot_spawn = boot_params.map(|p| {
         thread::spawn(move || {
@@ -2737,7 +2969,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     // from the creating client, #775): this server's start environment IS that
     // client's. Entries from `-e` and the config keep their values.
     {
-        let patterns = app.update_environment.clone();
+        let patterns = app.update_environment.values();
         crate::environ::seed_session_from_start_env(&mut app.environment, &mut app.env_scopes, &patterns);
     }
     crate::startup_trace::mark("srv.config");
@@ -2804,14 +3036,38 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     // fast path transplants it. A command pane is adopted directly when the
     // config left its spawn inputs alone, otherwise it is retired and the
     // window below is created from scratch with what the config set.
+    // `conpty-host` (crate::conpty_host): choose the panes' console host now
+    // that the config and its plugins have run. The default, `inbox`,
+    // returns false at once without probing anything. When the host did
+    // change, the first pane above was opened on the inbox host before the
+    // config was read, so it is retired below and the window is created on
+    // the chosen host.
+    let conpty_host_changed = crate::conpty_host::apply(&crate::conpty_host::setting_of(&app));
+    if conpty_host_changed {
+        warm_debug(&format!("conpty-host: {} ({})", crate::conpty_host::host_name(), crate::conpty_host::host_reason()));
+    }
     let mut boot_command_pane: Option<(crate::types::WarmPane, crate::pane::BootCommand)> = None;
     if let Some(h) = boot_spawn {
         if let Ok((p, r)) = h.join() {
             crate::warm_pane_sync::inflight::release(p.pane_id);
             match r {
+                Ok(mut wp) if conpty_host_changed => {
+                    if let Some(pid) = wp.child_pid {
+                        crate::platform::process_kill::kill_pid_tree(pid);
+                    }
+                    let _ = wp.child.kill();
+                    if app.next_pane_id == p.pane_id + 1 {
+                        app.next_pane_id = p.pane_id;
+                    }
+                }
                 Ok(wp) if p.boot == crate::pane::BootCommand::DefaultShell => {
                     app.warm_pane.push(wp);
                     let sync = crate::warm_pane_sync::for_post_config(&app);
+                    crate::warm_trace!("pool: post-config early pane={} spawned env_shim={} config env_shim={} -> {}", p.pane_id, p.env_shim, app.env_shim, match &sync {
+                        crate::warm_pane_sync::WarmPaneSync::Respawn(r) | crate::warm_pane_sync::WarmPaneSync::RespawnKeepInflight(r) => r,
+                        crate::warm_pane_sync::WarmPaneSync::Patch(_) => "patch",
+                        crate::warm_pane_sync::WarmPaneSync::Noop => "noop",
+                    });
                     crate::warm_pane_sync::apply(&mut app, &*pty_system, sync);
                 }
                 Ok(mut wp) => {
@@ -3018,6 +3274,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     // CtrlReq::Targeted request runs with its target focused; Some only
     // inside that one request's iteration (see server::temp_target).
     let mut temp_focus_restore: Option<temp_target::SavedFocus> = None;
+    // Requests that arrived while a paste was waiting for a clipboard another
+    // window holds open (commands::PendingClipboardPaste).  tmux pastes in
+    // order, so keys typed after prefix + ] wait here and run, in order, once
+    // the paste lands or gives up.
+    let mut held_behind_paste: Vec<CtrlReq> = Vec::new();
     // The file #{current_file} named before a CtrlReq::InFile request set
     // it; Some only inside that one request's iteration.
     let mut current_file_restore: Option<String> = None;
@@ -3062,6 +3323,24 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     let mut standby_owed_at: Option<Instant> = None;
     loop {
         service_pipe_panes(&mut app);
+        // pane-colours (#980): push each pane's default palette into its
+        // screen when it changed. One boolean test until the option is set.
+        if crate::pane_colours::reconcile(&mut app) {
+            state_dirty = true;
+        }
+        // scroll-on-clear: the same, and nothing to redraw.
+        crate::scroll_on_clear::reconcile(&mut app);
+        // cursor-colour: the same; a new colour to draw goes out with a frame.
+        if crate::cursor_colour::reconcile(&mut app) {
+            state_dirty = true;
+        }
+        // window-style and window-active-style, for the OSC 10 and OSC 11
+        // replies: two compares and a look at the floats until a style names
+        // a colour.
+        crate::style_colours::reconcile(&mut app);
+        // A pane's OSC 52 query: answer it and deliver its batch. One atomic
+        // load while nothing waits.
+        crate::clipboard_read::serve(&mut app, |_, _| true);
         // Set when this iteration marked the state dirty only because a pty
         // batch is still PENDING in `PTY_DATA_READY`. See the request arm and
         // the end of iteration push.
@@ -3185,13 +3464,27 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         // handled here too, can never be undone halfway by the watchdog.
         if app.is_warm_server() && last_warm_orphan_check.elapsed() >= WARM_ORPHAN_CHECK_INTERVAL {
             last_warm_orphan_check = Instant::now();
-            let verdict = check_warm_standby_orphaned(&app);
+            let mut verdict = check_warm_standby_orphaned(&app);
+            // An empty namespace is not a kill: a `new-session` may be
+            // claiming this standby right now (it renames our .port first,
+            // then sends claim-session). Take the .port by the same rename;
+            // whoever renames it first wins, so a claim in flight keeps the
+            // standby and a standby that is leaving can never be claimed.
+            if verdict == crate::session::WarmStandbyVerdict::NamespaceEmpty {
+                let port_path = crate::paths::port_file(&app.port_file_base());
+                let retiring = format!("{}.retiring.{}", port_path, std::process::id());
+                if std::fs::rename(&port_path, &retiring).is_ok() {
+                    let _ = std::fs::remove_file(&retiring);
+                } else {
+                    verdict = crate::session::WarmStandbyVerdict::Keep;
+                }
+            }
             if verdict != crate::session::WarmStandbyVerdict::Keep {
                 warm_debug(&format!("standby orphaned ({:?}) -- exiting", verdict));
                 crate::session::remove_session_registry_files(std::path::Path::new(
                     &crate::paths::port_file(&app.port_file_base()),
                 ));
-                shutdown_this_server(&mut app);
+                shutdown_this_server(&mut app, &mut session_guard);
             }
         }
 
@@ -3200,6 +3493,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         // dramatically reduces CPU usage when the session is idle while
         // keeping responsiveness high during interaction.
         let data_ready = crate::types::PTY_DATA_READY.swap(false, std::sync::atomic::Ordering::AcqRel);
+        helpers::drain_host_events(&mut app);
         if data_ready {
             state_dirty = true;
             // #548 follow-up: attribute any newly-enabled mouse protocol to
@@ -3392,9 +3686,28 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 crate::commands::fire_hooks(&mut app, event);
             }
         }
+        // A paste waiting for a busy clipboard: finish it once the read is
+        // done or overdue, then release what was held behind it.
+        let released: Vec<CtrlReq> = if app.clipboard_paste_pending.is_some() {
+            if crate::commands::poll_pending_clipboard_paste(&mut app) {
+                state_dirty = true;
+                std::mem::take(&mut held_behind_paste)
+            } else {
+                Vec::new()
+            }
+        } else {
+            std::mem::take(&mut held_behind_paste)
+        };
+        let timeout_ms = if app.clipboard_paste_pending.is_some() { timeout_ms.min(5) } else { timeout_ms };
         if let Some(rx) = app.control_rx.as_ref() {
-            if let Ok(req) = rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-                let mut pending = vec![req];
+            let first = if released.is_empty() {
+                rx.recv_timeout(Duration::from_millis(timeout_ms)).ok()
+            } else {
+                rx.try_recv().ok()
+            };
+            if first.is_some() || !released.is_empty() {
+                let mut pending = released;
+                pending.extend(first);
                 // Drain any additional queued messages without blocking
                 while let Ok(r) = rx.try_recv() {
                     pending.push(r);
@@ -3457,6 +3770,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // of its iteration) is put back before this one runs.
                     temp_target::restore_temp_focus(&mut app, &mut temp_focus_restore);
                     crate::config::restore_current_config_file(&mut current_file_restore);
+                    // Behind a paste still waiting for the clipboard, input and
+                    // commands queue up in order; frames are still served.
+                    if app.clipboard_paste_pending.is_some() && holds_behind_paste(&req) {
+                        held_behind_paste.push(req);
+                        continue;
+                    }
                     // A source job's command runs with its file as
                     // #{current_file} (source_job::CURRENT_FILE_PREFIX).
                     let req = match req {
@@ -3496,7 +3815,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         state_dirty = true;
                         continue;
                     };
-                    let mutates_state = !matches!(&req,
+                    let mutates_state = !req.is_read_only_query() && !matches!(&req,
                         CtrlReq::DumpState(..)
                         | CtrlReq::SendText(_)
                         | CtrlReq::SendKey(_)
@@ -3650,7 +3969,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let cmdstr = cmd.clone().unwrap_or_default();
                         let sd = start_dir.clone().map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
                         let pane_id = app.next_pane_id;
-                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref()) {
+                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref(), &expand_format(&app.default_shell, &app)) {
                             app.next_pane_id += 1;
                             let t = title.clone().unwrap_or_default();
                             if !t.is_empty() { pane.title = t.clone(); pane.title_locked = true; }
@@ -3688,7 +4007,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                     // -T: the just-created pane is currently active in this
                     // window, so set its title before any detached revert.
-                    if let Some(t) = title {
+                    // A refused split made no pane, so the title stays off the
+                    // pane that was active (#1000).
+                    if let Some(t) = title.filter(|_| split_succeeded) {
                         let win = &mut app.windows[app.active_idx];
                         if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
                             p.title_locked = !t.is_empty();
@@ -3734,7 +4055,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // runs at the loop top during an idle gap (Tier 3), so a burst
                     // of window-creates never chains blocking spawns that stall
                     // other clients' commands.
-                    resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-split-window");
+                    resize_all_panes(&mut app); meta_dirty = true;
+                    // tmux runs a command's after- hook only when it succeeded.
+                    if split_succeeded { hook_event = Some("after-split-window"); }
                     }
                 }
                 CtrlReq::SplitWindowPrint(k, cmd, detached, start_dir, split_size, format_str, resp, title, env_sets, zoom_after_split) => {
@@ -3746,10 +4069,16 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // CtrlReq::NewWindow above.
                     let prev_pane_id = crate::tree::get_active_pane_id(&app.windows[app.active_idx].root, &app.windows[app.active_idx].active_path);
                     let keep = split_size.keep.clone();
+                    // A refused split answers with its error, as without -P
+                    // (#1000): it used to print the format for the pane that
+                    // was active, an existing one, and exit 0, so a caller
+                    // sent its keys into another program's pane.
+                    let mut refused: Option<String> = None;
                     let split_succeeded = match crate::pane::split_active_placed(&mut app, k, cmd.as_deref(), Some(&*pty_system), start_dir.as_deref(), &env_sets, split_size) {
                         Err(e) => {
-                            app.status_message = Some((format!("split-window: {e}"), std::time::Instant::now(), None));
-                            eprintln!("psmux: split-window error: {e}");
+                            let msg = format!("split-window: {e}");
+                            app.status_message = Some((msg.clone(), std::time::Instant::now(), None));
+                            refused = Some(format!("psmux: {msg}"));
                             false
                         }
                         Ok(()) => true,
@@ -3759,7 +4088,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         crate::pane::apply_split_keep(&mut app, &keep);
                     }
                     // -T: set the new (currently active) pane's title.
-                    if let Some(t) = title {
+                    if let Some(t) = title.filter(|_| split_succeeded) {
                         let win = &mut app.windows[app.active_idx];
                         if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
                             p.title_locked = !t.is_empty();
@@ -3795,13 +4124,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         resize_all_panes(&mut app);
                         toggle_zoom(&mut app);
                     }
-                    let _ = resp.send(pane_info);
+                    let _ = resp.send(refused.unwrap_or(pane_info));
                     // Replenish warm pane
                     // Warm-pane replenish is deferred OFF the command path — it
                     // runs at the loop top during an idle gap (Tier 3), so a burst
                     // of window-creates never chains blocking spawns that stall
                     // other clients' commands.
-                    resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-split-window");
+                    resize_all_panes(&mut app); meta_dirty = true;
+                    // tmux runs a command's after- hook only when it succeeded.
+                    if split_succeeded { hook_event = Some("after-split-window"); }
                 }
                 CtrlReq::KillPane => {
                     if let Some(cmds) = app.hooks.get("before-kill-pane") { let cmds = cmds.clone(); crate::commands::run_hook_commands(&mut app, &cmds); }
@@ -3994,6 +4325,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let old_path = app.windows[app.active_idx].active_path.clone();
                         if pane_is_id {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_id(app, p); });
+                            // A floating pane comes to the front (cmd-select-pane.c:282,
+                            // window_redraw_active_switch).
+                            crate::tree::raise_floating_by_id(&mut app, p);
                         } else if let Some(pos) = p.checked_sub(app.pane_base_index_of(app.active_idx)) {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_index(app, pos); });
                         }
@@ -4084,7 +4418,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         String::new()
                     };
                     let windows = app.windows.len();
-                    let created = app.created_at.format("%a %b %e %H:%M:%S %Y");
+                    let created = crate::strftime::format("%a %b %e %H:%M:%S %Y", &app.created_at).unwrap_or_default();
                     let line = format!("{}: {} windows (created {}){}{}\n", app.session_name, windows, created, group, attached);
                     let _ = resp.send(line);
                 }
@@ -4108,6 +4442,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let _ = resp.send(text);
                 }
                 CtrlReq::ClientAttach(cid, pid, features) => {
+                    crate::types::invalidate_delivered_frames();
                     // Registration and the attached counter are one idempotent
                     // operation. A duplicate attach for the same connection
                     // must not leave the session permanently ghost-attached.
@@ -4141,7 +4476,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         // environment, so it never changed anything, and it
                         // dropped a missing name instead of recording -NAME.
                         if let Some(src) = app.env_scopes.pending_client_environ.take() {
-                            let patterns = app.update_environment.clone();
+                            app.client_registry.get_mut(&cid).unwrap().term = crate::terminal_overrides::environ_term(&src);
+                            let patterns = app.update_environment.values();
                             crate::environ::update_environment(&mut app.environment, &mut app.env_scopes, &patterns, &src, false);
                         }
                     }
@@ -4170,6 +4506,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             let _ = std::fs::remove_file(&regpath);
                             let _ = std::fs::remove_file(&keypath);
                             crate::session::remove_session_id_file(&app.port_file_base());
+                            release_session_name(&mut session_guard);
                             crate::types::shutdown_persistent_streams();
                             tree::kill_all_children_batch(&mut app.windows);
                             app.warm_pane.kill_all();
@@ -4180,6 +4517,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             crate::warm_pane_sync::reap_inflight_spares();
                             std::thread::sleep(std::time::Duration::from_millis(10));
                             app.pipe_panes.clear();
+                            // Let one-shot replies already answered finish their close first.
+                            crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                             std::process::exit(0);
                         }
                     }
@@ -4244,8 +4583,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if meta_dirty {
                         cached_windows_json = list_windows_json_with_tabs(&app)?;
                         cached_tree_json = list_tree_json(&app)?;
-                        cached_prefix_str = crate::config::format_option_key(&app.prefix_key);
-                        cached_prefix2_str = app.prefix2_key.as_ref().map(|k| format_key_binding(k)).unwrap_or_default();
+                        (cached_prefix_str, cached_prefix2_str) = prefix_json_strings(&app.prefix_key, app.prefix2_key.as_ref());
                         cached_base_index = app.window_base_index;
                         cached_pred_dim = app.prediction_dimming;
                         cached_status_style = app.status_style.clone();
@@ -4283,6 +4621,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // #372: message-style was never sent to the client (it
                     // hard-coded bg=yellow,fg=black). Send it, format-expanded.
                     let message_style_escaped = json_escape_string(&sf.message_style);
+                    let message_command_style_escaped = json_escape_string(&sf.message_command_style);
                     let status_position_escaped = json_escape_string(&app.status_position);
                     let status_justify_escaped = json_escape_string(&app.status_justify);
                     let status_format_json = &sf.status_format_json;
@@ -4295,13 +4634,14 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         None => "null",
                     };
                     let _ = std::fmt::Write::write_fmt(&mut combined_buf, format_args!(
-                        "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"cursor_blink_mode\":{},\"status_visible\":{},\"repeat_time\":{},\"escape_time\":{},\"zoomed\":{},\"defaults_suppressed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"mouse_selection_force\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{},\"mouse_drag_enter_copy_mode\":{},\"ctrl_wheel_zoom\":{},\"drag_end_default\":{},\"mouse_overrides\":{},\"bold_is_bright\":{},\"sixel\":{},\"sixel_mode\":\"{}\"}}",
+                        "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"message_command_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"cursor_blink_mode\":{},\"status_visible\":{},\"repeat_time\":{},\"escape_time\":{},\"zoomed\":{},\"mouse_all\":{},\"defaults_suppressed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"mouse_selection_force\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{},\"mouse_drag_enter_copy_mode\":{},\"ctrl_wheel_zoom\":{},\"drag_end_default\":{},\"mouse_overrides\":{},\"bold_is_bright\":{},\"sixel\":{},\"sixel_mode\":\"{}\"}}",
                         layout_json, cached_windows_json, cached_prefix_str, cached_prefix2_str, cached_tree_json, cached_base_index, app.pane_base_index_of(app.active_idx), cached_pred_dim, ss_escaped, sl_expanded, sr_expanded, pbs_escaped, pabs_escaped, pbhs_escaped, wsf_escaped, wscf_escaped, wss_escaped, ws_style_escaped, wsc_style_escaped,
                         matches!(app.mode, Mode::ClockMode), cached_bindings_json,
                         app.status_left_length, app.status_right_length, app.status_lines, status_format_json,
-                        mode_style_escaped, message_style_escaped, status_position_escaped, status_justify_escaped,
+                        mode_style_escaped, message_style_escaped, message_command_style_escaped, status_position_escaped, status_justify_escaped,
                         cursor_style_code, cursor_blink_mode, app.status_visible, app.repeat_time_ms, app.escape_time_ms,
                         app.windows.get(app.active_idx).map_or(false, |w| w.zoom_saved.is_some()),
+                        crate::window_ops::window_wants_all_motion(app.windows.get(app.active_idx)),
                         app.defaults_suppressed,
                         app.pwsh_mouse_selection,
                         app.mouse_selection,
@@ -4350,6 +4690,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                 combined_buf.push_str("\"}");
                             }
                         }
+                        // clock-mode-style, the active window's or the global one.
+                        crate::clock_style::append_frame_json(&app, &mut combined_buf);
                         // Inject pane-border-status and pane-border-format
                         if let Some(pbs) = app.user_options.get("pane-border-status") {
                             if combined_buf.ends_with('}') {
@@ -4452,7 +4794,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // fields like bell and clipboard reach all clients.
                     // The cached copy omits them for NC dedup safety.
                     crate::pty_trace::mark_plain("s", combined_buf.len());
-                    crate::types::push_frame(&combined_buf);
+                    crate::types::push_frame_answered(&mut combined_buf, Some(dump_client_id));
                     let _ = resp.send(combined_buf.clone());
                     dump_state_seen_full.insert(dump_client_id);
                 }
@@ -4467,6 +4809,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // after it, which also covers the one that opens or
                     // closes it.
                     let prompt_before = crate::copy_mode::copy_prompt_text(&app.mode).is_some();
+                    let mode_before = !matches!(app.mode, Mode::Passthrough);
                     crate::server::helpers::clear_status_message_on_key(&mut app);
                     crate::input::stamp_interactive_text(&mut app);
                     // Typing into a direct-scrolled pane shows its live screen
@@ -4481,7 +4824,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     } else {
                         send_text_to_active(&mut app, &s)?;
                     }
-                    if prompt_before || crate::copy_mode::copy_prompt_text(&app.mode).is_some() {
+                    // A key taken by a mode (copy mode, a prompt, a chooser, the prefix) has no pane echo to bring its frame, and not every such key asks for one (other-end did not); an unchanged frame is not pushed (#232), so asking costs nothing.
+                    if prompt_before || mode_before || !matches!(app.mode, Mode::Passthrough) || crate::copy_mode::copy_prompt_text(&app.mode).is_some() {
                         state_dirty = true;
                     }
                     echo_pending_until = Some(Instant::now());
@@ -4507,6 +4851,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // Same as SendText above: a prompt edit owes a frame even
                     // though no cell changed.
                     let prompt_before = crate::copy_mode::copy_prompt_text(&app.mode).is_some();
+                    let mode_before = !matches!(app.mode, Mode::Passthrough);
                     crate::pty_trace::mark("g", 0, k.as_bytes());
                     crate::server::helpers::clear_status_message_on_key(&mut app);
                     crate::input::stamp_interactive_key(&mut app, &k);
@@ -4520,16 +4865,23 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     } else {
                         send_key_to_active(&mut app, &k)?;
                     }
-                    if prompt_before || crate::copy_mode::copy_prompt_text(&app.mode).is_some() {
+                    // A key taken by a mode (copy mode, a prompt, a chooser, the prefix) has no pane echo to bring its frame, and not every such key asks for one (other-end did not); an unchanged frame is not pushed (#232), so asking costs nothing.
+                    if prompt_before || mode_before || !matches!(app.mode, Mode::Passthrough) || crate::copy_mode::copy_prompt_text(&app.mode).is_some() {
                         state_dirty = true;
                     }
                     echo_pending_until = Some(Instant::now());
                 }
                 CtrlReq::SendPaste(s) => {
+                    let mode_before = !matches!(app.mode, Mode::Passthrough);
                     if crate::input::snap_interactive_to_live(&mut app) {
                         state_dirty = true;
                     }
                     send_paste_to_active(&mut app, &s)?;
+                    // A paste a mode takes (a prompt, copy mode) has no pane
+                    // echo to bring its frame, like a key (see SendKey).
+                    if mode_before || !matches!(app.mode, Mode::Passthrough) {
+                        state_dirty = true;
+                    }
                     echo_pending_until = Some(Instant::now());
                 }
                 CtrlReq::PasteBuffer(pb, resp) => {
@@ -4598,6 +4950,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     crate::copy_mode::toggle_rectangle(&mut app);
                 }
                 CtrlReq::ClientSize(cid, w, h) => { 
+                    crate::types::invalidate_delivered_frames();
                     app.client_sizes.insert(cid, (w, h));
                     app.latest_client_id = Some(cid);
                     app.latest_size_client_id = Some(cid);
@@ -4687,13 +5040,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 // pointer 60 times across a pane running nvim drove 24 full
                 // client redraws, against 0 while idle.  With this gate and the
                 // client-side one in client.rs it is 1, the same as idle.
-                CtrlReq::PaneMouse(cid, pane_id, button, col, row, press) => { if app.mouse_enabled { app.latest_client_id = Some(cid); let inert = crate::window_ops::pane_mouse_is_inert_motion(&app, pane_id, button); handle_pane_mouse(&mut app, pane_id, button, col, row, press); if button == 0 && press { crate::window_ops::note_pane_press(&mut app, pane_id, col, row); } if !inert { state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } } }
+                CtrlReq::PaneMouse(cid, pane_id, button, col, row, press, replay) => { if app.mouse_enabled { app.latest_client_id = Some(cid); let inert = crate::window_ops::pane_mouse_is_inert_motion(&app, pane_id, button); let clock_closed = crate::window_ops::handle_client_pane_mouse(&mut app, pane_id, button, col, row, press, replay); hook_event = if clock_closed { Some("pane-mode-changed") } else { hook_event }; if !inert { state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } } }
                 CtrlReq::CopyDragBegin(cid, pane_id, a_col, a_row, c_col, c_row, rect_sel) => { if app.mouse_enabled { app.latest_client_id = Some(cid); copy_drag_begin(&mut app, pane_id, a_col, a_row, c_col, c_row, rect_sel); state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } }
                 CtrlReq::StatusWheel(cid, up, mods) => { if app.mouse_enabled { app.latest_client_id = Some(cid); crate::window_ops::handle_status_wheel(&mut app, up, mods); state_dirty = true; meta_dirty = true; } }
                 CtrlReq::MouseKey(cid, name, target, col, row, btn) => { if app.mouse_enabled { app.latest_client_id = Some(cid); crate::window_ops::handle_mouse_key(&mut app, &name, &target, col, row, btn); state_dirty = true; meta_dirty = true; } }
+                CtrlReq::StatusMouse(cid, ev) => { if app.mouse_enabled { app.latest_client_id = Some(cid); crate::window_ops::handle_status_mouse(&mut app, &ev); state_dirty = true; meta_dirty = true; } }
                 CtrlReq::MouseForward(cid, pane_id, btn, col, row, press) => { if app.mouse_enabled { app.latest_client_id = Some(cid); crate::window_ops::forward_mouse_to_pane(&mut app, pane_id, btn, press, Some((col, row))); state_dirty = true; } }
                 CtrlReq::SendMouse(cid) => { if app.mouse_enabled { app.latest_client_id = Some(cid); crate::window_ops::send_mouse_event(&mut app); state_dirty = true; meta_dirty = true; } }
-                CtrlReq::PaneScroll(cid, pane_id, up, at, mods) => { if app.mouse_enabled { app.latest_client_id = Some(cid); crate::window_ops::handle_pane_wheel(&mut app, pane_id, up, at, mods); state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } }
+                CtrlReq::PaneScroll(cid, pane_id, up, at, mods) => { if app.mouse_enabled { app.latest_client_id = Some(cid); let clock_closed = crate::window_ops::handle_pane_wheel(&mut app, pane_id, up, at, mods); hook_event = if clock_closed { Some("pane-mode-changed") } else { hook_event }; state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } }
+                CtrlReq::PaneHWheel(cid, pane_id, right, at, mods) => { if app.mouse_enabled { app.latest_client_id = Some(cid); let clock_closed = crate::window_ops::handle_pane_hwheel(&mut app, pane_id, right, at, mods); hook_event = if clock_closed { Some("pane-mode-changed") } else { hook_event }; state_dirty = true; meta_dirty = true; } }
                 CtrlReq::SplitSetSizes(cid, path, sizes) => { if app.mouse_enabled { app.latest_client_id = Some(cid); handle_split_set_sizes(&mut app, &path, &sizes); state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } }
                 CtrlReq::SplitResizeDone(cid) => { if app.mouse_enabled { app.latest_client_id = Some(cid); handle_split_resize_done(&mut app); state_dirty = true; meta_dirty = true; } }
                 CtrlReq::NextWindow => {
@@ -4716,9 +5071,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let name = crate::util::clean_name(&name);
                     let win = &mut app.windows[app.active_idx]; win.name = name; win.manual_rename = true; meta_dirty = true; hook_event = Some("after-rename-window");
                 }
-                CtrlReq::ListWindows(resp) => { helpers::propagate_osc_titles(&mut app); let json = list_windows_json(&app)?; let _ = resp.send(json); }
-                CtrlReq::ListWindowsTmux(resp) => { helpers::propagate_osc_titles(&mut app); let text = list_windows_tmux(&app); let _ = resp.send(text); }
-                CtrlReq::ListWindowsFormat(resp, fmt) => { helpers::propagate_osc_titles(&mut app); let text = format_list_windows(&app, &fmt); let _ = resp.send(text); }
+                CtrlReq::ListWindows(resp) => { if helpers::propagate_osc_titles(&mut app) { state_dirty = true; } let json = list_windows_json(&app)?; let _ = resp.send(json); }
+                CtrlReq::ListWindowsTmux(resp) => { if helpers::propagate_osc_titles(&mut app) { state_dirty = true; } let text = list_windows_tmux(&app); let _ = resp.send(text); }
+                CtrlReq::ListWindowsFormat(resp, fmt) => { if helpers::propagate_osc_titles(&mut app) { state_dirty = true; } let text = format_list_windows(&app, &fmt); let _ = resp.send(text); }
                 CtrlReq::ListTree(resp) => { let json = list_tree_json(&app)?; let _ = resp.send(json); }
                 CtrlReq::WindowLayout(wid, resp) => {
                     let json = crate::util::window_layout_json(&app, wid)
@@ -4850,6 +5205,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             // inside quoted arguments.
                             let parts: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
                             for key in parts.iter() {
+                                // A user key (UserN, crate::user_keys) sends nothing to the pane
+                                // (input-keys.c:676).
+                                if crate::user_keys::parse(key).is_some() { continue; }
                                 let key_upper = key.to_uppercase();
                                 let normalized = match key_upper.as_str() {
                                     "ENTER" => "enter",
@@ -4892,6 +5250,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         // (strict tmux would concatenate them).
                         let parts: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
                         for (i, key) in parts.iter().enumerate() {
+                            // A user key (UserN, crate::user_keys) sends nothing to the pane
+                            // (input-keys.c:676), as tmux's send-keys User0 does.
+                            if crate::user_keys::parse(key).is_some() { continue; }
                             let key_upper = key.to_uppercase();
                             let _is_special = matches!(key_upper.as_str(), 
                                 "ENTER" | "TAB" | "BTAB" | "BACKTAB" | "ESCAPE" | "ESC" | "SPACE" | "BSPACE" | "BACKSPACE" |
@@ -4899,6 +5260,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                 "PAGEUP" | "PPAGE" | "PAGEDOWN" | "NPAGE" | "DELETE" | "DC" | "INSERT" | "IC" |
                                 "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12"
                             ) || key_upper.starts_with("C-") || key_upper.starts_with("M-") || key_upper.starts_with("S-");
+
+                            // Named Enter shares the interactive pane transport. Keep
+                            // overlays on their existing mode-aware path and -l literal.
+                            if matches!(app.mode, Mode::Passthrough)
+                                && crate::input::enter_key_modifiers(key).is_some()
+                            {
+                                send_key_to_active(&mut app, key)?;
+                                continue;
+                            }
 
                             // Issue #860: a pane in an extended key mode gets
                             // tmux's extended form of a modified key
@@ -4911,6 +5281,16 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                     send_text_to_active(&mut app, &String::from_utf8_lossy(&bytes))?;
                                     continue;
                                 }
+                            }
+
+                            // Issue #1095: on a host without win32 input mode a
+                            // record reader gets the keys whose legacy byte
+                            // that host turns into another key as their record.
+                            #[cfg(windows)]
+                            if matches!(app.mode, Mode::Passthrough)
+                                && crate::input::write_key_record_to_active(&mut app, key)
+                            {
+                                continue;
                             }
 
                             // tmux reads modifiers in any order and case
@@ -5070,13 +5450,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                                     // tmux's control byte.
                                                     send_text_to_active(&mut app, &String::from(ctrl as char))?;
                                                 } else {
-                                                    let vk = crate::platform::mouse_inject::char_to_vk(c);
-                                                    let scan = crate::platform::mouse_inject::vk_to_scan(vk);
-                                                    let u_char = (c.to_ascii_lowercase() as u16) & 0x1F;
-                                                    const LEFT_CTRL_PRESSED: u32 = 0x0008;
-                                                    let seq = crate::input::win32_input_key_seq(
-                                                        vk, scan, u_char, LEFT_CTRL_PRESSED,
-                                                    );
+                                                    let seq = crate::input::ctrl_letter_win32_seq(c)
+                                                        .unwrap_or_else(|| String::from(ctrl as char));
                                                     send_text_to_active(&mut app, &seq)?;
                                                     // Writing this LATCHES the receiving ConPTY into
                                                     // win32 input mode for good: conhost stops
@@ -5117,7 +5492,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                     send_text_to_active(&mut app, key)?;
                                     if i + 1 < parts.len() {
                                         let next_upper = parts[i + 1].to_uppercase();
-                                        let next_is_special = matches!(next_upper.as_str(),
+                                        let next_is_special = (matches!(app.mode, Mode::Passthrough)
+                                            && crate::input::enter_key_modifiers(parts[i + 1]).is_some())
+                                            || matches!(next_upper.as_str(),
                                             "ENTER" | "TAB" | "BTAB" | "BACKTAB" | "ESCAPE" | "ESC" | "SPACE" | "BSPACE" | "BACKSPACE" |
                                             "UP" | "DOWN" | "RIGHT" | "LEFT" | "HOME" | "END" |
                                             "PAGEUP" | "PPAGE" | "PAGEDOWN" | "NPAGE" | "DELETE" | "DC" | "INSERT" | "IC" |
@@ -5344,7 +5721,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     hook_event = Some("after-select-window");
                 }
                 CtrlReq::ListPanes(resp) => {
-                    helpers::propagate_osc_titles(&mut app);
+                    if helpers::propagate_osc_titles(&mut app) { state_dirty = true; }
                     let mut output = String::new();
                     let win = &app.windows[app.active_idx];
                     fn collect_panes(node: &Node, panes: &mut Vec<(usize, u16, u16, vt100::MouseProtocolMode, vt100::MouseProtocolEncoding, bool, usize, usize)>) {
@@ -5408,7 +5785,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let _ = resp.send(output);
                 }
                 CtrlReq::ListPanesFormat(resp, fmt) => {
-                    helpers::propagate_osc_titles(&mut app);
+                    if helpers::propagate_osc_titles(&mut app) { state_dirty = true; }
                     let text = format_list_panes(&app, &fmt, app.active_idx);
                     let _ = resp.send(text);
                 }
@@ -5532,6 +5909,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let _ = std::fs::remove_file(&regpath);
                     let _ = std::fs::remove_file(&keypath);
                     crate::session::remove_session_id_file(&app.port_file_base());
+                    release_session_name(&mut session_guard);
                     // A control client of a destroyed session gets a bare
                     // `%exit` (tmux server_destroy_session sets CLIENT_EXIT,
                     // MSG_EXIT carries no message: client.c:416-421), not a
@@ -5551,7 +5929,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if !app.control_clients.is_empty() {
                         std::thread::sleep(Duration::from_millis(80));
                     } else if told > 0 {
-                        std::thread::sleep(Duration::from_millis(50));
+                        crate::types::wait_client_writers_gone(crate::types::DETACH_FLUSH_BUDGET);
                     }
                     crate::types::shutdown_persistent_streams();
                     // Kill all child processes using a single process snapshot
@@ -5567,6 +5945,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // are already dead.  Minimal delay for OS handle cleanup.
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     app.pipe_panes.clear();
+                    // Let one-shot replies already answered finish their close first.
+                    crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                     std::process::exit(0);
                 }
                 CtrlReq::HasSession(resp) => {
@@ -5675,7 +6055,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             have, want
                         ));
                         let _ = resp.send("ERR: warm server uses another console host (PSMUX_CONPTY_DIR)\n".to_string());
-                        shutdown_this_server(&mut app);
+                        shutdown_this_server(&mut app, &mut session_guard);
                     } else {
                     warm_debug(&format!("CLAIM ACCEPT: __warm__ (port={:?}) -> '{}'", app.control_port, name));
                     // The `new-session -n NAME` window name is applied FIRST,
@@ -5734,6 +6114,16 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let _ = std::fs::write(&new_path, port.to_string());
                     }
                     app.session_name = name;
+                    // The standby's window was booted below normal as nobody
+                    // was using it (`platform::shell_priority_class`); it is
+                    // the user's pane now, at the class a cold spawn gives.
+                    for win in &mut app.windows {
+                        crate::tree::for_each_pane_mut(&mut win.root, &mut |pane| {
+                            if let Some(pid) = pane.child_pid {
+                                crate::platform::foreground_shell_tree(pid);
+                            }
+                        });
+                    }
                     // It has a session now, so formats run from here on see it.
                     crate::format::set_sessionless(false);
                     // Move the guard from `__warm__` onto the claimed name (#505).
@@ -5743,7 +6133,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // Warm server's created_at is the warm process start time, not the
                     // user's session-creation time — reset on claim or list-sessions /
                     // session_created / uptime would report the warm pool's age.
-                    app.created_at = chrono::Local::now();
+                    app.created_at = crate::strftime::now();
                     // Same reason for the status-interval phase: the warm server skips
                     // the timer (see should_run_status_interval_timer), so its last-fire
                     // stamp is the warm start time — reset it so a claimed session fires
@@ -5836,14 +6226,16 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     app.hooks.clear();
                     app.defaults_suppressed = false;
                     crate::config::populate_default_bindings(&mut app);
-                    // The shell this standby booted with. Its window 0 pane
-                    // and every spare in its pool are already running it.
-                    let shell_at_boot = app.default_shell.clone();
+                    // What this standby booted with: the shell, and the
+                    // options its init script and environment were made from.
+                    // Its window 0 pane and every spare in its pool are already
+                    // running with them.
+                    let spawn_at_boot = pool_spawn_inputs(&app);
                     load_config(&mut app);
                     // Re-seed update-environment from the adopted (claiming
                     // client's) environment, replacing the standby's seed (#775).
                     {
-                        let patterns = app.update_environment.clone();
+                        let patterns = app.update_environment.values();
                         crate::environ::seed_session_from_start_env(&mut app.environment, &mut app.env_scopes, &patterns);
                     }
                     // Surface config warnings to the claiming client (#370 follow-up).
@@ -5862,13 +6254,28 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // warm_pane_sync::for_post_config does for a cold server;
                     // the window 0 pane is the one thing that module never
                     // touches, hence respawn_active_pane here, with -k, which
-                    // on a standby is a pane nobody has typed into.
-                    let shell_now = app.default_shell.clone();
-                    let shell_changed = shell_now != shell_at_boot;
-                    if shell_changed {
+                    // on a standby is a pane nobody has typed into. The same
+                    // holds for env-shim, allow-predictions and the Claude Code
+                    // options, which the pane also took at its spawn.
+                    let spawn_now = pool_spawn_inputs(&app);
+                    let mut respawn = claim_respawn(&spawn_at_boot, &spawn_now, env_adopted, path_changed);
+                    // `conpty-host` as the config now says. A standby chose its
+                    // console host at its own boot; if the reloaded config
+                    // picks another (or `auto` now finds a newer pair), window
+                    // 0 and the spares are on the old host: respawn them like
+                    // any other changed spawn input. Unset, this is a no op.
+                    if crate::conpty_host::apply(&crate::conpty_host::setting_of(&app)) {
+                        warm_debug(&format!("CLAIM: conpty-host -> {} ({})", crate::conpty_host::host_name(), crate::conpty_host::host_reason()));
+                        respawn.window0 = true;
+                        respawn.window0_after_reply = false;
+                        if respawn.pool.is_none() {
+                            respawn.pool = Some("conpty-host changed");
+                        }
+                    }
+                    if respawn.window0 {
                         warm_debug(&format!(
-                            "CLAIM: shell changed since standby boot ({:?} -> {:?}); respawning window 0 and the pool",
-                            shell_at_boot, shell_now
+                            "CLAIM: spawn options changed since standby boot ({:?} -> {:?}); respawning window 0 and the pool",
+                            spawn_at_boot, spawn_now
                         ));
                         if let Err(e) = respawn_active_pane(&mut app, Some(&*pty_system), None, true, None, false, &[]) {
                             warm_debug(&format!("CLAIM: window 0 respawn failed: {}", e));
@@ -5926,7 +6333,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // CreateProcessW contends with the replacement standby and
                     // the pool refill. Placed after the reply with the pool
                     // refill; no other request runs in between.
-                    if path_changed && !shell_changed {
+                    if respawn.window0_after_reply {
                         warm_debug("CLAIM: PATH changed by the claim; respawning window 0");
                         let respawn_dir = client_cwd
                             .as_deref()
@@ -5945,15 +6352,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // triggers in warm_pane_sync.  This is AFTER the claim
                     // response on purpose: the client is already unblocked, so
                     // the refill costs the user nothing.
-                    if env_adopted || shell_changed {
+                    if let Some(reason) = respawn.pool {
                         crate::warm_pane_sync::apply(
                             &mut app,
                             &*pty_system,
-                            crate::warm_pane_sync::WarmPaneSync::Respawn(if shell_changed {
-                                "claim: default-shell changed since the standby booted"
-                            } else {
-                                "claim: client environment adopted"
-                            }),
+                            crate::warm_pane_sync::WarmPaneSync::Respawn(reason),
                         );
                     }
                     // The config the claim loaded runs its commands now, on
@@ -6138,7 +6541,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::DisplayMessage(resp, fmt, target_pane_idx, set_status_bar, duration_ms, client_sel, flags) => {
                     // Propagate OSC titles so #{pane_title} reflects latest state
-                    helpers::propagate_osc_titles(&mut app);
+                    if helpers::propagate_osc_titles(&mut app) { state_dirty = true; }
                     // `-c` picks the client the client_* variables describe. A
                     // client tmux cannot find is not an error for this command
                     // (CMD_CLIENT_CANFAIL): the best client answers instead.
@@ -6170,7 +6573,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // Bare %N pane targeting (#332) — resolve the pane ID
                     // globally across all windows and expand the format with
                     // PANE_POS_OVERRIDE pointing at it.
-                    helpers::propagate_osc_titles(&mut app);
+                    if helpers::propagate_osc_titles(&mut app) { state_dirty = true; }
                     let client = client_sel.as_ref().and_then(|s| crate::format::resolve_client_sel(&app, s));
                     let result = if flags.literal {
                         fmt.clone()
@@ -6767,7 +7170,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     output.push_str(&format!("bell-action {}\n", app.bell_action));
                     output.push_str(&format!("activity-action {}\n", app.activity_action));
                     output.push_str(&format!("silence-action {}\n", app.silence_action));
-                    output.push_str(&format!("update-environment \"{}\"\n", app.update_environment.join(" ")));
+                    // One line per element, as tmux lists an array
+                    // (cmd-show-options.c:156-192).
+                    output.push_str(&app.update_environment.show_lines("update-environment", false));
                     if let Some(ref group) = app.session_group {
                         output.push_str(&format!("session-group \"{}\"\n", group));
                     }
@@ -7029,15 +7434,26 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             // otherwise an occupied index is tmux's
                             // "index in use: N" at exit 1 (server_link_window).
                             let occupied = didx.and_then(|i| app.win_pos(i));
+                            // tmux selects the new link when -k removes the
+                            // current window, -d or not (server_link_window,
+                            // server-fn.c: "Force select/redraw if current").
+                            let detach = detach && !(kill && occupied == Some(app.active_idx));
                             let mut refused = None;
                             if let Some(pos) = occupied {
                                 if kill {
-                                    let mut win = app.windows.remove(pos);
-                                    kill_all_children(&mut win.root);
-                                    app.on_window_removed(pos);
-                                    if app.active_idx >= app.windows.len() && !app.windows.is_empty() {
-                                        app.active_idx = app.windows.len() - 1;
-                                    }
+                                    crate::copy_mode::remove_keeping_modes(&mut app, |app| {
+                                        let mut win = app.windows.remove(pos);
+                                        kill_all_children(&mut win.root);
+                                        app.on_window_removed(pos);
+                                        // The current window slides down with the
+                                        // ones after the occupant, so -d keeps it.
+                                        if pos < app.active_idx {
+                                            app.active_idx -= 1;
+                                        }
+                                        if app.active_idx >= app.windows.len() && !app.windows.is_empty() {
+                                            app.active_idx = app.windows.len() - 1;
+                                        }
+                                    });
                                     notify_events.push("window-unlinked");
                                 } else {
                                     refused = Some(format!("index in use: {}", didx.unwrap_or(0)));
@@ -7047,6 +7463,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                 app.status_message = Some((format!("link-window: {}", msg), std::time::Instant::now(), None));
                                 let _ = resp.send(Err(msg));
                             } else {
+                            // The source slid down too when it came after the
+                            // occupant, or the window after it was linked.
+                            let spos = match occupied {
+                                Some(p) if kill && p < spos => spos - 1,
+                                _ => spos,
+                            };
                             let spos = spos.min(app.windows.len().saturating_sub(1));
                             let src_id = app.windows[spos].id;
                             let src_name = app.windows[spos].name.clone();
@@ -7075,10 +7497,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                     // (tmux passes !dflag to server_link_window);
                                     // with -d the current window stays put.
                                     if detach {
+                                        // Back to the window that had the focus,
+                                        // with its own mode: create_window parked it.
                                         if let Some(p) = prev_active_id
                                             .and_then(|id| app.windows.iter().position(|w| w.id == id))
                                         {
-                                            app.active_idx = p;
+                                            switch_with_copy_save(&mut app, |app| { app.active_idx = p; });
                                         }
                                     } else if let Some(p) = app.windows.iter().position(|w| w.id == new_id) {
                                         if p != app.active_idx {
@@ -7123,15 +7547,17 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             let _ = resp.send(Err(msg));
                         }
                         Ok(removed_pos) if app.windows.len() > 1 => {
-                            let mut win = app.windows.remove(removed_pos);
-                            kill_all_children(&mut win.root);
-                            app.on_window_removed(removed_pos);
-                            if removed_pos < app.active_idx {
-                                app.active_idx -= 1;
-                            }
-                            if app.active_idx >= app.windows.len() {
-                                app.active_idx = app.windows.len() - 1;
-                            }
+                            crate::copy_mode::remove_keeping_modes(&mut app, |app| {
+                                let mut win = app.windows.remove(removed_pos);
+                                kill_all_children(&mut win.root);
+                                app.on_window_removed(removed_pos);
+                                if removed_pos < app.active_idx {
+                                    app.active_idx -= 1;
+                                }
+                                if app.active_idx >= app.windows.len() {
+                                    app.active_idx = app.windows.len() - 1;
+                                }
+                            });
                             resize_all_panes(&mut app);
                             meta_dirty = true;
                             state_dirty = true;
@@ -7380,9 +7806,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let _ = reply.send(outcome);
                     }
                 }
-                CtrlReq::SelectLayout(layout) => {
+                CtrlReq::SelectLayout(layout, reply) => {
                     unzoom_if_zoomed(&mut app);
-                    apply_layout(&mut app, &layout);
+                    let applied = apply_layout(&mut app, &layout);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(applied.as_ref().err().cloned().unwrap_or_default());
+                    }
                     resize_all_panes(&mut app);
                     meta_dirty = true;
                     state_dirty = true;
@@ -7390,7 +7819,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // cmd-select-layout.c:41 `.flags = CMD_AFTERHOOK`, which
                     // cmd-queue.c:635 turns into one `after-select-layout`
                     // (issue #691, it fired nothing before).
-                    hook_event = Some("after-select-layout");
+                    if applied.is_ok() { hook_event = Some("after-select-layout"); }
                 }
                 CtrlReq::NextLayout => {
                     unzoom_if_zoomed(&mut app);
@@ -7468,14 +7897,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                     // Send a clean DETACH directive first so the client exits instead
                     // of treating the stream drop as a transient disconnect and
-                    // reconnecting. Only wait if the directive was actually queued; a
-                    // failed send means the client is already gone, so blocking the
-                    // server loop would buy nothing.
-                    if crate::types::send_directive_to_client(target_cid, "DETACH") {
-                        std::thread::sleep(Duration::from_millis(50));
+                    // reconnecting.
+                    let told = crate::types::send_directive_to_client(target_cid, "DETACH");
+                    // Shut down the TCP stream to force disconnect: at once
+                    // when the client was not told, otherwise once its writer
+                    // has flushed the DETACH, off this loop.
+                    if !control::detach_control_client(&mut app, target_cid) {
+                        if told { crate::types::shutdown_client_stream_after_flush(target_cid); }
+                        else { crate::types::shutdown_client_stream(target_cid); }
                     }
-                    // Shut down the TCP stream to force disconnect
-                    if !control::detach_control_client(&mut app, target_cid) { crate::types::shutdown_client_stream(target_cid); }
                     // Recompute dynamic windows from the remaining clients.
                     if crate::resize_window::refresh_dynamic_window_sizes(&mut app) {
                         resize_all_panes(&mut app);
@@ -7486,36 +7916,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     });
                     hook_event = Some("client-detached");
                     if app.attached_clients == 0 && app.destroy_unattached {
-                        if !app.forwarded_panes.is_empty() { crate::cross_session_server::become_forward_host(&mut app, session_guard.take()); }
-                        let regpath = crate::paths::port_file(&app.port_file_base());
-                        let keypath = crate::paths::key_file(&app.port_file_base());
-                        let _ = std::fs::remove_file(&regpath);
-                        let _ = std::fs::remove_file(&keypath);
-                        crate::session::remove_session_id_file(&app.port_file_base());
-                        crate::types::shutdown_persistent_streams();
-                        tree::kill_all_children_batch(&mut app.windows);
-                        app.warm_pane.kill_all();
-                        // ...and the spares whose spawn is still in flight, which the pool
-                        // cannot see because they have not reached AppState yet. Without this,
-                        // a teardown during a surge left the shells born a few milliseconds
-                        // later parented to a dead psmux, idle at a prompt forever (#686).
-                        crate::warm_pane_sync::reap_inflight_spares();
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        app.pipe_panes.clear();
-                        std::process::exit(0);
+                        destroy_unattached_exit(&mut app, &mut session_guard);
                     }
                 }
                 CtrlReq::ForceDetachClientByTty(tty, kill_parent) => {
                     // Look up the client by name the way tmux's cmd_find_client
                     // does (tty, tty without /dev/, trailing colon; #724).
-                    let target_cid: Option<u64> = crate::format::find_client_by_name(&app, &tty)
-                        .or_else(|| {
-                            // `detach-client -t %N` for a client still listed
-                            // under its connection id N.
-                            tty.strip_prefix("/dev/pts/")
-                                .and_then(|n| n.parse::<u64>().ok())
-                                .filter(|cid| app.client_registry.contains_key(cid))
-                        });
+                    let target_cid: Option<u64> = resolve_detach_target(&app, &tty);
                     let tty = target_cid
                         .and_then(|cid| app.client_registry.get(&cid))
                         .map(|ci| ci.tty_name.clone())
@@ -7523,12 +7930,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if let Some(cid) = target_cid {
                         // Send a clean directive first so the client exits instead of
                         // reconnecting on the stream drop. -P also kills the parent.
-                        // Only wait if the directive was actually queued; a failed send
-                        // means the client is already gone.
+                        // A failed send means the client is already gone, and its
+                        // stream is shut at once.
                         let directive = if kill_parent { "DETACH-KILL-PARENT" } else { "DETACH" };
-                        if crate::types::send_directive_to_client(cid, directive) {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
+                        let told = crate::types::send_directive_to_client(cid, directive);
                         app.client_sizes.remove(&cid);
                         let was_present = app.client_registry.remove(&cid).is_some();
                         if was_present {
@@ -7537,7 +7942,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         if app.latest_client_id == Some(cid) {
                             app.latest_client_id = app.client_registry.keys().max().copied();
                         }
-                        if !control::detach_control_client(&mut app, cid) { crate::types::shutdown_client_stream(cid); }
+                        if !control::detach_control_client(&mut app, cid) {
+                            if told { crate::types::shutdown_client_stream_after_flush(cid); }
+                            else { crate::types::shutdown_client_stream(cid); }
+                        }
                         if crate::resize_window::refresh_dynamic_window_sizes(&mut app) {
                             resize_all_panes(&mut app);
                         }
@@ -7545,32 +7953,39 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             client: tty.clone(),
                         });
                         hook_event = Some("client-detached");
+                        // The last client of a destroy-unattached session
+                        // takes the session with it, as every other detach
+                        // arm does.
+                        if was_present && app.attached_clients == 0 && app.destroy_unattached {
+                            destroy_unattached_exit(&mut app, &mut session_guard);
+                        }
                     }
                 }
-                CtrlReq::DetachAllOtherClients(except_cid, kill_parent) => {
-                    // Detach all clients except the one with except_cid.
-                    // Pass u64::MAX from CLI one-shot path to mean "no current client".
-                    let targets: Vec<(u64, String)> = app.client_registry.iter()
-                        .filter(|(cid, _)| **cid != except_cid)
-                        .map(|(cid, ci)| (*cid, ci.tty_name.clone()))
-                        .collect();
+                CtrlReq::DetachAllOtherClients(except_cid, except_tty, kill_parent) => {
+                    // Detach all clients except the sender (`except_cid`;
+                    // u64::MAX or a one-shot connection id means none) and the
+                    // client `-t` names: tmux's `detach-client -a -t X`
+                    // detaches every client but X.
+                    let targets = detach_others_targets(&app, except_cid, except_tty.as_deref());
                     // Send a clean directive to each target first so they exit instead
                     // of reconnecting on the stream drop. -P also kills the parent.
                     let directive = if kill_parent { "DETACH-KILL-PARENT" } else { "DETACH" };
-                    let mut any_sent = false;
+                    let mut told: std::collections::HashSet<u64> = std::collections::HashSet::new();
                     for (cid, _) in &targets {
-                        any_sent |= crate::types::send_directive_to_client(*cid, directive);
-                    }
-                    // Only wait if at least one directive was actually queued.
-                    if any_sent {
-                        std::thread::sleep(Duration::from_millis(50));
+                        if crate::types::send_directive_to_client(*cid, directive) { told.insert(*cid); }
                     }
                     for (cid, tty) in &targets {
                         app.client_sizes.remove(cid);
                         if app.client_registry.remove(cid).is_some() {
                             app.attached_clients = app.attached_clients.saturating_sub(1);
                         }
-                        if !control::detach_control_client(&mut app, *cid) { crate::types::shutdown_client_stream(*cid); }
+                        // A told client's stream closes once its writer has
+                        // flushed the DETACH, off this loop; it used to cost a
+                        // 50 ms sleep of the whole server here.
+                        if !control::detach_control_client(&mut app, *cid) {
+                            if told.contains(cid) { crate::types::shutdown_client_stream_after_flush(*cid); }
+                            else { crate::types::shutdown_client_stream(*cid); }
+                        }
                         control::emit_notification(&app, crate::types::ControlNotification::ClientDetached {
                             client: tty.clone(),
                         });
@@ -7585,23 +8000,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         hook_event = Some("client-detached");
                     }
                     if app.attached_clients == 0 && app.destroy_unattached {
-                        if !app.forwarded_panes.is_empty() { crate::cross_session_server::become_forward_host(&mut app, session_guard.take()); }
-                        let regpath = crate::paths::port_file(&app.port_file_base());
-                        let keypath = crate::paths::key_file(&app.port_file_base());
-                        let _ = std::fs::remove_file(&regpath);
-                        let _ = std::fs::remove_file(&keypath);
-                        crate::session::remove_session_id_file(&app.port_file_base());
-                        crate::types::shutdown_persistent_streams();
-                        tree::kill_all_children_batch(&mut app.windows);
-                        app.warm_pane.kill_all();
-                        // ...and the spares whose spawn is still in flight, which the pool
-                        // cannot see because they have not reached AppState yet. Without this,
-                        // a teardown during a surge left the shells born a few milliseconds
-                        // later parented to a dead psmux, idle at a prompt forever (#686).
-                        crate::warm_pane_sync::reap_inflight_spares();
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        app.pipe_panes.clear();
-                        std::process::exit(0);
+                        destroy_unattached_exit(&mut app, &mut session_guard);
                     }
                 }
                 CtrlReq::DetachAllClients(kill_parent) => {
@@ -7612,20 +8011,22 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // Send a clean directive to each client first so they exit instead
                     // of reconnecting on the stream drop. -P also kills the parent.
                     let directive = if kill_parent { "DETACH-KILL-PARENT" } else { "DETACH" };
-                    let mut any_sent = false;
+                    let mut told: std::collections::HashSet<u64> = std::collections::HashSet::new();
                     for (cid, _) in &targets {
-                        any_sent |= crate::types::send_directive_to_client(*cid, directive);
-                    }
-                    // Only wait if at least one directive was actually queued.
-                    if any_sent {
-                        std::thread::sleep(Duration::from_millis(50));
+                        if crate::types::send_directive_to_client(*cid, directive) { told.insert(*cid); }
                     }
                     for (cid, tty) in &targets {
                         app.client_sizes.remove(cid);
                         if app.client_registry.remove(cid).is_some() {
                             app.attached_clients = app.attached_clients.saturating_sub(1);
                         }
-                        if !control::detach_control_client(&mut app, *cid) { crate::types::shutdown_client_stream(*cid); }
+                        // A told client's stream closes once its writer has
+                        // flushed the DETACH, off this loop; it used to cost a
+                        // 50 ms sleep of the whole server here.
+                        if !control::detach_control_client(&mut app, *cid) {
+                            if told.contains(cid) { crate::types::shutdown_client_stream_after_flush(*cid); }
+                            else { crate::types::shutdown_client_stream(*cid); }
+                        }
                         control::emit_notification(&app, crate::types::ControlNotification::ClientDetached {
                             client: tty.clone(),
                         });
@@ -7640,23 +8041,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         hook_event = Some("client-detached");
                     }
                     if app.attached_clients == 0 && app.destroy_unattached {
-                        if !app.forwarded_panes.is_empty() { crate::cross_session_server::become_forward_host(&mut app, session_guard.take()); }
-                        let regpath = crate::paths::port_file(&app.port_file_base());
-                        let keypath = crate::paths::key_file(&app.port_file_base());
-                        let _ = std::fs::remove_file(&regpath);
-                        let _ = std::fs::remove_file(&keypath);
-                        crate::session::remove_session_id_file(&app.port_file_base());
-                        crate::types::shutdown_persistent_streams();
-                        tree::kill_all_children_batch(&mut app.windows);
-                        app.warm_pane.kill_all();
-                        // ...and the spares whose spawn is still in flight, which the pool
-                        // cannot see because they have not reached AppState yet. Without this,
-                        // a teardown during a surge left the shells born a few milliseconds
-                        // later parented to a dead psmux, idle at a prompt forever (#686).
-                        crate::warm_pane_sync::reap_inflight_spares();
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        app.pipe_panes.clear();
-                        std::process::exit(0);
+                        destroy_unattached_exit(&mut app, &mut session_guard);
                     }
                 }
                 CtrlReq::SetClientLastSession(cid, prev) => {
@@ -7945,9 +8330,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                     state_dirty = true;
                 }
-                CtrlReq::ListCommands(resp) => {
-                    let cmds = TMUX_COMMANDS.join("\n");
-                    let _ = resp.send(cmds);
+                CtrlReq::ListCommands(args, resp) => {
+                    // An unknown or ambiguous command is the command's error.
+                    let args = crate::list_commands::ListCommandsArgs::parse(&args);
+                    let text = crate::list_commands::render_with_app(&app, &args)
+                        .unwrap_or_else(|e| format!("ERROR: {}", e));
+                    let _ = resp.send(text);
                 }
                 CtrlReq::LockClient => {
                     app.status_message = Some(("lock: not available on Windows".to_string(), std::time::Instant::now(), None));
@@ -7958,6 +8346,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // client repaints from scratch, discarding any painted sixel,
                     // so re-ship every visible blob on the next frame.
                     app.shipped_image_ids.clear();
+                    crate::types::invalidate_delivered_frames();
                     state_dirty = true;
                     meta_dirty = true;
                 }
@@ -7972,10 +8361,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     enter_copy_mode(&mut app);
                     crate::copy_mode::page_scroll(&mut app, true, false);
                 }
-                CtrlReq::ClearHistory => {
-                    // Leaves copy mode first and clears the LIVE grid, the way
-                    // tmux does; see clear_active_pane_history.
-                    crate::window_ops::clear_active_pane_history(&mut app);
+                CtrlReq::ResetPaneTerminal => {
+                    crate::window_ops::reset_active_pane_terminal(&mut app);
+                }
+                CtrlReq::ClearHistory(reset_hyperlinks) => {
+                    // Leaves copy mode first and frees the LIVE grid's history,
+                    // the way tmux does; see clear_active_pane_history.
+                    crate::window_ops::clear_active_pane_history(&mut app, reset_hyperlinks);
                 }
                 CtrlReq::DebugStall(ms) => {
                     // TEST ONLY, see CtrlReq::DebugStall: a deliberate stall
@@ -8030,20 +8422,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         entry.push(cmd);
                     }
                 }
-                CtrlReq::ShowHooks(resp) => {
-                    let mut output = String::new();
-                    for (name, commands) in &app.hooks {
-                        if commands.len() == 1 {
-                            output.push_str(&format!("{} -> {}\n", name, commands[0]));
-                        } else {
-                            for (i, cmd) in commands.iter().enumerate() {
-                                output.push_str(&format!("{}[{}] -> {}\n", name, i, cmd));
-                            }
-                        }
-                    }
-                    if output.is_empty() {
-                        output.push_str("(no hooks)\n");
-                    }
+                CtrlReq::ShowHooks(args, resp) => {
+                    let output = crate::show_hooks::format_show_hooks(&app.hooks, &crate::show_hooks::ShowHooksArgs::parse(&args));
                     let _ = resp.send(output);
                 }
                 CtrlReq::RemoveHook(hook) => {
@@ -8070,42 +8450,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         scope,
                         Some(&own_base),
                     );
-                    shutdown_this_server(&mut app);
+                    shutdown_this_server(&mut app, &mut session_guard);
                 }
                 CtrlReq::KillServer => {
-                    shutdown_this_server(&mut app);
+                    shutdown_this_server(&mut app, &mut session_guard);
                 }
-                CtrlReq::WaitFor(channel, op) => {
-                    match op {
-                        WaitForOp::Lock => {
-                            let entry = app.wait_channels.entry(channel).or_insert_with(|| WaitChannel {
-                                locked: false,
-                                waiters: Vec::new(),
-                            });
-                            entry.locked = true;
-                        }
-                        WaitForOp::Unlock => {
-                            if let Some(ch) = app.wait_channels.get_mut(&channel) {
-                                ch.locked = false;
-                                for waiter in ch.waiters.drain(..) {
-                                    let _ = waiter.send(());
-                                }
-                            }
-                        }
-                        WaitForOp::Signal => {
-                            if let Some(ch) = app.wait_channels.get_mut(&channel) {
-                                for waiter in ch.waiters.drain(..) {
-                                    let _ = waiter.send(());
-                                }
-                            }
-                        }
-                        WaitForOp::Wait => {
-                            app.wait_channels.entry(channel).or_insert_with(|| WaitChannel {
-                                locked: false,
-                                waiters: Vec::new(),
-                            });
-                        }
-                    }
+                CtrlReq::WaitFor(channel, op, waiter) => {
+                    crate::server::wait_for::apply(&mut app.wait_channels, channel, op, &waiter);
                 }
                 CtrlReq::DisplayMenu(menu_def, x, y) => {
                     let menu = parse_menu_definition(&menu_def, x, y);
@@ -8120,7 +8471,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         state_dirty = true;
                     }
                 }
-                CtrlReq::DisplayPopup(req, close_on_exit) => {
+                CtrlReq::DisplayPopup(req, reply) => {
                     // Percentages resolve against the terminal area (#154), -T
                     // and -d expand as formats (e.g. #{pane_current_path}), and
                     // the PTY child is sized to the content area of the frame
@@ -8129,7 +8480,17 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // An EMPTY command runs an interactive shell (#351).
                     let area = (app.last_window_area.width, app.last_window_area.height);
                     let session_name = app.session_name.clone();
-                    crate::popup::open_display_popup(&mut app, req, area, close_on_exit, true, &session_name);
+                    let closing = req.close_existing;
+                    crate::popup::open_display_popup(&mut app, req, area, true, &session_name);
+                    // A command line waits until this popup closes, as tmux's
+                    // does (cmd-display-menu.c:696-703); -C closes and returns.
+                    if let Some(reply) = reply {
+                        if !closing && crate::popup::command_line_waits(&app) {
+                            crate::popup::wait_for_popup(&mut app, reply);
+                        } else {
+                            let _ = reply.send(String::new());
+                        }
+                    }
                     state_dirty = true;
                 }
                 CtrlReq::NewFloat { command, x, y, w, h, border, title, start_dir, detached, empty, resp, extra } => {
@@ -8173,6 +8534,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             },
                             &app.env_scopes.child_removals(&app.environment),
                             app.host_colors.as_ref(),
+                            &crate::format::expand_format(&app.default_shell, &app),
                         )
                     };
                     if let Some(mut pane) = pane_opt {
@@ -8264,8 +8626,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let val = get_option_value(&app, &name);
                     let _ = resp.send(val);
                 }
-                CtrlReq::ShowArrayOption(resp, name, values_only) => {
-                    let _ = resp.send(crate::server::options::array_option_show_lines(&app, &name, values_only));
+                CtrlReq::ShowArrayOption(resp, name, values_only, global, mark_inherited) => {
+                    let _ = resp.send(crate::server::options::array_option_show_lines_scoped(&app, &name, values_only, global, mark_inherited));
+                }
+                CtrlReq::ShowPaneColours { resp, option, scope, target, inherited, values_only } => {
+                    let _ = resp.send(crate::pane_colours::show(&app, scope, &target, &option, inherited, values_only));
                 }
                 CtrlReq::ShowWindowOptionValue(resp, name, target) => {
                     let val = crate::server::options::window_option_value_for_target(&app, &name, &target);
@@ -8456,12 +8821,26 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         }
                     }
                 }
-                CtrlReq::RespawnWindow(workdir, command, resp, env_sets) => {
+                CtrlReq::RespawnWindow(workdir, kill, command, resp, env_sets) => {
                     // Kill all panes in the active window and respawn. Same
                     // rule as RespawnPane above: a spawn refusal here (bad -c
                     // directory, unspawnable command) is the caller's error and
-                    // must not unwind the event loop.
-                    match respawn_active_pane(&mut app, Some(&*pty_system), workdir.as_deref(), true, command.as_deref(), false, &env_sets) {
+                    // must not unwind the event loop. Without -k a window with
+                    // a live pane is refused, as tmux does; it used to be
+                    // killed whether -k was given or not.
+                    let outcome = match crate::window_ops::respawn_window_refusal(&app, app.active_idx).filter(|_| !kill) {
+                        Some(cause) => Err(std::io::Error::new(std::io::ErrorKind::Other, cause)),
+                        None => {
+                            // tmux keeps only the window's first pane and
+                            // respawns it at the full window size (spawn.c).
+                            let idx = app.active_idx;
+                            if crate::window_ops::reduce_window_to_first_pane(&mut app, idx) > 0 {
+                                meta_dirty = true;
+                            }
+                            respawn_active_pane(&mut app, Some(&*pty_system), workdir.as_deref(), true, command.as_deref(), false, &env_sets)
+                        }
+                    };
+                    match outcome {
                         Ok(()) => {
                             state_dirty = true;
                             let _ = resp.send(Ok(()));
@@ -8476,11 +8855,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                 }
                 CtrlReq::PopupInput(data) => {
-                    if let Mode::PopupMode { ref mut popup_pane, .. } = app.mode {
+                    if let Mode::PopupMode { ref mut popup_pane, close, .. } = app.mode {
                         if let Some(ref mut pty) = popup_pane {
-                            // If child has exited, 'q' closes the popup
+                            // Escape and C-c close it with no -E, and once its
+                            // command has exited; -k lets any key close it
+                            // then, and q always did (PopupClose).
                             let child_exited = matches!(pty.child.try_wait(), Ok(Some(_)));
-                            if child_exited && data == b"q" {
+                            if close.closes_on_key(&data, child_exited) {
                                 app.mode = Mode::Passthrough;
                             } else if !child_exited {
                                 let _ = pty.writer.write_all(&data);
@@ -8572,7 +8953,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         process: None,
                         width: width.min(120),
                         height,
-                        close_on_exit: false,
+                        close: Default::default(),
                         popup_pane: None,
                         scroll_offset: 0,
                     };
@@ -8608,7 +8989,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             process: None,
                             width: width.min(120),
                             height: height.min(40),
-                            close_on_exit: false,
+                            close: Default::default(),
                             popup_pane: None,
                             scroll_offset: 0,
                         };
@@ -8852,6 +9233,48 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         Err(e) => { let _ = resp.send(format!("error: {}", e)); }
                     }
                 }
+                CtrlReq::DecideOtherSession(line, resp) => {
+                    let words = crate::commands::parse_command_line(&line);
+                    let parts: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let decision = if parts.is_empty() {
+                        crate::commands::OtherSessionDecision::Local
+                    } else {
+                        crate::commands::decide_other_session(&app, &parts, &line)
+                    };
+                    let reply = match decision {
+                        crate::commands::OtherSessionDecision::Local => Ok(None),
+                        crate::commands::OtherSessionDecision::Other { port, key, line, .. } => Ok(Some((port, key, line))),
+                        crate::commands::OtherSessionDecision::Refused(msg) => {
+                            app.status_message = Some((msg.clone(), std::time::Instant::now(), None));
+                            state_dirty = true;
+                            Err(msg)
+                        }
+                    };
+                    let _ = resp.send(reply);
+                }
+                CtrlReq::ForwardToOtherSession(line, resp) => {
+                    let words = crate::commands::parse_command_line(&line);
+                    let parts: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let route = if parts.is_empty() {
+                        crate::commands::OtherSessionRoute::Local
+                    } else {
+                        crate::commands::route_to_other_session(&mut app, &parts, &line)
+                    };
+                    let reply = match route {
+                        crate::commands::OtherSessionRoute::Local => Ok(false),
+                        crate::commands::OtherSessionRoute::Forwarded => Ok(true),
+                        // The connection answers ERROR; the status line says
+                        // it too, as for any refused target.
+                        crate::commands::OtherSessionRoute::Refused(msg) => {
+                            app.status_message = Some((msg.clone(), std::time::Instant::now(), None));
+                            Err(msg)
+                        }
+                    };
+                    if reply != Ok(false) {
+                        state_dirty = true;
+                    }
+                    let _ = resp.send(reply);
+                }
             }
             // A claim just made the standby a session: its hooks see it.
             crate::format::set_sessionless(app.is_held_standby());
@@ -8878,6 +9301,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 let _pre_hook_idx = app.active_idx;
                 let cmds: Vec<String> = app.hooks.get(event).cloned().unwrap_or_default();
+                // A hook can change anything, even after a read only request.
+                if !cmds.is_empty() { state_dirty = true; }
                 crate::commands::run_hook_commands(&mut app, &cmds);
                 // Emit control mode notifications for hook events
                 if !app.control_clients.is_empty() {
@@ -8983,7 +9408,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         process: None,
                         width: width.min(120),
                         height,
-                        close_on_exit: false,
+                        close: Default::default(),
                         popup_pane: None,
                         scroll_offset: 0,
                     };
@@ -9032,6 +9457,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             meta_dirty = true;
             state_dirty = true;
         }
+        // #1089, below build 22523 only: a frame that marked the active pane
+        // from a cached "not a record reader" owes one more frame once that
+        // answer is stale (window_ops::leaf_record_reader).  Elsewhere this is
+        // one false atomic load.
+        if crate::window_ops::take_reader_recheck_due() {
+            state_dirty = true;
+        }
         if state_dirty {
             crate::copy_mode::tick_auto_refresh(&mut app);
         }
@@ -9041,6 +9473,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         let owe_push = (state_dirty || meta_dirty) && crate::types::has_frame_receivers();
         push_deferred = owe_push && pty_batch_pending;
         if owe_push && !pty_batch_pending {
+            // PTY output can change only an OSC title. Refresh pane.title before
+            // expanding host/status formats, just as an explicit DumpState does.
+            helpers::propagate_osc_titles(&mut app);
             // Check bell/activity state for the pushed frame
             let push_alerts = helpers::check_window_activity(&mut app);
             if push_alerts.flags_changed {
@@ -9053,8 +9488,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             if meta_dirty {
                 cached_windows_json = list_windows_json_with_tabs(&app)?;
                 cached_tree_json = list_tree_json(&app)?;
-                cached_prefix_str = crate::config::format_option_key(&app.prefix_key);
-                cached_prefix2_str = app.prefix2_key.as_ref().map(|k| format_key_binding(k)).unwrap_or_default();
+                (cached_prefix_str, cached_prefix2_str) = prefix_json_strings(&app.prefix_key, app.prefix2_key.as_ref());
                 cached_base_index = app.window_base_index;
                 cached_pred_dim = app.prediction_dimming;
                 cached_status_style = app.status_style.clone();
@@ -9085,6 +9519,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             // #372: message-style was never sent to the client (it hard-coded
             // bg=yellow,fg=black). Send it, format-expanded.
             let message_style_escaped = json_escape_string(&sf.message_style);
+            let message_command_style_escaped = json_escape_string(&sf.message_command_style);
             let status_position_escaped = json_escape_string(&app.status_position);
             let status_justify_escaped = json_escape_string(&app.status_justify);
             let status_format_json = &sf.status_format_json;
@@ -9096,13 +9531,14 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 None => "null",
             };
             let _ = std::fmt::Write::write_fmt(&mut combined_buf, format_args!(
-                "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"cursor_blink_mode\":{},\"status_visible\":{},\"repeat_time\":{},\"escape_time\":{},\"zoomed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"mouse_selection_force\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{},\"mouse_drag_enter_copy_mode\":{},\"ctrl_wheel_zoom\":{},\"drag_end_default\":{},\"mouse_overrides\":{},\"bold_is_bright\":{},\"sixel\":{},\"sixel_mode\":\"{}\"}}",
+                "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"message_command_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"cursor_blink_mode\":{},\"status_visible\":{},\"repeat_time\":{},\"escape_time\":{},\"zoomed\":{},\"mouse_all\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"mouse_selection_force\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{},\"mouse_drag_enter_copy_mode\":{},\"ctrl_wheel_zoom\":{},\"drag_end_default\":{},\"mouse_overrides\":{},\"bold_is_bright\":{},\"sixel\":{},\"sixel_mode\":\"{}\"}}",
                 layout_json, cached_windows_json, cached_prefix_str, cached_prefix2_str, cached_tree_json, cached_base_index, app.pane_base_index_of(app.active_idx), cached_pred_dim, ss_escaped, sl_expanded, sr_expanded, pbs_escaped, pabs_escaped, pbhs_escaped, wsf_escaped, wscf_escaped, wss_escaped, ws_style_escaped, wsc_style_escaped,
                 matches!(app.mode, Mode::ClockMode), cached_bindings_json,
                 app.status_left_length, app.status_right_length, app.status_lines, status_format_json,
-                mode_style_escaped, message_style_escaped, status_position_escaped, status_justify_escaped,
+                mode_style_escaped, message_style_escaped, message_command_style_escaped, status_position_escaped, status_justify_escaped,
                 cursor_style_code, cursor_blink_mode, app.status_visible, app.repeat_time_ms, app.escape_time_ms,
                 app.windows.get(app.active_idx).map_or(false, |w| w.zoom_saved.is_some()),
+                crate::window_ops::window_wants_all_motion(app.windows.get(app.active_idx)),
                 app.pwsh_mouse_selection,
                 app.mouse_selection,
                 app.mouse_selection_force,
@@ -9147,6 +9583,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         combined_buf.push_str("\"}");
                     }
                 }
+                // clock-mode-style, the active window's or the global one.
+                crate::clock_style::append_frame_json(&app, &mut combined_buf);
                 // Inject pane-border-status and pane-border-format
                 if let Some(pbs) = app.user_options.get("pane-border-status") {
                     if combined_buf.ends_with('}') {
@@ -9299,15 +9737,24 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         }
         // ── Popup child exit detection ──
         // Check if popup PTY's child process has exited; if so, auto-close.
-        if let Mode::PopupMode { ref mut popup_pane, close_on_exit, .. } = app.mode {
-            let should_close = if let Some(ref mut pane) = popup_pane {
-                matches!(pane.child.try_wait(), Ok(Some(_)))
-            } else { false };
-            if should_close && close_on_exit {
+        // A command line waiting on the popup keeps its command's status.
+        if !app.popup_waiters.is_empty() {
+            crate::popup::note_popup_exit(&mut app);
+        }
+        // Whether it closes then is -E's, -EE's (exit status 0 only) or -K's.
+        if let Mode::PopupMode { ref mut popup_pane, close, .. } = app.mode {
+            let should_close = match popup_pane {
+                Some(ref mut pane) => matches!(pane.child.try_wait(), Ok(Some(status)) if close.closes_on_exit(status.exit_code())),
+                None => false,
+            };
+            if should_close {
                 app.mode = Mode::Passthrough;
                 state_dirty = true;
             }
         }
+        // However the popup went away this round (its command's exit above, a
+        // key, -C, another overlay), the command lines waiting on it return.
+        crate::popup::settle_popup_waiters(&mut app);
         // Reap exited floating panes (tmux new-pane) across all windows: a float
         // whose child process has exited is removed, and the focus index is
         // fixed up so it never dangles past the end of the vec.
@@ -9471,8 +9918,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 crate::session::remove_session_registry_files(std::path::Path::new(
                     &crate::paths::port_file(&app.port_file_base()),
                 ));
+                release_session_name(&mut session_guard);
                 if crate::types::send_directive_to_all_clients("DETACH") > 0 {
-                    std::thread::sleep(Duration::from_millis(50));
+                    crate::types::wait_client_writers_gone(crate::types::DETACH_FLUSH_BUDGET);
                 }
                 crate::types::shutdown_persistent_streams();
                 // Kill warm pane's child (process::exit skips Drop)
@@ -9482,8 +9930,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 // a teardown during a surge left the shells born a few milliseconds
                 // later parented to a dead psmux, idle at a prompt forever (#686).
                 crate::warm_pane_sync::reap_inflight_spares();
+                // Panes removed just before the end whose kill is still queued.
+                tree::pane_kill::flush(Duration::from_secs(3));
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 app.pipe_panes.clear();
+                // Let one-shot replies already answered finish their close first.
+                crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                 std::process::exit(0);
             }
         }
@@ -9616,6 +10068,10 @@ fn clear_subscription_values(values: &mut std::collections::HashMap<String, Stri
 mod tests_issue505_rename_session_guard;
 
 #[cfg(test)]
+#[path = "../../tests-rs/test_detach_all_but_target.rs"]
+mod test_detach_all_but_target;
+
+#[cfg(test)]
 #[path = "../../tests-rs/test_issue574_rename_loop_guard.rs"]
 mod tests_issue574_rename_loop_guard;
 
@@ -9683,3 +10139,11 @@ mod tests_select_pane_input_off;
 #[cfg(test)]
 #[path = "../../tests-rs/test_control_subscription_targets.rs"]
 mod tests_control_subscription_targets;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1118_prefix_json_escape.rs"]
+mod tests_issue1118_prefix_json_escape;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1127_claim_spawn_inputs.rs"]
+mod tests_issue1127_claim_spawn_inputs;

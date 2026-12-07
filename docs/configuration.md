@@ -119,6 +119,12 @@ set -g default-shell nu
 set -g default-shell wsl
 ```
 
+**Behaviour change:** a command string given to `split-window`, `new-window`,
+`respawn-pane` or `display-popup` now runs through `default-shell` when it is set, as in tmux. A binding written
+in PowerShell syntax needs `default-shell pwsh` or an explicit `pwsh -Command`. With
+`default-shell` unset nothing changes. See
+[multi-shell.md](multi-shell.md#behaviour-change-commands-run-through-default-shell).
+
 You can also launch a window with a specific command without changing the default:
 
 ```powershell
@@ -209,6 +215,8 @@ As in tmux, a name that is neither in this table, nor in tmux's own options tabl
 | `synchronize-panes` | Bool | `off` | Send input to all panes |
 | `remain-on-exit` | Choice | `off` | Whether a pane stays after its program exits, as in tmux: `off`, `on`, `failed` (only when it exited with a nonzero status), `key` (until a key is typed in it in a client; `send-keys` does not close it) or `failed-key` (tmux 3.8: a clean exit closes it, a failed one stays until a key is typed in it). `split-window -k` sets `key` on the new pane |
 | `remain-on-exit-format` | Str | `Pane is dead (status N, time)` | Text written on the bottom line of a pane `remain-on-exit` kept, a format expanded for that pane (`#{pane_dead_status}`, `#{t:pane_dead_time}`). Empty writes nothing. Window and pane scope; `split-window -m text` sets it on the new pane |
+| `scroll-on-clear` | Bool | `on` | Whether clearing the whole screen sends what it showed to history first, as in tmux: `ESC[2J`, `ESC[H ESC[J`, RIS (`ESC c`) and `send-keys -R`, not in the alternate screen. PSReadLine's Ctrl+L is an `ESC[2J`, so what it clears stays in copy mode. `cls`, `Clear-Host` and `clear` also clear the history, so they leave nothing. Window and pane scope. On the inbox console host `ESC[H ESC[J` reaches psmux as a redraw of the screen, which cannot be told apart from one after a resize, so that form keeps nothing there. A program that writes `ESC[2J` instead keeps its screen on both console hosts |
+| `cursor-colour` | Str | empty | Colour of the cursor: a colour name, `colourN` or `#rrggbb`, or empty for the terminal's own. A program's `ESC ] 12` wins over it until `ESC ] 112`. Window and pane scope. tmux also takes the spelling `cursor-color`; psmux does not. See [Cursor](#cursor) |
 | `@kill-descendants` | Bool | `on` | Terminate a self-exited pane shell's background children (psmux extension) |
 | `@mouse-force` | Bool | `off` | Pane scoped only (`set-option -p -t %N @mouse-force on`). Forward the wheel into this pane even though its application registered for the mouse through neither channel psmux can see. psmux normally forwards only to a pane that asked, either by sending a mouse DECSET or by holding `ENABLE_MOUSE_INPUT` on its console, and it keeps that authorization for as long as the process that earned it is alive, so a `node` child entering raw mode can no longer take it away. Some applications never register through either channel on Windows: conhost can swallow their DECSET before psmux parses it, and libuv raw mode leaves their console without the mouse bit. Set this for that pane. Leave it off for panes running programs that do not read the mouse, which receive the report as literal keystrokes (psmux extension) |
 | `aggressive-resize` | Bool | `off` | Resize to smallest client |
@@ -219,6 +227,7 @@ As in tmux, a name that is neither in this table, nor in tmux's own options tabl
 | `set-titles-string` | Str | | Terminal title format |
 | `default-shell` | Str | `$SHELL` if usable, else `pwsh` | Shell to launch (then `powershell`, then `cmd`) |
 | `default-command` | Str | | Alias for default-shell |
+| `conpty-host` | Str | `inbox` | Server option, psmux extension. The console host behind every pane: `inbox` (the conhost in Windows, unchanged behaviour), `auto` (a Microsoft signed OpenConsole 1.22 or newer you already have, such as the one inside VS Code; pwsh echoes a keystroke in about 3 ms instead of 17 ms) or the absolute path of a folder holding `conpty.dll` and `OpenConsole.exe`. Read when the server starts; anything that fails the checks falls back to `inbox` and `#{conpty_host_reason}` says why. See [Choosing the console host](diagnostics.md#choosing-the-console-host-conpty-host) |
 | `word-separators` | Str | ASCII punctuation except `_` | Characters that split words in copy mode, besides whitespace. The default is every printable ASCII character that is neither a letter nor a digit, minus the underscore, as in tmux |
 | `activity-action` | Str | `other` | Action on window activity: `any`, `none`, `current`, `other` |
 | `silence-action` | Str | `other` | Action on window silence: `any`, `none`, `current`, `other` |
@@ -231,12 +240,15 @@ As in tmux, a name that is neither in this table, nor in tmux's own options tabl
 | `allow-set-title` | Bool | `off` | Allow programs to set pane title via OSC 0/2 escape sequences (see [pane-titles.md](pane-titles.md)) |
 | `allow-predictions` | Bool | `off` | Preserve PSReadLine prediction settings (see below) |
 | `default-terminal` | Str | | Terminal type string (sets `TERM` env var in panes) |
-| `update-environment` | Str | *(tmux defaults)* | Space-separated glob patterns; at new-session and on every attach each matching variable of the client's environment is copied into the session environment, and a pattern nothing matches is recorded as a `-NAME` removal (tmux environ_update) |
+| `update-environment` | Str | *(tmux 3.8 defaults)* | Array of glob patterns, split on space and `,` or one element with `update-environment[N]`; at new-session and on every attach each matching variable of the client's environment is copied into the session environment, and a pattern nothing matches is recorded as a `-NAME` removal (tmux environ_update; see [Updating the environment on attach](#updating-the-environment-on-attach)) |
 | `warm` | Bool | `on` | Pre-spawn shells for instant window/pane creation (see [warm-sessions.md](warm-sessions.md)) |
 | `copy-command` | Str | | Shell command for clipboard pipe |
 | `codepoint-widths` | Str | | Array of overrides for how many columns Unicode codepoints occupy, comma separated or one element with `codepoint-widths[N]` (see [Codepoint widths](#codepoint-widths)) |
-| `terminal-overrides` | Str | `linux*:AX@` | Array of `pattern:cap:cap` entries matched against the client's `TERM`. `smcup@` and `rmcup@` keep the attached client off the host terminal's alternate screen (see [Terminal overrides](#terminal-overrides)) |
+| `terminal-features` | Str | *(tmux 3.8 defaults)* | Array of `pattern:feature:feature` entries, comma separated or one element with `terminal-features[N]`, starting as tmux's `xterm*:clipboard:ccolour:cstyle:focus:title`, `screen*:title` and `rxvt*:ignorefkeys`, then `*:progressbar`, which is psmux's own. Only `progressbar` is read, for whether a client writes the progress indicator (`*:progressbar@` stops it, see [Progress Indicator](compatibility.md#progress-indicator-osc-94)). psmux keeps the rest for `set`, `show` and `#{terminal-features}` so a tmux config carries over, and takes a client's other features from the client itself at attach |
+| `user-keys` | Str | | Array of key sequences the outer terminal sends, comma separated or one element with `user-keys[N]`; the sequence of element N is the key `UserN` for `bind-key`. Read where psmux parses VT input itself, which the console input route does not (see [User keys](#user-keys)) |
+| `terminal-overrides` | Str | `linux*:AX@` | Array of `pattern:cap:cap` entries matched against the client's `TERM`. `smcup@` and `rmcup@` keep the attached client off the host terminal's alternate screen, and `Spb` changes or removes what it writes for the progress indicator (see [Terminal overrides](#terminal-overrides)) |
 | `set-clipboard` | Str | `external` | Clipboard interaction (`on`/`off`/`external`). A copy mode yank reaches the Windows clipboard on every value, with OSC 52 to the outer terminal unless `off`. An application's own OSC 52 creates a paste buffer only on `on`, as in tmux; on `external` psmux still forwards it to the outer terminal and the Windows clipboard, where tmux ignores it; `off` ignores it |
+| `get-clipboard` | Str | `buffer` | What a pane program's clipboard query (`OSC 52 ; ?`) is answered with: `off` nothing, `buffer` the newest automatic paste buffer, `request` the Windows clipboard, `both` the Windows clipboard kept as a buffer too. `request` and `both` need a client attached. Read only with `set-clipboard on`, as in tmux: no reply on `external` (the default) or `off`, nor on the inbox conhost of Windows 11, which drops the query. See [Clipboard Read](compatibility.md#clipboard-read-osc-52--) |
 | `main-pane-width` | String | `80` | Main pane width in the main-vertical layout, in cells or a percentage such as `30%` |
 | `main-pane-height` | String | `24` | Main pane height in the main-horizontal layout, in cells or a percentage such as `30%` |
 | `session-group` | Str | | Name of the session group this session joins. `none` or an empty value clears it. See [Session Groups](#session-groups) |
@@ -274,7 +286,7 @@ As in tmux, a name that is neither in this table, nor in tmux's own options tabl
 | `popup-border-lines` | Str | `single` | Popup border glyph set: `single`, `double`, `heavy`, `simple`, `rounded`, `padded`, `none`. `display-popup -b` overrides it for one popup, `-B` draws no border |
 | `popup-style` | Str | | Colours of the popup content area: cells the program leaves at the terminal default take them. `display-popup -s` overrides its colours for one popup |
 | `clock-mode-colour` | Str | | Colour of the `clock-mode` digits |
-| `clock-mode-style` | Str | | Accepted and stored, but never read. See [Accepted but Not Functional](#accepted-but-not-functional) |
+| `clock-mode-style` | Choice | `24-with-seconds` | Time format of the `clock-mode` clock: `12`, `24`, `12-with-seconds` or `24-with-seconds`, as in tmux. `set -w` sets it for one window. tmux's default is `24`; psmux keeps the seconds its clock always showed |
 | `window-status-format` | Str | `#I:#W#{?window_flags,#{window_flags}, }` | Inactive tab format. See [program-attention opt-in](program-status.md#opt-in-to-attention-indicators) |
 | `window-status-current-format` | Str | `#I:#W#{?window_flags,#{window_flags}, }` | Active tab format. |
 | `window-status-separator` | Str | `" "` | Tab separator |
@@ -301,7 +313,17 @@ The first line (`status-format[0]`) replaces the default status bar content. Add
 
 `status-format` is an array option, as in tmux: each line is an element with its own index. `set -gu status-format[1]` removes one line and leaves the others where they are, `set -ga status-format "..."` adds a line at the lowest free index, `set -ga status-format[0] "..."` appends text to line 0, and a value without an index replaces every line, split on spaces and `,` (so write each line with its own `status-format[N]` when it holds either). `show -g status-format` prints one `status-format[N] value` line per element and `#{status-format[1]}` reads one. Only the lines below `status` are drawn; a missing one is a blank line, or the default layout on line 0. The default is empty, where tmux ships three formats: psmux draws its own status-left, window list and status-right while `status-format[0]` is empty, and `set -gu status-format` goes back to that.
 
-**Clickable window tabs.** In a custom `status-format[N]` line, tab click targets come from `#[range=window|N]`/`#[norange]` markers and nothing else: a window list written without them renders correctly but cannot be clicked, exactly as in tmux (tmux's shipped default `status-format[0]` carries these markers, which is why its window list is clickable out of the box). `N` is the window index itself, so `#[range=window|#{window_index}]` is the correct idiom at any `base-index`. Inside `#{W:inactive,current}` the comma separates the two loop arguments, so any other comma must be escaped as `#,` and combined styles are easier written as `#[fg=green]#[bold]` than `#[fg=green,bold]`. Ranges are honored on every status line, and clicks are hit-tested on every status row.
+**Clickable ranges.** In a custom `status-format[N]` line, click targets come from `#[range=...]`/`#[norange]` markers and nothing else, with tmux's range types: `range=window|N` (a window index), `range=session|$N` and `range=pane|%N` (a session or pane id) and `range=user|X` run the `MouseDown1Status` key (and `MouseUp1Status`, `DoubleClick1Status`, `WheelUpStatus` and so on) with that window, session or pane as `-t =`; `range=left` and `range=right` run the `StatusLeft` and `StatusRight` keys; `range=control|N` (0 to 9) runs `ControlN`; a click outside every range runs `StatusDefault`. In the binding, `#{mouse_status_range}` names the range (or holds a user range's `X`, at most 15 bytes) and `#{mouse_status_line}`, `#{mouse_x}` and `#{mouse_y}` say where the click was, so one binding can tell user ranges apart. Control ranges make buttons with a key each:
+
+```tmux
+set -g status-format[0] '#[range=control|1] + #[norange] #[range=control|2] x #[norange]'
+bind -n MouseDown1Control1 new-window
+bind -n MouseDown1Control2 kill-window
+```
+
+psmux's own status layout (no `status-format[0]`) has tmux's default ranges: status-left is `left`, each window tab is its `window`, status-right is `right`. On that line, and on any `status-format` line written without range markers, a `StatusLeft`, `StatusRight` or `StatusDefault` key that is not bound falls back to the `Status` key, so a config that uses no ranges keeps every click and wheel it had (tmux runs nothing there). A line with ranges follows tmux exactly: a click or wheel outside every range is `StatusDefault` and does nothing unless bound.
+
+**Window tabs.** Tab click targets in a custom line come from `#[range=window|N]`/`#[norange]` markers and nothing else: a window list written without them renders correctly but cannot be clicked, exactly as in tmux (tmux's shipped default `status-format[0]` carries these markers, which is why its window list is clickable out of the box). `N` is the window index itself, so `#[range=window|#{window_index}]` is the correct idiom at any `base-index`. Inside `#{W:inactive,current}` the comma separates the two loop arguments, so any other comma must be escaped as `#,` and combined styles are easier written as `#[fg=green]#[bold]` than `#[fg=green,bold]`. Ranges are honored on every status line, and clicks are hit-tested on every status row.
 
 ### Pane Border Labels
 
@@ -419,6 +441,9 @@ blinking both, rather than resetting the terminal to its own default. It asks
 the terminal at attach what it is drawing (DECRQSS for the shape, DECRQM for
 DEC private mode 12) and writes that back when the session ends. A terminal
 that will not answer gets the plain reset instead, which is where tmux stops.
+A program in a pane can ask psmux the same question, and it answers with the
+shape the program set, else with `cursor-style` (see Cursor Style Query in
+`compatibility.md`).
 
 `cursor-style` is the shape psmux asks for when you do want it to pick:
 
@@ -474,6 +499,21 @@ drawing the cursor it was drawing. Both of them act on the blink a DECSCUSR
 code carries, so naming a shape is the form that works everywhere:
 `set -g cursor-style blinking-bar`, or `bar` with `cursor-blink on`.
 
+`cursor-colour` is the colour, as in tmux a window and pane option, empty by
+default for the terminal's own:
+
+```tmux
+set -g cursor-colour colour208
+set -w cursor-colour "#ff8800"
+set -gu cursor-colour
+```
+
+A program in the pane can set the colour too, with `ESC ] 12 ; colour`, and
+that wins until it resets it with `ESC ] 112`. psmux sends the active pane's
+colour to the terminal as tmux does, `ESC ] 12 ; rgb:rr/gg/bb BEL`, and
+`ESC ] 112 BEL` for the terminal's own, and puts the terminal's own back on the
+way out. A palette colour goes out as its xterm value, so `blue` is `#000080`.
+
 ### Popup and Window Styling
 
 `display-popup` overlays and the pane contents themselves can be styled separately from the borders around them:
@@ -501,7 +541,7 @@ layers on top of it one attribute at a time, matching tmux `tty.c`
 only when that option actually names an `fg`, and the same holds separately for
 `bg`. Anything it leaves unnamed comes from `window-style`.
 
-Three consequences worth knowing:
+Four consequences worth knowing:
 
 * `set -g window-style "bg=colour52"` on its own tints **every** pane, the
   active one included. You do not need to repeat the colour in
@@ -512,6 +552,10 @@ Three consequences worth knowing:
 * `bg=default` (tmux colour 8) names no colour, so
   `window-active-style "bg=default"` reads as "inherit `window-style`", not as
   "use the terminal background".
+* A program's own default colours (`OSC 10` and `OSC 11`) sit between the
+  two in the active pane, over `window-style` and under
+  `window-active-style`, and under `window-style` in the other panes. See
+  [Default Colours](compatibility.md#default-colours-osc-10-and-osc-11).
 
 Both options also accept a `dim=N` percentage, where `N` runs from 0 to 100, as
 newer tmux does. It scales the pane's colours toward black by that percentage
@@ -527,8 +571,6 @@ set -g window-active-style "bg=colour52"
 ```
 
 `popup-border-lines` accepts the tmux set: `single` (the default), `double`, `heavy`, `simple` (`+`, `-` and `|`), `rounded`, `padded` (blank cells) and `none`. With `none`, or `display-popup -B`, the popup has no frame and its command gets the whole `-w` by `-h` area. As in tmux, only the colours of `popup-border-style` and `popup-style` are used, a popup has no title unless `display-popup -T` gives one, and the `-S` and `-s` flags of `display-popup` win over the options for that popup.
-
-> **Note:** `clock-mode-style` is accepted and stored but never read. See [Accepted but Not Functional](#accepted-but-not-functional).
 
 ### Bell
 
@@ -697,6 +739,8 @@ set -g alternate-screen off
 
 The flag lives in each pane's terminal parser, and psmux patches live panes and the warm pane when you change it, so the new value applies immediately without restarting anything.
 
+On Windows 10 (builds before 22000) the inbox `conhost.exe` keeps the switch to itself: it never passes DEC private mode 1049 on to psmux, it draws the program's alternate screen as an ordinary repaint, and it repaints the normal screen over it when the program leaves. psmux never sees the alternate screen there, so `#{alternate_on}` stays 0 and `alternate-screen off` has nothing to ignore: what the program drew does not stay in the scrollback either way. A console host that passes the switch on, an OpenConsole through `PSMUX_CONPTY_DIR`, behaves as on Windows 11 (see [The Console Host Seam](diagnostics.md#the-console-host-seam)).
+
 ### Session Groups
 
 A session group is a name shared by several sessions. psmux exposes the membership through format variables so a status bar or a script can tell grouped sessions apart:
@@ -741,6 +785,7 @@ An alias resolves from the command line (`psmux dev`), a key binding, the comman
 - `-u command-alias[N]` removes one element and the others keep their indexes; `-u command-alias` puts the default array back, as tmux does for a global option. `set -s command-alias ''` empties it.
 - `show -s command-alias` lists them as `command-alias[N] value`, and `#{command-alias}` is every element joined with a space.
 - An element can be keyed by a name instead of a number, as in tmux 3.8: `set -s command-alias[dev] 'dev=split-window -h'` keeps your alias apart from the numbered defaults. A key of digits only is a number (`[007]` is `[7]`). `show` lists the numbered elements first, then the named ones in byte order, and `-a` without an index still takes the lowest free number. Every array option takes a name the same way (`terminal-overrides[mine]`); a named `status-format` element draws no line, as the status lines are read by number.
+- Only the array options and the hooks have elements. On any other option, `@` options included, `set` refuses an index with `not an array: status-left[0]` (with `-q` too) and sets nothing, as tmux does, while `show -g 'status-left[0]'` and `#{status-left[0]}` read the option itself. An index tmux cannot read (`status-left[]`, `status-left[0]x`) is an invalid option on every option.
 
 > **Note:** the command line asks the server for an alias only when the name is not a psmux command, so an alias named after a real command (`ls`) works from a key binding or the prompt but not as `psmux ls`. A server starts with tmux's default aliases as elements 0 to 5: `split-pane=split-window`, `splitp=split-window`, `server-info=show-messages -JT`, `info=show-messages -JT`, `choose-window=choose-tree -w` and `choose-session=choose-tree -s`. A plain `set` replaces them along with the rest, so add your own aliases at an index of their own or with `-a`; `set -su command-alias` puts the defaults back.
 
@@ -959,7 +1004,6 @@ setting that was never wired up.
 |---|---|
 | `lock-after-time` | Accepted and stored. Session locking is not implemented, so the timer never runs. `lock-client`, `lock-server` and `lock-session` exist as commands but nothing locks on a timer |
 | `lock-command` | Accepted and stored. Never read, for the same reason |
-| `clock-mode-style` | Accepted and stored. Use `clock-mode-colour`, which is read |
 
 Setting any of these produces no warning, because the values are stored verbatim in the user options
 map instead of being validated against a known option. For most of them `show-options` will read the
@@ -1307,7 +1351,9 @@ set -g @kill-descendants off
 
 Notes:
 
-- This only affects panes whose shell exits on its own. Explicit `kill-pane`, `kill-window`, and `kill-session` always terminate the pane's full process tree.
+- This only affects panes whose shell exits on its own. Explicit `kill-pane`, `kill-window`, `kill-session` and `kill-server` always terminate the pane's full process tree.
+- It works the same whatever the pane's shell is (Windows PowerShell, or pwsh from the Store or an MSI). Up to psmux 3.4.0 it only worked from the Store pwsh: from any other shell the background children were ended anyway.
+- When the server itself goes away without a clean shutdown (it crashes, or is ended with Task Manager), psmux cannot run any code, so each pane's process tree ends with it, like a tmux server's panes getting SIGHUP. A program a pane started with `Start-Process` is part of that tree from Windows PowerShell and from an MSI pwsh, whatever `@kill-descendants` says. From the Store pwsh it is not: Windows starts it outside the pane's process tree, so it keeps running. A program that has to outlive a crashed server should be started detached on purpose, for example as a scheduled task or a service.
 - With `remain-on-exit on` the pane is kept instead of pruned, so no sweep happens either way until the pane is actually closed.
 - Recognized off values: `off`, `0`, `false`, `no`. Anything else, including unset, keeps the sweep enabled.
 
@@ -1336,6 +1382,50 @@ You can also pass environment variables when creating a new session:
 # Create a session with custom environment
 psmux new-session -s work -e "PROJECT=myapp" -e "ENV=production"
 ```
+
+### Updating the environment on attach
+
+`update-environment` names the variables psmux copies from a client into the
+session environment, at new-session from the client that creates the session
+and on every attach from the client that attaches. Each element is a glob
+pattern; every variable of the client that matches is copied, and a pattern
+that matches nothing records a removal, so new panes do not get a stale value.
+
+The default is tmux 3.8's list without `MSYSTEM`:
+
+```text
+DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK SSH_AGENT_PID SSH_CONNECTION
+WAYLAND_DISPLAY WINDOWID XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP
+XDG_SESSION_TYPE
+```
+
+`MSYSTEM` is left out on purpose. Git Bash and MSYS2 set it, and psmux clients
+attach from mixed shells, so copying it would take `MINGW64` away from an MSYS2
+bash pane when you attach from PowerShell, or put it into PowerShell panes when
+you attach from Git Bash. Add it back with `set -ga update-environment MSYSTEM`
+if you want tmux's list.
+
+It is an array option, as in tmux, and each pattern is an element with its own
+index, `update-environment[N]`:
+
+```tmux
+set -g update-environment "DISPLAY SSH_AUTH_SOCK"   # replaces the whole array: [0] [1]
+set -ga update-environment "MY_TOKEN"               # adds at the lowest free index: [2]
+set -g update-environment[10] "PROJECT_*"           # sets one element
+set -gu update-environment[0]                       # removes one; the others keep their index
+set -gu update-environment                          # back to the default
+```
+
+A value is split on space and `,`. The elements are used in index order.
+`show-options -g update-environment` prints one `update-environment[N] pattern`
+line per element, `-v` the patterns alone, and `#{update-environment}` joins
+them with a space.
+
+It is a session option. Without `-g`, `set` writes the session's own array,
+which starts empty as tmux's does: `set -a update-environment MY_TOKEN` with
+nothing set before gives the session `[0] MY_TOKEN` alone, and the global
+patterns are no longer used for it. `set -u update-environment` drops the
+session's array, and the global one applies again.
 
 ## Status Bar Time Updates
 
@@ -1422,6 +1512,13 @@ it does not change how the terminal draws it. Set a width your terminal does
 not use, and psmux and the terminal disagree about where the rest of the line
 begins.
 
+On Windows 10 (build 19045) the inbox console host that runs a pane lays the
+text out by its own widths first and ends each row it fills with CR LF, so
+there an override moves the cells but not the row breaks: 15 `U+4E2D`, two
+columns to that host, still break after 10 with `U+4E2D=1`. With
+`PSMUX_CONPTY_DIR` the pane runs on OpenConsole, which passes the text on as
+written.
+
 It is an array option, as in tmux, and each entry is an element with its own
 index, `codepoint-widths[N]`:
 
@@ -1456,17 +1553,128 @@ two, print a row of them and see where it wraps: in an 80 column window, 80 of
 them filling exactly one line means one column each, and wrapping after 40
 means two.
 
+## User keys
+
+`user-keys` gives a name to a key sequence psmux does not know. Element N of
+the array is the sequence, and that sequence arriving from the terminal is the
+key `UserN` (`User0` to `User1000`), which binds like any other key. This is
+the example from the tmux manual:
+
+```tmux
+set -s user-keys[0] "\e[5;30012~"
+bind User0 resize-pane -L 3
+```
+
+A terminal that sends `ESC[5;30012~` for some key (a custom key mapping in
+WezTerm, for example) then resizes the pane on `prefix` and that key.
+
+It is a server option, so it is written with `set -s`, and it takes the same
+forms as the other array options:
+
+```tmux
+set -s user-keys "\e[99~,\eOz"     # replaces the whole array: [0] [1]
+set -sa user-keys "\e[98~"         # adds at the lowest free index: [2]
+set -s user-keys[10] "\e[97~"      # sets one element
+set -su user-keys[0]               # removes one; the others keep their index
+set -su user-keys                  # back to the default (no user keys)
+```
+
+In a config file, `source-file`, the command prompt or a bound command, the
+value reads tmux's escapes the way tmux's own parser does: unquoted and inside
+double quotes, `\e` and the octal `\033` are ESC, and `\uXXXX`, `\t`, `\r`,
+`\n` and the others mean what they mean in tmux; inside single quotes a
+backslash is literal, so `'\e'` stays the two characters. Other options keep a
+backslash as written, so Windows paths survive; this one turns the escapes into
+the bytes the terminal sends. An argument given on the shell's command line is
+taken as it is, as tmux takes it, so from PowerShell write the ESC itself:
+
+```powershell
+psmux set -s 'user-keys[0]' "`e[5;30012~"
+```
+
+When two elements hold the same sequence, the higher index wins, as in tmux,
+and a user key wins over a key psmux knows, so an element can take over a
+sequence such as `\e[5;2~` (Shift+PageUp). Only elements numbered 0 to 1000
+are read; a named element (`user-keys[mine]`) and an empty one are no key.
+A sequence is text, so a byte that is not UTF-8, such as `\377`, cannot be
+matched: on the VT route the console host turns every such byte into U+FFFD
+before psmux reads it, and the pipe route drops them. An element holding one
+is left out, where tmux matches the byte itself.
+
+A `UserN` with no binding sends nothing to the pane, and `send-keys User0`
+sends nothing either, both as in tmux. `C-`, `M-` and `S-` work as for other
+keys (`bind -n M-User2 ...` for a terminal that sends ESC before the
+sequence). `list-keys` prints `User1000` in full, where tmux 3.8 cuts it to
+`User100`.
+
+psmux keeps the mouse keys and the user keys as characters near the end of
+Supplementary Private Use Area-B, U+10E000 to U+10F068 (the user keys from
+U+10EC80). No common icon font draws there: the Nerd Fonts icons are in the
+BMP private use area and at U+F0001 to U+F1AF0, and Apple's SF Symbols take
+U+100000 to U+1022CF. A character from that range that you type or paste runs
+the binding of the key it stands for.
+
+`show-options -s user-keys` prints one `user-keys[N] value` line per element,
+with ESC written as `\033`, a backslash doubled, and quoted as tmux quotes it
+(`user-keys[0] "\033[5;30012~"`); `-v` prints the bytes as they are.
+
+**The input route matters.** psmux reads user keys where it parses the
+terminal's VT input itself: WezTerm, Alacritty, JetBrains terminals, an SSH
+session, a pipe such as `ssh -T`, and any host where `PSMUX_VT_INPUT=1` is set
+before psmux starts. Windows Terminal and a plain console window take the
+console input route instead, and there the console host parses VT input
+before psmux reads it. Measured with conhost and OpenConsole, `ESC[5;30012~`
+arrives as PageUp with Shift and Alt held, and a sequence the console host
+does not know, such as `ESC[99~`, does not arrive at all. So on that route a
+user key never comes in, and a binding to it does not run.
+
+To use user keys in Windows Terminal, set `PSMUX_VT_INPUT=1` before psmux
+starts (in your PowerShell profile, or in the profile's `environment`
+setting) and give the key a `sendInput` action in the `actions` list of
+Windows Terminal's `settings.json`:
+
+```json
+{ "command": { "action": "sendInput", "input": "\u001b[5;30012~" }, "keys": "ctrl+alt+shift+9" }
+```
+
+With VT input on, the console host hands the client the bytes of a
+`sendInput` as they were written, and ordinary keys as VT sequences (Up as
+`ESC[A`, F1 as `ESC O P`). The cost is the keys plain VT has no form for.
+Measured in Windows Terminal 1.24:
+
+| Key | Arrives as | psmux reads |
+|-----|------------|-------------|
+| Ctrl+Enter | `0x0a` | `C-j`, so with a `C-j` prefix Ctrl+Enter is the prefix |
+| Ctrl+Backspace | `0x08` | `C-h` |
+| Ctrl+/ | `0x1f` | `C-_` |
+
+Typing, Backspace, function keys, Shift+Tab, Ctrl+Space, Alt+Enter,
+Ctrl+Left, completion, the mouse, pasting and IME input came through as on
+the console route. To keep the three keys apart, have Windows Terminal send
+them in the CSI u form, which psmux reads on the VT route:
+
+| Key | `sendInput` input | psmux reads |
+|-----|-------------------|-------------|
+| Ctrl+Enter | `\u001b[13;5u` | `C-Enter` |
+| Ctrl+Backspace | `\u001b[127;5u` | `C-BSpace` |
+| Ctrl+/ | `\u001b[47;5u` | `C-/` |
+| Shift+Enter | `\u001b[13;2u` | `S-Enter` |
+
+If you do not use user keys, leave Windows Terminal on the console route,
+where every key keeps its modifiers without any of this.
+
 ## Terminal overrides
 
 `terminal-overrides` is the tmux option for adjusting what psmux assumes about
 the terminal a client is attached from. psmux has no terminfo database: the
 client writes VT sequences directly. So of all the capabilities tmux knows,
-psmux honours the two that change what the client sends on its own account:
+psmux honours the three that change what the client sends on its own account:
 
 | Capability | Effect |
 |---|---|
 | `smcup` | Entering the host terminal's alternate screen (`ESC[?1049h`) when a client attaches |
 | `rmcup` | Leaving it again (`ESC[?1049l`) when the client detaches or exits |
+| `Spb` | The progress indicator of the active pane, see [Progress Indicator](compatibility.md#progress-indicator-osc-94) |
 
 Every other capability is accepted, kept, shown by `show-options`, and ignored.
 
@@ -1503,7 +1711,8 @@ How entries are read, the same way tmux reads them:
 
 The option is read by the server, from the config file or from a `set` at
 runtime, and each client decides when it attaches. A change made while a
-client is attached applies from the next attach.
+client is attached applies from the next attach, except `Spb`, which applies
+from the next time the indicator changes.
 
 Read it back with:
 

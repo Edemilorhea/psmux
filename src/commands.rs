@@ -37,10 +37,18 @@ pub(crate) const DISPLAY_MESSAGE_DEFAULT_FMT: &str =
 pub fn resolve_run_shell() -> (String, Vec<String>) {
     #[cfg(windows)]
     {
-        if let Ok(path) = which::which("pwsh") {
+        // A Store packaged pwsh cannot start under an SSH command or in
+        // session 0 (ACCESS_DENIED from MSIX activation): every run-shell and
+        // if-shell condition then failed with "Access is denied" while the
+        // panes, which skip it (pane::cached_shell), worked. Skip it the same
+        // way here; classic powershell.exe is never Store packaged.
+        let usable = |p: &std::path::Path| {
+            !crate::pane::is_store_shell_path(&p.to_string_lossy()) || !crate::pane::store_shell_unusable()
+        };
+        if let Some(path) = which::which("pwsh").ok().filter(|p| usable(p)) {
             return (path.to_string_lossy().into_owned(), vec!["-NoProfile".to_string(), "-Command".to_string()]);
         }
-        if let Ok(path) = which::which("powershell") {
+        if let Some(path) = which::which("powershell").ok().filter(|p| usable(p)) {
             return (path.to_string_lossy().into_owned(), vec!["-NoProfile".to_string(), "-Command".to_string()]);
         }
         if let Ok(system_root) = std::env::var("SystemRoot").or_else(|_| std::env::var("SYSTEMROOT")) {
@@ -520,9 +528,25 @@ pub fn job_env() -> Vec<(String, String)> {
     JOB_ENV.read().map(|g| g.clone()).unwrap_or_default()
 }
 
-/// Give a job child this server's identity (see [`JOB_ENV`]).
+thread_local! {
+    /// The job identity of the session a shared server connection thread
+    /// serves (#798). Never set in a per session server, so there a job
+    /// gets [`JOB_ENV`] exactly as before.
+    static CONNECTION_JOB_ENV: std::cell::RefCell<Option<std::sync::Arc<Vec<(String, String)>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Make the jobs this thread starts run as one session of a shared server.
+pub fn set_connection_job_env(vars: Option<std::sync::Arc<Vec<(String, String)>>>) {
+    CONNECTION_JOB_ENV.with(|c| *c.borrow_mut() = vars);
+}
+
+/// Give a job child this server's identity (see [`JOB_ENV`]), or the
+/// session's on a shared server connection thread.
 pub fn apply_job_env(c: &mut std::process::Command) {
-    let vars = job_env();
+    let vars = CONNECTION_JOB_ENV
+        .with(|c| c.borrow().as_ref().map(|v| (**v).clone()))
+        .unwrap_or_else(job_env);
     if vars.is_empty() {
         return;
     }
@@ -759,7 +783,7 @@ pub fn server_info_text(app: &AppState) -> String {
         std::process::id(),
         app.session_name,
         app.windows.len(),
-        (chrono::Local::now() - app.created_at).num_seconds(),
+        crate::strftime::now().duration_since(&app.created_at).as_secs(),
         crate::paths::port_file(app.port_file_base())
     )
 }
@@ -776,7 +800,7 @@ fn show_output_popup(app: &mut AppState, title: &str, output: String) {
         process: None,
         width: width.min(120),
         height,
-        close_on_exit: false,
+        close: Default::default(),
         popup_pane: None,
         scroll_offset: 0,
     };
@@ -827,22 +851,9 @@ fn generate_list_clients(app: &AppState) -> String {
     crate::format::format_list_clients(app, crate::format::default_list_clients_format(), None)
 }
 
-/// Generate show-hooks output from AppState.
-fn generate_show_hooks(app: &AppState) -> String {
-    let mut output = String::new();
-    for (name, commands) in &app.hooks {
-        if commands.len() == 1 {
-            output.push_str(&format!("{} -> {}\n", name, commands[0]));
-        } else {
-            for (i, cmd) in commands.iter().enumerate() {
-                output.push_str(&format!("{}[{}] -> {}\n", name, i, cmd));
-            }
-        }
-    }
-    if output.is_empty() {
-        output.push_str("(no hooks)\n");
-    }
-    output
+/// Generate show-hooks output from AppState (see crate::show_hooks).
+fn generate_show_hooks(app: &AppState, args: &[&str]) -> String {
+    crate::show_hooks::format_show_hooks(&app.hooks, &crate::show_hooks::ShowHooksArgs::parse(args))
 }
 
 /// Generate show-options output locally (embedded mode fallback).
@@ -1083,6 +1094,17 @@ pub(crate) fn move_pane_in_window(app: &mut AppState, pos: usize, src_pane: Opti
 pub(crate) fn join_pane_local(app: &mut AppState, src_win: Option<usize>, src_pane: Option<usize>,
                    target_win: Option<usize>, target_pane: Option<usize>, horizontal: bool,
                    detach: bool, before: bool, size: Option<(u16, bool)>) -> bool {
+    // Moving a window's last pane removes the window, and the focus lands on
+    // a pane that may have its own mode parked.
+    crate::copy_mode::remove_keeping_modes(app, |app| {
+        join_pane_local_inner(app, src_win, src_pane, target_win, target_pane, horizontal, detach, before, size)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_pane_local_inner(app: &mut AppState, src_win: Option<usize>, src_pane: Option<usize>,
+                   target_win: Option<usize>, target_pane: Option<usize>, horizontal: bool,
+                   detach: bool, before: bool, size: Option<(u16, bool)>) -> bool {
     // Resolve source/target display indices to Vec positions (default: active
     // window). win_pos honors gapped indices left by renumber-windows off.
     let src_pos = match src_win { Some(d) => app.win_pos(d), None => Some(app.active_idx) };
@@ -1185,9 +1207,11 @@ pub(crate) fn join_pane_local(app: &mut AppState, src_win: Option<usize>, src_pa
     true
 }
 
-/// Generate list-commands output.
-fn generate_list_commands() -> String {
-    crate::help::cli_command_lines().join("\n")
+/// list-commands as tmux prints it (crate::list_commands); an unknown
+/// command is shown as its error.
+fn generate_list_commands(app: &AppState, args: &[&str]) -> String {
+    let args = crate::list_commands::ListCommandsArgs::parse(args);
+    crate::list_commands::render_with_app(app, &args).unwrap_or_else(|e| e)
 }
 
 /// Build the choose-tree data for the WindowChooser mode.
@@ -1464,6 +1488,55 @@ pub fn parse_command_line(line: &str) -> Vec<String> {
 /// unquoted text follow the same rules as [`parse_command_line`].
 pub fn parse_command_line_tmux(line: &str) -> Vec<String> {
     parse_command_line_impl(line, true)
+}
+
+/// The first word of `raw`, the text of a command line from where the word
+/// starts, read with tmux's quoting: a backslash is an escape (as
+/// [`decode_tmux_escape`] reads it: `\e`, `\033`, `\uXXXX`, `\\` and the
+/// rest) unquoted and inside double quotes, and literal inside single quotes
+/// (cmd-parse.y:1703-1707 at tag 3.8, `yylex_token`). Quoted and unquoted
+/// parts next to each other make one word, which ends at a space or tab
+/// outside quotes. A backslash tmux would reject is kept, and bytes that are
+/// no UTF-8 after an octal escape become U+FFFD.
+///
+/// psmux's own lexer ([`parse_command_line`]) keeps most backslashes for
+/// Windows paths, so this is for the one value that needs tmux's reading,
+/// a `user-keys` element (crate::user_keys), taken from the raw line where
+/// the quotes are still known, so each escape is read once.
+pub(crate) fn tmux_escaped_word(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim_start().chars().collect();
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let push = |out: &mut Vec<u8>, c: char| {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    };
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if single {
+            if c == '\'' {
+                single = false;
+            } else {
+                push(&mut out, c);
+            }
+        } else if c == '\\' {
+            match decode_tmux_escape(&chars, i, &mut out) {
+                Some(used) => i += used,
+                None => push(&mut out, c),
+            }
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+        } else if (c == ' ' || c == '\t') && !double {
+            break;
+        } else {
+            push(&mut out, c);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode one tmux escape inside double quotes. `chars[i]` is the backslash.
@@ -1953,9 +2026,25 @@ pub(crate) fn in_server_target_kind(cmd: &str) -> Option<InServerTarget> {
         "kill-pane" | "killp" | "respawn-pane" | "respawnp" | "resize-pane" | "resizep"
         | "capture-pane" | "capturep" | "clear-history" | "clearhist" | "pipe-pane" | "pipep"
         | "send-keys" | "send" | "display-message" | "display" | "select-layout" | "selectl"
-        | "paste-buffer" | "pasteb" | "split-window" | "splitw" => Some(InServerTarget::Pane),
+        | "paste-buffer" | "pasteb" | "split-window" | "splitw"
+        // cmd-select-pane.c: CMD_FIND_PANE. A bare `select-pane -t 1` or
+        // `-t !` died in the CLI as a session name (issue #1040).
+        | "select-pane" | "selectp" => Some(InServerTarget::Pane),
         _ => None,
     }
+}
+
+/// Must a `kind` `-t` be resolved on live state (and rewritten to its id)
+/// before the command runs? A bare token always (a window or pane of this
+/// session before a session name), and for a pane target also a
+/// `window.pane` whose pane half is a special token (`.-`, `:.+`, `1.!`):
+/// the generic parser reads no pane at all there and the command fell back
+/// to the active pane (issue #1040).
+pub(crate) fn target_resolved_in_server(kind: InServerTarget, t: &str) -> bool {
+    crate::cli::bare_target_token(t)
+        || (kind == InServerTarget::Pane
+            && (crate::cli::split_special_pane_target(t).is_some()
+                || crate::cli::has_special_window_part(t)))
 }
 
 /// Resolve a window or pane `-t` on the in server route to the `@id` or
@@ -1985,7 +2074,7 @@ pub(crate) fn resolve_in_server_target(app: &AppState, kind: InServerTarget, t: 
             Ok(Some(format!("@{}", app.windows[pos].id)))
         }
         InServerTarget::Pane => {
-            if plain.starts_with('{') {
+            if plain.starts_with('{') && !crate::cli::special_pane_token(plain) {
                 return Ok(None);
             }
             // This session's own name, when no window has it, is the session
@@ -2052,6 +2141,102 @@ fn deliver_paste_buffer(app: &mut AppState, text: &str, pb: &PasteBufferArgs) ->
     } else {
         crate::input::send_text_to_active(app, &payload)
     }
+}
+
+/// How a paste of the OS clipboard is written once the text is known: raw, as
+/// prefix + ] (copy_mode::paste_latest) writes it, or as the `paste-buffer`
+/// that asked for it.
+#[derive(Debug, Clone)]
+pub(crate) enum ClipboardPasteDelivery {
+    Raw,
+    Buffer(PasteBufferArgs),
+}
+
+/// A paste of the OS clipboard (the paste stack was empty, #428) waiting for a
+/// clipboard another window holds open.
+///
+/// A clipboard history listener, a VNC server or a graphics driver panel opens
+/// the clipboard for 10 to 25 ms after every change; the plain read retries for
+/// about 10 ms, so prefix + ] and `paste-buffer` pasted nothing at all
+/// (test_issue428_proof F2 in the 2026-11-12 sweep; a 100 ms holder made 5 of 5
+/// pastes vanish).  Waiting on the server loop would freeze every pane, so a
+/// thread waits for the clipboard and the loop holds every later request
+/// (server::holds_behind_paste) until the text is written or the wait gives
+/// up: keys typed after the paste never overtake it and are never lost.
+pub(crate) struct PendingClipboardPaste {
+    rx: std::sync::mpsc::Receiver<Option<String>>,
+    deadline: std::time::Instant,
+    pane_id: Option<usize>,
+    delivery: ClipboardPasteDelivery,
+}
+
+impl std::fmt::Debug for PendingClipboardPaste {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingClipboardPaste")
+            .field("pane_id", &self.pane_id)
+            .field("delivery", &self.delivery)
+            .finish()
+    }
+}
+
+/// The OS clipboard text for a paste whose stack is empty.  `Some` when it
+/// could be read now; `None` when another window holds the clipboard open, in
+/// which case a pending paste was started and the caller writes nothing.
+pub(crate) fn clipboard_text_or_wait(app: &mut AppState, delivery: ClipboardPasteDelivery) -> Option<String> {
+    match crate::clipboard::try_read_from_system_clipboard() {
+        Ok(text) => Some(text.unwrap_or_default()),
+        Err(crate::clipboard::ClipboardBusy) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::clipboard::read_from_system_clipboard_waiting(
+                    crate::clipboard::PASTE_GESTURE_TIMEOUT,
+                ));
+            });
+            let deadline = std::time::Instant::now()
+                + crate::clipboard::PASTE_GESTURE_TIMEOUT
+                + std::time::Duration::from_millis(250);
+            start_pending_clipboard_paste(app, rx, deadline, delivery);
+            None
+        }
+    }
+}
+
+/// Park a paste on `app` until `rx` answers or `deadline` passes; the pane it
+/// was asked for is the active one now.
+pub(crate) fn start_pending_clipboard_paste(
+    app: &mut AppState,
+    rx: std::sync::mpsc::Receiver<Option<String>>,
+    deadline: std::time::Instant,
+    delivery: ClipboardPasteDelivery,
+) {
+    let pane_id = crate::copy_mode::active_pane_id(app);
+    app.clipboard_paste_pending = Some(PendingClipboardPaste { rx, deadline, pane_id, delivery });
+}
+
+/// Finish the pending clipboard paste if its read has answered or is overdue,
+/// writing the text to the pane it was asked for.  `true` when nothing is
+/// pending any more (the held requests may run), `false` while it still waits.
+pub(crate) fn poll_pending_clipboard_paste(app: &mut AppState) -> bool {
+    let Some(p) = app.clipboard_paste_pending.as_ref() else { return true };
+    let text = match p.rx.try_recv() {
+        Ok(text) => text,
+        Err(std::sync::mpsc::TryRecvError::Empty) if std::time::Instant::now() < p.deadline => return false,
+        Err(_) => None,
+    };
+    let Some(p) = app.clipboard_paste_pending.take() else { return true };
+    if let (Some(text), Some(id)) = (text.filter(|t| !t.is_empty()), p.pane_id) {
+        let _ = with_paste_target(app, &format!("%{}", id), |app| match &p.delivery {
+            ClipboardPasteDelivery::Raw => {
+                let win = &mut app.windows[app.active_idx];
+                if let Some(pane) = crate::tree::active_pane_mut(&mut win.root, &win.active_path) {
+                    let _ = write!(pane.writer, "{}", text);
+                }
+                Ok(())
+            }
+            ClipboardPasteDelivery::Buffer(pb) => deliver_paste_buffer(app, &text, pb),
+        });
+    }
+    true
 }
 
 /// Parse a `paste-buffer` command line.
@@ -2235,8 +2420,14 @@ fn run_paste_buffer_here(app: &mut AppState, pb: &PasteBufferArgs) -> io::Result
             let top = app.paste_top().unwrap_or_default().to_string();
             if top.is_empty() {
                 // Issue #428: an empty stack falls back to the OS clipboard, the
-                // same fallback server/connection.rs applies.
-                crate::clipboard::read_from_system_clipboard().unwrap_or_default()
+                // same fallback server/connection.rs applies.  A clipboard
+                // another window holds open is waited for off the server
+                // loop, and the paste lands when it is free.
+                let delivery = ClipboardPasteDelivery::Buffer(PasteBufferArgs { target: None, ..pb.clone() });
+                match clipboard_text_or_wait(app, delivery) {
+                    Some(text) => text,
+                    None => return Ok(None),
+                }
             } else {
                 top
             }
@@ -2776,57 +2967,153 @@ pub(crate) const KILL_PANE_F_WITHOUT_A: &str = "-f only valid with -a";
 /// answers to it (tmux reads a bare window or pane target here first,
 /// cmd-find.c:1093-1110). Ids (`$`, `@`, `%`) and `window.pane` forms stay
 /// with the arms below. Returns true when the line was handled here.
-fn forward_to_other_session(app: &mut AppState, parts: &[&str], cmd: &str) -> bool {
+pub(crate) fn forward_to_other_session(app: &mut AppState, parts: &[&str], cmd: &str) -> bool {
+    // This route runs hooks, menus and bindings, whose lines tmux parses, and
+    // the `set` arm below reads a user-keys value with tmux's escapes. The
+    // session the line goes to reads it with psmux's lexer, so the value is
+    // read here first, as it would have been had the line stayed (#1014).
+    if let Some(read) = crate::config::user_keys_line_tmux_read(cmd) {
+        let words = parse_command_line(&read);
+        let parts: Vec<&str> = words.iter().map(String::as_str).collect();
+        let route = route_to_other_session(app, &parts, &read);
+        return forward_routed(app, route);
+    }
+    let route = route_to_other_session(app, parts, cmd);
+    forward_routed(app, route)
+}
+
+fn forward_routed(app: &mut AppState, route: OtherSessionRoute) -> bool {
+    match route {
+        OtherSessionRoute::Local => false,
+        OtherSessionRoute::Forwarded => true,
+        OtherSessionRoute::Refused(msg) => {
+            app.status_message = Some((msg, Instant::now(), None));
+            true
+        }
+    }
+}
+
+/// What [`route_to_other_session`] did with a line.
+#[derive(Debug, PartialEq)]
+pub(crate) enum OtherSessionRoute {
+    /// The target is this session's (or there is none): run it here.
+    Local,
+    /// Sent to the session it names.
+    Forwarded,
+    /// tmux's error for the target; nothing runs.
+    Refused(String),
+}
+
+/// tmux's error for a bare `-t` word that names no session, for the commands
+/// that read such a word as a session (cmd-find.c CMD_FIND_SESSION, and the
+/// option and environment commands, which report "no such session"). None
+/// for every other command: there a bare word may be a window or pane name,
+/// which the arms below resolve or refuse themselves.
+fn missing_bare_session_error(app: &AppState, command: &str, name: &str) -> Option<String> {
+    let wording = match command {
+        "list-windows" | "lsw" | "has-session" | "has" | "lock-session" | "locks" => "can't find session",
+        "set-environment" | "setenv" | "show-environment" | "showenv" => "no such session",
+        // A pane target: a bare word is a window of this session first.
+        "set-option" | "set" | "show-options" | "show" => {
+            if app.resolve_window_target(name).is_ok() {
+                return None;
+            }
+            "no such session"
+        }
+        _ => return None,
+    };
+    Some(format!("{}: {}", wording, name))
+}
+
+pub(crate) fn route_to_other_session(app: &mut AppState, parts: &[&str], cmd: &str) -> OtherSessionRoute {
+    let (name, port, key, line) = match decide_other_session(app, parts, cmd) {
+        OtherSessionDecision::Local => return OtherSessionRoute::Local,
+        OtherSessionDecision::Refused(msg) => return OtherSessionRoute::Refused(msg),
+        OtherSessionDecision::Other { name, port, key, line } => (name, port, key, line),
+    };
+    const FORWARD_CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, FORWARD_CONNECT_LIMIT)
+    else {
+        return OtherSessionRoute::Refused(format!("can't connect to session: {}", name));
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = writeln!(stream, "AUTH {}", key);
+    let _ = stream.write_all(format!("{}\n", line).as_bytes());
+    let _ = stream.flush();
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+    let _ = std::io::Read::read(&mut stream, &mut [0u8; 64]);
+    OtherSessionRoute::Forwarded
+}
+
+/// Where a line's `-t` sends it, decided without sending anything: the
+/// shared decision of [`route_to_other_session`], also asked by the TCP route
+/// for the commands whose reply it must relay (CtrlReq::DecideOtherSession).
+#[derive(Debug, PartialEq)]
+pub(crate) enum OtherSessionDecision {
+    Local,
+    Refused(String),
+    /// Another live session of this namespace: its port and key, and the
+    /// line with the target spelled out for that server.
+    Other { name: String, port: u16, key: String, line: String },
+}
+
+pub(crate) fn decide_other_session(app: &AppState, parts: &[&str], cmd: &str) -> OtherSessionDecision {
+    use OtherSessionDecision::{Local, Refused};
     let command = parts[0];
     if keeps_other_session_target_local(command) {
-        return false;
+        return Local;
     }
     let Some(target) = own_target_flag(command, &parts[1..]) else {
-        return false;
+        return Local;
     };
     let coerced = crate::cli::coerce_bare_window_target(command, target);
     if coerced != target {
-        return false;
+        return Local;
     }
     let plain = crate::cli::strip_exact_match_prefix(target);
     if plain.is_empty() || plain.starts_with(['@', '%']) {
-        return false;
+        return Local;
     }
     // `kill-session -a -t B` keeps B and ends the others: it is not B's to run.
     if matches!(command, "kill-session" | "kill-ses") && own_flag_set(command, &parts[1..], 'a') {
-        return false;
+        return Local;
     }
     // The session part and what follows it (`:1.0`, or nothing). A bare name
     // or `$id` is all session part; `w.p` without a colon is a window here.
     let bare = crate::cli::bare_target_token(target) || (plain.starts_with('$') && !plain.contains(':'));
     let (spec, rest) = match target.find(':') {
         Some(colon) if !crate::cli::strip_exact_match_prefix(&target[..colon]).is_empty() => target.split_at(colon),
-        Some(_) => return false,
+        Some(_) => return Local,
         None if bare => (target, ""),
-        None => return false,
+        None => return Local,
     };
     let name = match resolve_named_session(app, spec) {
-        NamedSession::Own => return false,
+        NamedSession::Own => return Local,
         NamedSession::Other(name) => name,
-        // A bare word that is no session is a window or pane name of this
-        // session, or tmux's own error, which the arms below give.
-        NamedSession::Missing if bare && !plain.starts_with('$') => return false,
+        // A bare word that is no session: tmux's error for a command that
+        // reads it as a session, else a window or pane name of this session
+        // (or tmux's own error), which the arms below give.
+        NamedSession::Missing if bare && !plain.starts_with('$') => {
+            return match missing_bare_session_error(app, command, plain) {
+                Some(msg) => Refused(msg),
+                None => Local,
+            };
+        }
         NamedSession::Missing => {
             let shown = crate::cli::strip_exact_match_prefix(spec);
-            app.status_message = Some((format!("can't find session: {}", shown), Instant::now(), None));
-            return true;
+            return Refused(format!("can't find session: {}", shown));
         }
     };
     if bare && !plain.starts_with('$') && app.resolve_window_target(plain).is_ok() {
-        return false;
+        return Local;
     }
     let base = crate::session::session_name_base(app.socket_name.as_deref(), &name);
     let Some(port) = std::fs::read_to_string(crate::paths::port_file(&base))
         .ok()
         .and_then(|text| text.trim().parse::<u16>().ok())
     else {
-        app.status_message = Some((format!("can't find session: {}", name), Instant::now(), None));
-        return true;
+        return Refused(format!("can't find session: {}", name));
     };
     // The receiving server reads the target again, by exact name: a prefix,
     // pattern or `$id` resolved here is spelled out. A session command takes
@@ -2842,14 +3129,12 @@ fn forward_to_other_session(app: &mut AppState, parts: &[&str], cmd: &str) -> bo
         Some((i, at)) if parts[1 + i][at..] != resolved => {
             let mut rebuilt: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
             rebuilt[1 + i] = format!("{}{}", &parts[1 + i][..at], resolved);
-            let refs: Vec<&str> = rebuilt.iter().map(String::as_str).collect();
-            requote(&refs)
+            rebuilt.iter().map(|word| crate::util::quote_arg_for_handler(word)).collect::<Vec<_>>().join(" ")
         }
         _ => cmd.to_string(),
     };
     let key = crate::session::read_session_key(&base).unwrap_or_default();
-    let _ = send_control_to_port(port, &format!("{}\n", line), &key);
-    true
+    OtherSessionDecision::Other { name, port, key, line }
 }
 
 /// Kill every window but the one at `keep`, as tmux's `kill-window -a`
@@ -2859,19 +3144,21 @@ pub(crate) fn kill_windows_except(app: &mut AppState, keep: usize) -> usize {
     if keep >= app.windows.len() {
         return 0;
     }
-    let mut killed = 0;
-    for pos in (0..app.windows.len()).rev() {
-        if pos == keep {
-            continue;
+    crate::copy_mode::remove_keeping_modes(app, |app| {
+        let mut killed = 0;
+        for pos in (0..app.windows.len()).rev() {
+            if pos == keep {
+                continue;
+            }
+            let mut win = app.windows.remove(pos);
+            kill_all_children(&mut win.root);
+            app.on_window_removed(pos);
+            killed += 1;
         }
-        let mut win = app.windows.remove(pos);
-        kill_all_children(&mut win.root);
-        app.on_window_removed(pos);
-        killed += 1;
-    }
-    // Only the kept window is left, and it is the current one.
-    app.active_idx = 0;
-    killed
+        // Only the kept window is left, and it is the current one.
+        app.active_idx = 0;
+        killed
+    })
 }
 
 /// `kill-pane -a [-t target]` on the in server route (#964). No target is the
@@ -3003,6 +3290,15 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
     // named the window `'TEST'`, quotes included, and `'a b'` became `'a`
     // (#789 follow up). Arms that hand `cmd` on whole are unaffected.
     let mut tokens = parse_command_line(cmd);
+    // An attached target is the target: tmux's getopt reads `-t:0` as
+    // `-t :0`, and the CLI splits it before it forwards (main.rs). The arms
+    // below and the forward to another session match the `-t` token alone, so
+    // a hook's `rename-window -t:0 X` renamed the ACTIVE window and a
+    // prompt's `kill-session -tK2` killed the current session (#1005).
+    let split = crate::cli::normalize_command_words(tokens.clone(), false);
+    if split != tokens {
+        return execute_unaliased_command(app, &crate::command_alias::command_line(&split));
+    }
     // `-t s:1.` is `-t s:1` (tmux reads an empty pane part as none). The line
     // is rebuilt, so the arms that hand `cmd` on whole carry it too.
     if crate::cli::canonicalize_target_values(&mut tokens) {
@@ -3028,6 +3324,7 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
         return Ok(());
     }
 
+    if crate::server::shared::run_in_other_session(app, &parts, cmd) { return Ok(()); }
     // A `-t` naming another session runs on that session's server (#938).
     if forward_to_other_session(app, &parts, cmd) {
         return Ok(());
@@ -3068,7 +3365,7 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
         if let Some(t_pos) = parts.iter().position(|p| *p == "-t") {
             if let Some(t) = parts.get(t_pos + 1) {
                 has_target = true;
-                let resolved = if crate::cli::bare_target_token(t) {
+                let resolved = if target_resolved_in_server(kind, t) {
                     resolve_in_server_target(app, kind, t)
                 } else {
                     Ok(None)
@@ -3153,15 +3450,17 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             }
             if let Some(pos) = removed_pos {
                 if app.windows.len() > 1 && pos < app.windows.len() {
-                    let mut win = app.windows.remove(pos);
-                    kill_all_children(&mut win.root);
-                    app.on_window_removed(pos);
-                    if app.active_idx > pos {
-                        app.active_idx -= 1;
-                    }
-                    if app.active_idx >= app.windows.len() {
-                        app.active_idx = app.windows.len() - 1;
-                    }
+                    crate::copy_mode::remove_keeping_modes(app, |app| {
+                        let mut win = app.windows.remove(pos);
+                        kill_all_children(&mut win.root);
+                        app.on_window_removed(pos);
+                        if app.active_idx > pos {
+                            app.active_idx -= 1;
+                        }
+                        if app.active_idx >= app.windows.len() {
+                            app.active_idx = app.windows.len() - 1;
+                        }
+                    });
                 }
             }
         }
@@ -3407,11 +3706,11 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             show_output_popup(app, "list-clients", output);
         }
         "list-commands" | "lscm" => {
-            let output = generate_list_commands();
+            let output = generate_list_commands(app, &parts[1..]);
             show_output_popup(app, "list-commands", output);
         }
         "show-hooks" => {
-            let output = generate_show_hooks(app);
+            let output = generate_show_hooks(app, &parts[1..]);
             show_output_popup(app, "show-hooks", output);
         }
         "zoom-pane" | "zoom" | "resizep -Z" => {
@@ -3492,7 +3791,6 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     return Ok(());
                 }
             };
-            let close_on_exit = req.close_on_exit > 0;
             // Resolve percentage dimensions against the window area the
             // server knows, else the local terminal (#154).
             let area = if app.last_window_area.width > 0 && app.last_window_area.height > 0 {
@@ -3501,7 +3799,7 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                 crossterm::terminal::size().unwrap_or((120, 40))
             };
             let session_name = if app.session_name.is_empty() { "1".to_string() } else { app.session_name.clone() };
-            crate::popup::open_display_popup(app, req, area, close_on_exit, false, &session_name);
+            crate::popup::open_display_popup(app, req, area, false, &session_name);
         }
         "resize-pane" | "resizep" => {
             if parts.iter().any(|p| *p == "-Z") {
@@ -3687,7 +3985,19 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
         "detach-client" | "detach" => {
             // handled by caller to set quit flag
         }
-        "rename-session" => {
+        "rename-session" | "rename" => {
+            // tmux reads -t as a session (cmd-rename-session.c, CMD_FIND_SESSION).
+            // Another session that exists was forwarded to its own server
+            // above; one that does not is "can't find session", and this
+            // session keeps its name.
+            if let Some(target) = own_target_flag(parts[0], &parts[1..]) {
+                let spec = target.split(':').next().unwrap_or(target);
+                if resolve_named_session(app, spec) != NamedSession::Own {
+                    let shown = crate::cli::strip_exact_match_prefix(spec);
+                    app.status_message = Some((format!("can't find session: {}", shown), Instant::now(), None));
+                    return Ok(());
+                }
+            }
             if let Some(name) = crate::cli::first_operand("rename-session", &parts[1..]) {
                 // A name the server refuses must not become this client's
                 // name either.
@@ -3695,10 +4005,23 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     app.status_message = Some((msg, Instant::now(), None));
                     return Ok(());
                 }
-                app.session_name = name.to_string();
-                // Forward to server so external queries see the new session name
-                if let Some(port) = app.control_port {
-                    let _ = send_control_to_port(port, &format!("rename-session {}\n", crate::util::quote_arg(name)), &app.session_key);
+                if crate::server::shared::in_shared_server_process() {
+                    // The shared server (#798, PSMUX_SERVER_MODE=shared only)
+                    // serves CtrlReq::RenameSession on its listener since
+                    // round 22 (the registry rename), so the name must still
+                    // be the old one when it runs, as below.
+                    if let Some(port) = app.control_port {
+                        let _ = send_control_to_port(port, &format!("rename-session -- {}\n", crate::util::quote_arg(name)), &app.session_key);
+                    }
+                } else if let Some(port) = app.control_port {
+                    // The server's rename moves the registry files from the
+                    // CURRENT name and refuses a duplicate, so the name must
+                    // still be the old one when it runs. Setting it here first
+                    // left the old .port behind (ls listed the session twice)
+                    // and let a rename onto a live session overwrite its files.
+                    let _ = send_control_to_port(port, &format!("rename-session -- {}\n", crate::util::quote_arg(name)), &app.session_key);
+                } else {
+                    app.session_name = name.to_string();
                 }
             }
         }
@@ -3707,7 +4030,9 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
                 let layout = parts.get(1).unwrap_or(&"tiled");
-                crate::layout::apply_layout(app, layout);
+                if let Err(e) = crate::layout::apply_layout(app, layout) {
+                    app.status_message = Some((e, Instant::now(), None));
+                }
             }
         }
         "next-layout" => {
@@ -3823,24 +4148,14 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             app.mode = Mode::BufferChooser { selected: 0 };
         }
         "clear-history" | "clearhist" => {
+            // -H also removes the hyperlinks (cmd-capture-pane.c:427).
+            let (flags, _) = crate::cli::options_and_operand_start("clear-history", &parts[1..]);
+            let reset_hyperlinks = flags.contains('H');
             if let Some(port) = app.control_port {
-                let _ = send_control_to_port(port, "clear-history\n", &app.session_key);
+                let line = if reset_hyperlinks { "clear-history -H\n" } else { "clear-history\n" };
+                let _ = send_control_to_port(port, line, &app.session_key);
             } else {
-                let allow_alt = app.allow_alternate_screen;
-                let history_limit = app.history_limit;
-                let win = &mut app.windows[app.active_idx];
-                if let Some(p) = crate::tree::active_pane_mut(&mut win.root, &win.active_path) {
-                    if let Ok(mut parser) = p.term.lock() {
-                        let mut fresh = vt100::Parser::new(p.last_rows, p.last_cols, history_limit);
-                        fresh.screen_mut().set_allow_alternate_screen(allow_alt);
-                        // Same console host, so the same answer to "does it
-                        // parse win32 input records" (issue #845).
-                        fresh.screen_mut().set_win32_input_requested(parser.screen().win32_input_requested());
-                        // Same application, same key mode (issue #860).
-                        fresh.screen_mut().set_extended_keys_mode(parser.screen().extended_keys_mode());
-                        *parser = fresh;
-                    }
-                }
+                crate::window_ops::clear_active_pane_history(app, reset_hyperlinks);
             }
         }
         "kill-session" | "kill-ses" => {
@@ -3848,8 +4163,57 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             // above; one that does not is tmux's error, read from the same
             // getopt walk so `-tD` and `D:1` are covered (#938). tmux names
             // only the session part (cmd-find.c:1258), and `A:1` is this
-            // session. `-a` is left as it was.
-            if !own_flag_set(parts[0], &parts[1..], 'a') {
+            // session.
+            //
+            // tmux's flags (cmd-kill-session.c, `aCgf:t:`): -f needs -a and
+            // no -C; -C clears the alert flags of the session's windows and
+            // ends nothing; -a ends every OTHER session, keeping the target.
+            // The last two used to end this session.
+            let filter = own_flag_value(parts[0], &parts[1..], 'f');
+            let flag_a = own_flag_set(parts[0], &parts[1..], 'a');
+            let flag_c = own_flag_set(parts[0], &parts[1..], 'C');
+            if filter.is_some() && (!flag_a || flag_c) {
+                app.status_message = Some(("-f only valid with -a".to_string(), Instant::now(), None));
+                return Ok(());
+            }
+            if flag_c {
+                for w in app.windows.iter_mut() {
+                    w.activity_flag = false;
+                    w.bell_flag = false;
+                    w.silence_flag = false;
+                }
+                return Ok(());
+            }
+            if flag_a {
+                // The kept session by its exact name, resolved here as every
+                // other target of this session (prefix, pattern, `$id`); the
+                // server's connection arm does the ending, off this loop.
+                let keep = match own_target_flag(parts[0], &parts[1..]) {
+                    None => app.session_name.clone(),
+                    Some(target) => {
+                        let spec = target.split(':').next().unwrap_or(target);
+                        match resolve_named_session(app, spec) {
+                            NamedSession::Own => app.session_name.clone(),
+                            NamedSession::Other(name) => name,
+                            NamedSession::Missing => {
+                                let shown = crate::cli::strip_exact_match_prefix(spec);
+                                app.status_message = Some((format!("can't find session: {}", shown), Instant::now(), None));
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
+                let mut line = format!("kill-session -a -t {}", crate::util::quote_arg(&format!("={}", keep)));
+                if let Some(f) = filter {
+                    line.push_str(&format!(" -f {}", crate::util::quote_arg(f)));
+                }
+                line.push('\n');
+                if let Some(port) = app.control_port {
+                    let _ = send_control_to_port(port, &line, &app.session_key);
+                }
+                return Ok(());
+            }
+            {
                 if let Some(target) = own_target_flag(parts[0], &parts[1..]) {
                     let spec = target.split(':').next().unwrap_or(target);
                     if resolve_named_session(app, spec) != NamedSession::Own {
@@ -3859,6 +4223,8 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     }
                 }
             }
+            // #798: `-g` in the shared server ends the group too; no op anywhere else.
+            crate::server::shared::note_group_kill(&app.session_name, &parts[1..]);
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, "kill-session\n", &app.session_key);
             }
@@ -4245,14 +4611,31 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                         if occupied.is_some() && !has("-k") {
                             app.status_message = Some((format!("link-window: index in use: {}", didx.unwrap_or(0)), Instant::now(), None));
                         } else {
+                            // tmux selects the new link when -k removes the
+                            // current window, -d or not (server_link_window,
+                            // server-fn.c: "Force select/redraw if current").
+                            let detach = has("-d") && occupied != Some(app.active_idx);
                             if let Some(pos) = occupied {
-                                let mut win = app.windows.remove(pos);
-                                kill_all_children(&mut win.root);
-                                app.on_window_removed(pos);
-                                if app.active_idx >= app.windows.len() && !app.windows.is_empty() {
-                                    app.active_idx = app.windows.len() - 1;
-                                }
+                                crate::copy_mode::remove_keeping_modes(app, |app| {
+                                    let mut win = app.windows.remove(pos);
+                                    kill_all_children(&mut win.root);
+                                    app.on_window_removed(pos);
+                                    // The current window slides down with the
+                                    // ones after the occupant, so -d keeps it.
+                                    if pos < app.active_idx {
+                                        app.active_idx -= 1;
+                                    }
+                                    if app.active_idx >= app.windows.len() && !app.windows.is_empty() {
+                                        app.active_idx = app.windows.len() - 1;
+                                    }
+                                });
                             }
+                            // The source slid down too when it came after the
+                            // occupant, or the window after it was linked.
+                            let src_pos = match occupied {
+                                Some(p) if p < src_pos => src_pos - 1,
+                                _ => src_pos,
+                            };
                             let src_pos = src_pos.min(app.windows.len().saturating_sub(1));
                             let src_id = app.windows[src_pos].id;
                             let src_name = app.windows[src_pos].name.clone();
@@ -4271,11 +4654,13 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                                         app.windows.insert(d, win);
                                     }
                                 }
-                                if has("-d") {
+                                if detach {
+                                    // Back to the window that had the focus, with
+                                    // its own mode: create_window parked it.
                                     if let Some(p) = prev_active_id
                                         .and_then(|id| app.windows.iter().position(|w| w.id == id))
                                     {
-                                        app.active_idx = p;
+                                        switch_with_copy_save(app, |app| { app.active_idx = p; });
                                     }
                                 } else if let Some(p) = app.windows.iter().position(|w| w.id == new_id) {
                                     if p != app.active_idx { app.last_window_idx = app.active_idx; }
@@ -4306,15 +4691,17 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                         app.status_message = Some((format!("unlink-window: {}", msg), Instant::now(), None));
                     }
                     Ok(removed_pos) if app.windows.len() > 1 => {
-                        let mut win = app.windows.remove(removed_pos);
-                        kill_all_children(&mut win.root);
-                        app.on_window_removed(removed_pos);
-                        if removed_pos < app.active_idx {
-                            app.active_idx -= 1;
-                        }
-                        if app.active_idx >= app.windows.len() {
-                            app.active_idx = app.windows.len() - 1;
-                        }
+                        crate::copy_mode::remove_keeping_modes(app, |app| {
+                            let mut win = app.windows.remove(removed_pos);
+                            kill_all_children(&mut win.root);
+                            app.on_window_removed(removed_pos);
+                            if removed_pos < app.active_idx {
+                                app.active_idx -= 1;
+                            }
+                            if app.active_idx >= app.windows.len() {
+                                app.active_idx = app.windows.len() - 1;
+                            }
+                        });
                         fire_hooks(app, "window-unlinked");
                     }
                     Ok(_) => {}
@@ -4446,6 +4833,8 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             // Already running
         }
         "new-session" | "new" => {
+            // #798: `new-session -t` inside the shared server; false anywhere else.
+            if crate::server::shared::new_grouped_session_inside(app, &parts) { return Ok(()); }
             // Issue #200: create a new session from inside a running session.
             // Parse flags: -s name, -d (detached), -n windowname, -c startdir, -e env
             let mut session_name: Option<String> = None;
@@ -4484,6 +4873,17 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     }
                     i += 1;
                 }
+            }
+            if crate::server::shared::queue_loop_start(
+                session_name.as_deref(),
+                window_name.as_deref(),
+                start_dir.as_deref(),
+                initial_command.as_deref(),
+                &env_vars,
+                (app.client_area.width, app.client_area.height),
+                app.session_id,
+            ) {
+                return Ok(());
             }
 
             // Generate session name if not provided
@@ -4958,6 +5358,10 @@ mod tests_pane_content_box_drawing;
 mod tests_copy_line_numbers_render;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_copy_cursor_past_end_render.rs"]
+mod tests_copy_cursor_past_end_render;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_floating_render.rs"]
 mod tests_floating_render;
 
@@ -5042,8 +5446,24 @@ mod tests_refresh_client_l_server_route;
 mod tests_hook_kill_session_target;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_hook_rename_session_target.rs"]
+mod tests_hook_rename_session_target;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_missing_session_targets.rs"]
+mod tests_missing_session_targets;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_missing_session_targets_relay.rs"]
+mod tests_missing_session_targets_relay;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue938_arg_parsing.rs"]
 mod tests_issue938_arg_parsing;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1005_attached_target.rs"]
+mod tests_issue1005_attached_target;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue964_kill_pane_all.rs"]
@@ -5052,3 +5472,19 @@ mod tests_issue964_kill_pane_all;
 #[cfg(test)]
 #[path = "../tests-rs/test_send_keys_local_routing.rs"]
 mod tests_send_keys_local_routing;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1040_special_pane_targets.rs"]
+mod tests_issue1040_special_pane_targets;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_run_shell_store_fallback.rs"]
+mod tests_run_shell_store_fallback;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_clipboard_paste_hold.rs"]
+mod tests_clipboard_paste_hold;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1080_bind_key_attached_table.rs"]
+mod tests_issue1080_bind_key_attached_table;

@@ -64,7 +64,22 @@ Write-Host "  binary: $PSMUX" -ForegroundColor DarkGray
 
 # ---- isolated data root + fixture dirs --------------------------------------
 $TAG = [guid]::NewGuid().ToString('N').Substring(0, 8)
-$ROOT = Join-Path $env:TEMP "psmux-i630-$TAG"
+# A long Windows user name gives an 8.3 %TEMP% (C:\Users\PSMUXT~1\...), while a
+# pane reports its directory in the long form. Derive every path from the long
+# form of %TEMP% so the comparisons below compare the same spelling.
+if (-not ('LongPath402' -as [type])) {
+    Add-Type -Namespace '' -Name LongPath402 -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint GetLongPathName(string s, System.Text.StringBuilder l, uint n);
+'@
+}
+function Get-LongPath([string]$p) {
+    $sb = New-Object System.Text.StringBuilder 1024
+    if ([LongPath402]::GetLongPathName($p, $sb, 1024) -gt 0) { return $sb.ToString() }
+    return $p
+}
+$tempLong = Get-LongPath $env:TEMP
+$ROOT = Join-Path $tempLong "psmux-i630-$TAG"
 $NEUTRAL = Join-Path $ROOT "neutral"     # the session lives here
 $X = Join-Path $ROOT "X"                 # the directory under test
 New-Item -ItemType Directory -Force -Path $ROOT, $NEUTRAL, $X | Out-Null
@@ -238,7 +253,12 @@ foreach ($mode in @('warm', 'cold')) {
             Write-Fail "$mode : X still pinned with two panes that started there. $($r.err)"
         }
     } else {
-        Write-Fail "$mode : could not move both split shells out of X"
+        $why = foreach ($t in "${s}:0.1", "${s}:0.2") {
+            $pp = ((P display-message -p -t $t '#{pane_pid}') -join '').Trim()
+            $kids = if ($pp -match '^\d+$') { (Get-CimInstance Win32_Process -Filter "ParentProcessId=$pp" | ForEach-Object { "$($_.ProcessId):$($_.Name)" }) -join ' ' }
+            "$t pid=$pp kids=[$kids] path='$(Get-PanePath $t)' screen='$(((P capture-pane -p -t $t) -join ' / ').Trim())'"
+        }
+        Write-Fail "$mode : could not move both split shells out of X ($($why -join ' ;; '))"
     }
     Kill-Sess $s
 }

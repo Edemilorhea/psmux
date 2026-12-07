@@ -93,6 +93,10 @@ pub enum ChoiceKind {
     StatusJustify,
     /// tmux `options_table_status_position_list` (options-table.c:53-55 at 3.8).
     StatusPosition,
+    /// tmux `options_table_get_clipboard_list` (options-table.c:87 at 3.8).
+    GetClipboard,
+    /// tmux `options_table_clock_mode_style_list` (options-table.c:38-40 at 3.8).
+    ClockModeStyle,
 }
 
 /// The values tmux's CHOICE option `status-justify` takes.
@@ -133,13 +137,21 @@ impl ChoiceKind {
             // options_find_choice (options.c:1239-1255 at 3.8) compares with
             // strcmp, so the value must be one of the list as it is. The value
             // is stored as given and the client matches it the same way.
-            Self::StatusJustify | Self::StatusPosition => {
-                let choices = if self == Self::StatusJustify {
-                    STATUS_JUSTIFY_CHOICES
-                } else {
-                    STATUS_POSITION_CHOICES
+            Self::StatusJustify | Self::StatusPosition | Self::ClockModeStyle => {
+                let choices = match self {
+                    Self::StatusJustify => STATUS_JUSTIFY_CHOICES,
+                    Self::StatusPosition => STATUS_POSITION_CHOICES,
+                    _ => crate::clock_style::CHOICES,
                 };
                 if choices.contains(&value) {
+                    Ok(())
+                } else {
+                    Err(format!("unknown value: {}", value))
+                }
+            }
+            // options_find_choice compares with strcmp, as for status-justify.
+            Self::GetClipboard => {
+                if crate::clipboard_read::GET_CLIPBOARD_CHOICES.contains(&value) {
                     Ok(())
                 } else {
                     Err(format!("unknown value: {}", value))
@@ -179,7 +191,7 @@ impl ChoiceKind {
         match self {
             Self::Priority | Self::Unvalidated | Self::CopyModeLineNumbers
             | Self::ExtendedKeys | Self::ExtendedKeysFormat | Self::RemainOnExit | Self::Sixel
-            | Self::StatusJustify | Self::StatusPosition => true,
+            | Self::StatusJustify | Self::StatusPosition | Self::GetClipboard | Self::ClockModeStyle => true,
             Self::PaneBorderIndicators => false,
         }
     }
@@ -188,7 +200,7 @@ impl ChoiceKind {
         match self {
             Self::Priority | Self::Unvalidated | Self::CopyModeLineNumbers
             | Self::ExtendedKeys | Self::ExtendedKeysFormat | Self::RemainOnExit | Self::Sixel
-            | Self::StatusJustify | Self::StatusPosition => true,
+            | Self::StatusJustify | Self::StatusPosition | Self::GetClipboard | Self::ClockModeStyle => true,
             Self::PaneBorderIndicators => false,
         }
     }
@@ -206,6 +218,10 @@ pub enum OptionType {
     /// with `bad colour` when it is none (options.c:1332-1336 at 3.8). See
     /// [`crate::style::option_colour_name`] for the names taken.
     Colour,
+    /// A tmux OPTIONS_TABLE_STRING with OPTIONS_TABLE_IS_COLOUR
+    /// (cursor-colour): empty or a colour, refused with `invalid colour`
+    /// (options.c:1205-1208 at 3.8), kept as written.
+    ColourString,
 }
 
 impl OptionType {
@@ -219,6 +235,7 @@ impl OptionType {
             Self::Colour => crate::style::option_colour_name(value)
                 .map(|_| ())
                 .ok_or_else(|| format!("bad colour: {}", value)),
+            Self::ColourString => crate::cursor_colour::validate(value),
             Self::String | Self::Boolean => Ok(()),
         }
     }
@@ -228,14 +245,14 @@ impl OptionType {
     const fn allows_append(self) -> bool {
         match self {
             Self::Choice(kind) => kind.allows_append(),
-            Self::String | Self::Boolean | Self::Number(_) | Self::Key | Self::Colour => true,
+            Self::String | Self::Boolean | Self::Number(_) | Self::Key | Self::Colour | Self::ColourString => true,
         }
     }
 
     const fn allows_local_window_override(self) -> bool {
         match self {
             Self::Choice(kind) => kind.allows_local_window_override(),
-            Self::String | Self::Boolean | Self::Number(_) | Self::Key | Self::Colour => true,
+            Self::String | Self::Boolean | Self::Number(_) | Self::Key | Self::Colour | Self::ColourString => true,
         }
     }
 }
@@ -285,7 +302,7 @@ impl ValidationOnlyOptionDef {
     }
 }
 
-use ChoiceKind::{Priority, StatusJustify, StatusPosition, Unvalidated};
+use ChoiceKind::{GetClipboard, Priority, StatusJustify, StatusPosition, Unvalidated};
 use NumberKind::{I64, Index, InputBufferSize, RepeatTime, StatusLength, U64, Usize};
 use OptionScope::{Pane, Server, Session, Window};
 use OptionType::{Boolean, Choice, Number};
@@ -301,15 +318,27 @@ pub static OPTION_CATALOG: &[OptionDef] = &[
     OptionDef { name: "history-limit", scope: Server, option_type: Number(Usize), default: "2000", description: "Maximum scrollback lines per pane" },
     OptionDef { name: "alternate-screen", scope: Server, option_type: Boolean, default: "on", description: "Honour DEC 47/1049 alt-screen mode (off = TUI output goes to scrollback, #88)" },
     OptionDef { name: "set-clipboard", scope: Server, option_type: UNVALIDATED_CHOICE, default: "external", description: "OSC 52 clipboard integration" },
+    OptionDef { name: "get-clipboard", scope: Server, option_type: Choice(GetClipboard), default: "buffer", description: "What a pane's OSC 52 clipboard query is answered with (off/buffer/request/both)" },
     OptionDef { name: "default-shell", scope: Server, option_type: OptionType::String, default: "", description: "Default shell for new panes" },
     OptionDef { name: "default-terminal", scope: Server, option_type: OptionType::String, default: "xterm-256color", description: "TERM value for new panes" },
     OptionDef { name: "copy-command", scope: Server, option_type: OptionType::String, default: "", description: "External copy command (pipe selection)" },
     OptionDef { name: "codepoint-widths", scope: Server, option_type: OptionType::String, default: "", description: "Array of override widths for Unicode codepoints, e.g. U+2500-U+257F=2 (comma separated, or one element with codepoint-widths[N]; widths 0, 1 or 2)" },
-    OptionDef { name: "terminal-overrides", scope: Server, option_type: OptionType::String, default: "linux*:AX@", description: "Array of pattern:cap overrides matched against the client TERM; smcup@/rmcup@ keep the attached client off the host's alternate screen (#700)" },
+    // The default array (option_array::ARRAY_OPTIONS, tmux 3.8's
+    // options-table.c:553-563) as `#{terminal-features}` reads it, the
+    // elements joined with a space.
+    OptionDef { name: "terminal-features", scope: Server, option_type: OptionType::String, default: "xterm*:clipboard:ccolour:cstyle:focus:title screen*:title rxvt*:ignorefkeys *:progressbar", description: "Array of pattern:feature entries, kept as tmux keeps them (comma separated, or one element with terminal-features[N]); progressbar decides whether a client writes the progress indicator, and psmux takes a client's other features from the client at attach" },
+    OptionDef { name: "terminal-overrides", scope: Server, option_type: OptionType::String, default: "linux*:AX@", description: "Array of pattern:cap overrides matched against the client TERM; smcup@/rmcup@ keep the attached client off the host's alternate screen (#700), and Spb sets or with Spb@ removes what it writes for the progress indicator" },
     // The default array (option_array::ARRAY_OPTIONS) as `#{command-alias}`
     // reads it, the elements joined with a space.
     OptionDef { name: "command-alias", scope: Server, option_type: OptionType::String, default: "split-pane=split-window splitp=split-window server-info=show-messages -JT info=show-messages -JT choose-window=choose-tree -w choose-session=choose-tree -s", description: "Array of command aliases, each name=command; set one element with command-alias[N]" },
+    // An array (option_array::ARRAY_OPTIONS, tmux 3.8's options-table.c:734-743),
+    // empty by default: element N is the byte sequence of the key UserN.
+    OptionDef { name: "user-keys", scope: Server, option_type: OptionType::String, default: "", description: "Array of key sequences the outer terminal sends: user-keys[N] makes its sequence the key UserN for bind-key (comma separated, or one element with user-keys[N]); matched on the VT and pipe input routes only" },
     OptionDef { name: "exit-empty", scope: Server, option_type: Boolean, default: "on", description: "Exit server when no sessions remain" },
+    // psmux extension (no tmux equivalent): the console host of the panes.
+    // Read when the server starts and when a standby is claimed (see
+    // crate::conpty_host); `inbox` leaves everything as it always was.
+    OptionDef { name: "conpty-host", scope: Server, option_type: OptionType::String, default: "inbox", description: "Console host for panes: inbox (the system conhost), auto (an installed Microsoft signed OpenConsole 1.22+ pair, e.g. VS Code's) or the absolute path of a directory holding conpty.dll and OpenConsole.exe; read at server start, refused pairs fall back to inbox (see #{conpty_host_reason})" },
     OptionDef { name: "priority", scope: Server, option_type: Choice(Priority), default: "above-normal", description: "Scheduling class for psmux's own server and client processes (normal/above-normal/high). Pane children are never raised" },
     // tmux options-table.c:402 and :411, server scope, defaults `off` and
     // `xterm`. psmux stores and reports them so a program probing
@@ -382,7 +411,10 @@ pub static OPTION_CATALOG: &[OptionDef] = &[
     OptionDef { name: "sixel", scope: Session, option_type: Choice(ChoiceKind::Sixel), default: "auto", description: "When to draw the sixel images panes write (off/on/auto): auto draws only when the terminal's DA1 reply lists sixel, as tmux does; on always draws (issue #431)" },
     OptionDef { name: "allow-rename", scope: Session, option_type: Boolean, default: "on", description: "Allow programs to rename windows" },
     OptionDef { name: "allow-set-title", scope: Session, option_type: Boolean, default: "off", description: "Allow programs to set pane title via escape sequences" },
-    OptionDef { name: "update-environment", scope: Session, option_type: OptionType::String, default: "DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK SSH_AGENT_PID SSH_CONNECTION WINDOWID XAUTHORITY", description: "Environment variables to update on attach" },
+    // The default array (option_array::ARRAY_OPTIONS, tmux 3.8's
+    // options-table.c:1210-1220) as `#{update-environment}` reads it, the
+    // elements joined with a space.
+    OptionDef { name: "update-environment", scope: Session, option_type: OptionType::String, default: "DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK SSH_AGENT_PID SSH_CONNECTION WAYLAND_DISPLAY WINDOWID XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE", description: "Array of variable name patterns copied from the client into the session environment on attach and at new-session; set one element with update-environment[N]" },
     OptionDef { name: "synchronize-panes", scope: Session, option_type: Boolean, default: "off", description: "Send input to all panes simultaneously" },
     // `set-option -u` restores catalog defaults, so every resettable option lives here.
     OptionDef { name: "choose-tree-preview", scope: Session, option_type: Boolean, default: "off", description: "Show a live pane preview in choose-tree" },
@@ -401,6 +433,15 @@ pub static OPTION_CATALOG: &[OptionDef] = &[
     // tmux options-table.c:1699-1721, window and pane scope.
     OptionDef { name: "remain-on-exit", scope: Window, option_type: Choice(ChoiceKind::RemainOnExit), default: "off", description: "Whether a pane stays after its program exits: off, on, failed (only for a nonzero status), key (until a key is typed in it) or failed-key (a failed exit, until a key is typed in it)" },
     OptionDef { name: "remain-on-exit-format", scope: Window, option_type: OptionType::String, default: REMAIN_ON_EXIT_FORMAT_DEFAULT, description: "Text written on the bottom line of a pane remain-on-exit kept" },
+    // tmux options-table.c:1723, window and pane scope.
+    OptionDef { name: "scroll-on-clear", scope: Window, option_type: Boolean, default: "on", description: "Whether clearing the whole screen sends what it showed to history first" },
+    // tmux options-table.c:354, window and pane scope, a string that has to
+    // be a colour (OPTIONS_TABLE_IS_COLOUR).
+    OptionDef { name: "cursor-colour", scope: Window, option_type: OptionType::ColourString, default: "", description: "Colour of the cursor, under the one a program sets with OSC 12; empty for the terminal's own" },
+    // tmux options-table.c:1330, window scope, default `24`. psmux keeps the
+    // format its clock always had, `24-with-seconds`. Stored as text in
+    // user_options and window_options; crate::clock_style reads it.
+    OptionDef { name: "clock-mode-style", scope: Window, option_type: Choice(ChoiceKind::ClockModeStyle), default: crate::clock_style::DEFAULT_NAME, description: "Time format of the clock in clock mode (12/24/12-with-seconds/24-with-seconds)" },
     OptionDef { name: "aggressive-resize", scope: Window, option_type: Boolean, default: "off", description: "Resize window to smallest attached client" },
     // tmux types both of these OPTIONS_TABLE_STRING (options-table.c:1474) and
     // documents a percentage form ("10%"), so they cannot be validated as a
@@ -539,7 +580,7 @@ pub static TMUX_OPTION_NAMES: &[&str] = &[
 
 /// psmux names that are neither in the catalog nor in tmux's table but that a
 /// setter or the config parser handles: `dim-predictions` (an alias of
-/// `prediction-dimming`), `env-shim` (config file) and `session-group`.
+/// `prediction-dimming`), `env-shim` and `session-group`.
 pub static PSMUX_EXTRA_OPTION_NAMES: &[&str] = &["dim-predictions", "env-shim", "session-group"];
 
 /// True for a name `set-option` and `show-options` accept: a `@user` option,
@@ -547,30 +588,85 @@ pub static PSMUX_EXTRA_OPTION_NAMES: &[&str] = &["dim-predictions", "env-shim", 
 /// (`status-format[1]`, `command-alias[0]`) is judged by its base name.
 /// Everything else is what tmux calls an invalid option (issue #846).
 pub fn is_valid_option_name(name: &str) -> bool {
-    if name.starts_with('@') {
+    // A subscript tmux's options_parse refuses (an empty `[]`, text after the
+    // `]`, no `]`, a number too large) is no option at all, on every option,
+    // `@` ones included (options.c:759-784 at tag 3.8), so `set -u`, `show`
+    // and `set` all refuse `status-left[]` as they refuse
+    // `terminal-overrides[]`.
+    let Ok((base, _)) = crate::option_array::parse_name(name) else {
+        return false;
+    };
+    if base.starts_with('@') {
         return true;
     }
-    let base = match name.find('[') {
-        Some(at) if name.ends_with(']') => &name[..at],
-        Some(_) => return false,
-        None => name,
-    };
     if base.is_empty() {
-        return false;
-    }
-    // An array on crate::option_array whose index is no index
-    // (`terminal-overrides[x]`) is no option at all (options.c
-    // `options_parse`), so `set -u`, `show` and `set` all refuse it as tmux
-    // does, not only a set with a value.
-    if base.len() != name.len()
-        && crate::option_array::spec(base).is_some()
-        && crate::option_array::parse_name(name).is_err()
-    {
         return false;
     }
     is_known_option(base)
         || TMUX_OPTION_NAMES.contains(&base)
         || PSMUX_EXTRA_OPTION_NAMES.contains(&base)
+}
+
+/// The hooks tmux 3.8 runs on an event, each an array option like every hook
+/// (`OPTIONS_TABLE_IS_ARRAY|OPTIONS_TABLE_IS_HOOK`, options-table.c:246-273
+/// and the hook entries at :1927-2072 at tag 3.8). The `after-` hooks are
+/// the rest of that table.
+static TMUX_EVENT_HOOK_NAMES: &[&str] = &[
+    "alert-activity", "alert-bell", "alert-silence", "client-active",
+    "client-attached", "client-closed", "client-created", "client-dark-theme",
+    "client-detached", "client-focus-in", "client-focus-out",
+    "client-light-theme", "client-resized", "client-session-changed",
+    "command-error", "marked-pane-changed", "pane-activity", "pane-bell",
+    "pane-command-finished", "pane-command-started", "pane-created",
+    "pane-died", "pane-exited", "pane-focus-in", "pane-focus-out",
+    "pane-mode-changed", "pane-mode-entered", "pane-mode-exited", "pane-moved",
+    "pane-prompt-closed", "pane-prompt-opened", "pane-resized",
+    "pane-set-clipboard", "pane-shell-prompt", "pane-title-changed",
+    "session-added-to-group", "session-closed", "session-created",
+    "session-removed-from-group", "session-renamed", "session-window-changed",
+    "window-closed", "window-created", "window-layout-changed",
+    "window-linked", "window-pane-changed", "window-renamed", "window-resized",
+    "window-unlinked", "window-unzoomed", "window-zoomed",
+];
+
+/// True when tmux keeps `base` as an array: one of the array options
+/// (crate::option_array, under either spelling of pane-colours) or a hook
+/// (the event hooks, and the `after-` hooks and psmux's `before-` ones).
+fn is_array_option(base: &str) -> bool {
+    crate::option_array::is_array_name(base).is_some()
+        || TMUX_EVENT_HOOK_NAMES.contains(&base)
+        || base.starts_with("after-")
+        || base.starts_with("before-")
+}
+
+/// What `set-option` says to an element of an option that is no array:
+/// tmux refuses `status-left[x]`, `escape-time[0]` and `@user[0]` with
+/// "not an array: NAME" (cmd-set-option.c:295-298 at tag 3.8, `array_key !=
+/// NULL && (*name == '@' || !options_is_array(parent))`), with every flag,
+/// `-q` and `-u` included, and sets nothing. `None` for a name with no
+/// element, or an element of an array. Only `set-option` refuses it:
+/// `show-options` and a format read the option itself, as tmux does.
+pub fn not_an_array_error(name: &str) -> Option<String> {
+    let Ok((base, Some(_))) = crate::option_array::parse_name(name) else {
+        return None;
+    };
+    if !base.starts_with('@') && is_array_option(base) {
+        return None;
+    }
+    Some(format!("not an array: {}", name))
+}
+
+/// The option `show-options` and a format read for `name`. An element of an
+/// option that is no array reads the option itself, as options_to_string
+/// ignores the key of an option that is no array (options.c:720-756 at tag
+/// 3.8): `show -g 'status-left[0]'` prints status-left's value under the
+/// name as typed, and `#{status-left[0]}` is status-left. Any other name is
+/// read as it is.
+pub fn read_name(name: &str) -> &str {
+    match crate::option_array::parse_name(name) {
+        Ok((base, Some(_))) if not_an_array_error(name).is_some() => base,
+        _ => name,
+    }
 }
 
 /// Ordered names emitted by `show-options -w`, not every Window-scoped catalog entry.
@@ -582,6 +678,10 @@ pub static WINDOW_OPTION_NAMES: &[&str] = &[
     // A window option in tmux (options-table.c:1694): `set -w -t <window>`
     // keeps it on that window, and `show -w` lists it there.
     "remain-on-exit-format",
+    "scroll-on-clear",
+    "cursor-colour",
+    // A window option in tmux (options-table.c:1330).
+    "clock-mode-style",
     "window-status-format",
     "window-status-current-format",
     "window-status-separator",
@@ -611,6 +711,10 @@ pub fn validate_option_value(name: &str, value: &str) -> Result<(), String> {
     // was never seen and the command looked as if it had worked.
     if crate::option_array::is_array_name(name).is_some() {
         crate::option_array::parse_name(name)?;
+    }
+    // Every element of pane-colours is a colour (#980, options.c:1332-1336).
+    if crate::pane_colours::is_name(name) {
+        return crate::pane_colours::validate(name, value);
     }
     if let Some(definition) = option_definition(name) {
         return definition.validate_value(value);
@@ -704,3 +808,7 @@ mod tests_option_default_parity;
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue846_option_probe.rs"]
 mod tests_issue846_option_probe;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_not_an_array.rs"]
+mod tests_not_an_array;

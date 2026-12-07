@@ -105,11 +105,19 @@ if ($r1.Bytes -gt 0 -and -not $r1.HasEnable) { Write-Pass "no mouse-enable bypas
 else { Write-Fail "build 20348 default: bytes=$($r1.Bytes) enableBlock=$($r1.HasEnable)" }
 $r2 = Measure-MouseEnable -Tag "forced" -FakeBuild "20348" -ForceMouse "1" -TermProgram "WezTerm"
 Write-Info "$($r2.Tag): bytes=$($r2.Bytes) enableBlock=$($r2.HasEnable)"
+# The client's bytes are read back through an inbox pseudo console, and the
+# one of Windows 10 (19045) passes no mouse-enable on at all (it has no ConPTY
+# mouse, #457), so where one is expected it cannot be seen there. These checks
+# fake the build psmux sees anyway (20348, 26200) and pass on Windows 11: what
+# differs on Windows 10 is the host reading the bytes back.
+$NoMouseOut = [Environment]::OSVersion.Version.Build -lt 22000
 if ($r2.HasEnable) { Write-Pass "PSMUX_FORCE_MOUSE=1 restores the mouse-enable on build 20348" }
+elseif ($NoMouseOut) { Write-Host "  [SKIP] Windows 10 inbox pseudo console passes no mouse-enable on, its presence cannot be read there" -ForegroundColor Yellow }
 else { Write-Fail "PSMUX_FORCE_MOUSE=1 did not restore the mouse-enable" }
 $r3 = Measure-MouseEnable -Tag "modern" -FakeBuild "26200" -TermProgram "WezTerm"
 Write-Info "$($r3.Tag): bytes=$($r3.Bytes) enableBlock=$($r3.HasEnable)"
 if ($r3.HasEnable) { Write-Pass "a modern build still emits the mouse-enable with no override" }
+elseif ($NoMouseOut) { Write-Host "  [SKIP] Windows 10 inbox pseudo console passes no mouse-enable on, its presence cannot be read there" -ForegroundColor Yellow }
 else { Write-Fail "REGRESSION: a modern build stopped emitting the mouse-enable" }
 $r4 = Measure-MouseEnable -Tag "pinnedoff" -FakeBuild "26200" -ForceMouse "0" -TermProgram "WezTerm"
 Write-Info "$($r4.Tag): bytes=$($r4.Bytes) enableBlock=$($r4.HasEnable)"
@@ -122,8 +130,8 @@ $s2 = Measure-MouseEnable -Tag "sshforced" -FakeBuild "20348" -ForceMouse "1" -S
 $s3 = Measure-MouseEnable -Tag "sshmodern" -FakeBuild "26200" -Ssh
 Write-Info "ssh 20348=$($s1.HasEnable) ssh 20348 forced=$($s2.HasEnable) ssh 26200=$($s3.HasEnable)"
 if ($s1.Bytes -gt 0 -and -not $s1.HasEnable) { Write-Pass "SSH on 20348: gated by default" } else { Write-Fail "SSH on 20348 default: bytes=$($s1.Bytes) enableBlock=$($s1.HasEnable)" }
-if ($s2.HasEnable) { Write-Pass "SSH on 20348 with PSMUX_FORCE_MOUSE=1: mouse-enable emitted" } else { Write-Fail "SSH on 20348 forced: no mouse-enable" }
-if ($s3.HasEnable) { Write-Pass "SSH on a modern build: mouse-enable emitted" } else { Write-Fail "SSH on 26200: no mouse-enable" }
+if ($s2.HasEnable) { Write-Pass "SSH on 20348 with PSMUX_FORCE_MOUSE=1: mouse-enable emitted" } elseif ($NoMouseOut) { Write-Host "  [SKIP] Windows 10 inbox pseudo console passes no mouse-enable on, its presence cannot be read there" -ForegroundColor Yellow } else { Write-Fail "SSH on 20348 forced: no mouse-enable" }
+if ($s3.HasEnable) { Write-Pass "SSH on a modern build: mouse-enable emitted" } elseif ($NoMouseOut) { Write-Host "  [SKIP] Windows 10 inbox pseudo console passes no mouse-enable on, its presence cannot be read there" -ForegroundColor Yellow } else { Write-Fail "SSH on 26200: no mouse-enable" }
 
 Write-Host "`n[Part 3] a real wheel in a real WezTerm window, build faked to 20348" -ForegroundColor Yellow
 $wez = "C:\Program Files\WezTerm\wezterm-gui.exe"
@@ -142,11 +150,26 @@ set PSMUX_NO_WARM=1
 set PSMUX_FAKE_WIN_BUILD=20348
 "$PSMUX" -L $NS -f NUL new-session -s wz
 "@ | Set-Content -Path $launch -Encoding ASCII
-    $w = Start-Process -FilePath $wez -ArgumentList '-n','--config','initial_cols=120','--config','initial_rows=30','start','--always-new-process','--','cmd.exe','/c',$launch -PassThru
+    # As in test_issue508 Part E (ab2c5f6f): -n also drops wezterm.lua's
+    # front_end, and where OpenGL is too old for the default one (a Hyper-V
+    # guest: "The OpenGL implementation is too old to work with glium")
+    # wezterm-gui exits 0 without a window. PSMUX_TEST_WEZTERM_FRONT_END
+    # (WebGpu there) picks one without reading wezterm.lua.
+    $wezArgs = @('-n')
+    if ($env:PSMUX_TEST_WEZTERM_FRONT_END) { $wezArgs += @('--config', "front_end='$($env:PSMUX_TEST_WEZTERM_FRONT_END)'") }
+    $wezArgs += @('--config','initial_cols=120','--config','initial_rows=30','start','--always-new-process','--','cmd.exe','/c',$launch)
+    $w = Start-Process -FilePath $wez -ArgumentList $wezArgs -PassThru
     $script:Started += $w.Id
     for ($i = 0; $i -lt 60; $i++) { P has-session -t wz | Out-Null; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Milliseconds 500 }
+    $up = $LASTEXITCODE -eq 0
     Start-Sleep -Seconds 4
-    if ($LASTEXITCODE -ne 0) {
+    # The same skip as test_issue508 Part E: wezterm-gui opened no window (its
+    # log says why), so no wheel can be rolled at it. It exits at once then,
+    # sometimes before it started psmux.
+    $noWindow = "WezTerm wheel: wezterm-gui opened no window, no wheel was rolled (set PSMUX_TEST_WEZTERM_FRONT_END, e.g. WebGpu)"
+    if (-not $up -and $w.HasExited) {
+        Write-Skip $noWindow
+    } elseif (-not $up) {
         Write-Fail "psmux did not come up inside WezTerm"
     } else {
         P set -g mouse on | Out-Null
@@ -159,7 +182,9 @@ set PSMUX_FAKE_WIN_BUILD=20348
         $after = ((P display-message -p -t wz '#{pane_in_mode}') -join '').Trim()
         $pos = ((P display-message -p -t wz '#{scroll_position}') -join '').Trim()
         Write-Info "pane_in_mode $before -> $after, scroll_position=$pos"
-        if ($before -ne '1' -and $after -eq '1' -and [int]("0$pos" -replace '\D','') -gt 0) {
+        if ("$o" -match 'NOWINDOW') {
+            Write-Skip $noWindow
+        } elseif ($before -ne '1' -and $after -eq '1' -and [int]("0$pos" -replace '\D','') -gt 0) {
             Write-Pass "a real WezTerm wheel scrolls psmux with the build faked to 20348"
         } else {
             Write-Fail "WezTerm wheel on faked 20348: in_mode $before -> $after, scroll_position=$pos"

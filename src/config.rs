@@ -492,9 +492,14 @@ fn join_continuations(content: &str, first_line: usize) -> Vec<(usize, String)> 
     for (idx, line) in content.lines().enumerate() {
         let lineno = idx + first_line;
         let trimmed = line.trim_end();
-        if trimmed.ends_with('\\') {
+        // Only an UNESCAPED backslash at the end continues the line. `\\` is
+        // an escaped backslash in tmux's lexer, so `set -g prefix C-\\` is a
+        // whole line (issue #1118); it used to swallow the next line and both
+        // backslashes.
+        let trailing = trimmed.len() - trimmed.trim_end_matches('\\').len();
+        if trailing % 2 == 1 {
             if continuation.is_empty() { cont_start = lineno; }
-            continuation.push_str(trimmed.trim_end_matches('\\'));
+            continuation.push_str(&trimmed[..trimmed.len() - 1]);
             continuation.push(' ');
         } else {
             if !continuation.is_empty() {
@@ -1440,8 +1445,11 @@ pub fn parse_config_line(app: &mut AppState, line: &str) {
     let l = strip_inline_comment(l).trim_end();
     if l.is_empty() { return; }
 
-    let l = if l.ends_with('\\') {
-        l.trim_end_matches('\\').trim()
+    // A dangling continuation backslash. `\\` is an escaped backslash, not
+    // one, and keeps both: `set -g prefix C-\\` (issue #1118).
+    let trailing = l.len() - l.trim_end_matches('\\').len();
+    let l = if trailing % 2 == 1 {
+        l[..l.len() - 1].trim()
     } else {
         l
     };
@@ -1488,6 +1496,10 @@ pub fn parse_config_line(app: &mut AppState, line: &str) {
         return;
     }
 
+    // Shared server only (#798): a sourced file's server wide writes reach
+    // every session. Returns at once in any other server.
+    crate::server::shared::note_config_line(l);
+
     if l.starts_with("set-option ") || l.starts_with("set ") {
         parse_set_option(app, l, false);
     }
@@ -1524,6 +1536,17 @@ pub fn parse_config_line(app: &mut AppState, line: &str) {
             if parts[i].contains('u') { unset = true; }
             if parts[i].contains('a') { append = true; }
             i += 1;
+        }
+        // set-hook is set-option in tmux: an element of an option that is no
+        // array is "not an array: NAME" and sets nothing (cmd-set-option.c
+        // :295-298).
+        if let Some(error) = parts
+            .get(i)
+            .map(|name| name.trim_matches(|c| c == '\'' || c == '"'))
+            .and_then(crate::server::option_catalog::not_an_array_error)
+        {
+            warn_config(app, error);
+            return;
         }
         if unset {
             // set-hook -gu <hook-name>  →  remove the hook
@@ -1692,6 +1715,50 @@ fn tokens_with_offsets(line: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// A `set-option` line that sets `user-keys` (one element or the whole
+/// array), with the value read with tmux's escapes and written back quoted
+/// for psmux's own lexer, so `parse_command_line` hands the setter the bytes
+/// tmux's parser would (cmd-parse.y:1701-1705 and :1478 at tag 3.8, where
+/// `\e` is ESC). None for any other line, which then stays as it was.
+///
+/// The config file reads such a value in [`parse_set_option`]. The command
+/// prompt and a key binding reach the server as text on the client's
+/// connection, and a hook line that names another session reaches that
+/// session as text too, where the value was read with psmux's lexer, which
+/// keeps `\e` as two characters for the sake of Windows paths (#1014). A
+/// line typed on the shell's command line does not come through here: tmux
+/// takes those arguments as they are.
+pub(crate) fn user_keys_line_tmux_read(line: &str) -> Option<String> {
+    let toks = tokens_with_offsets(line);
+    if !matches!(toks.first()?.1.as_str(), "set-option" | "set") {
+        return None;
+    }
+    // The flags as parse_set_option reads them: a word with `t` takes the
+    // target after it.
+    let mut i = 1;
+    while i < toks.len() {
+        let p = toks[i].1.as_str();
+        if !p.starts_with('-') || p.len() < 2 {
+            break;
+        }
+        i += 1;
+        if p == "--" {
+            break;
+        }
+        if p.contains('t') {
+            i += 1;
+        }
+    }
+    let name = strip_wrapping_quotes(&toks.get(i)?.1);
+    if !crate::option_array::is_array_name(name).is_some_and(|spec| spec.name == crate::user_keys::OPTION) {
+        return None;
+    }
+    let (off, raw) = toks.get(i + 1)?;
+    let value = crate::commands::tmux_escaped_word(&line[*off..]);
+    let end = off + raw.len();
+    Some(format!("{}{}{}", &line[..*off], crate::util::quote_arg_for_handler(&value), &line[end..]))
+}
+
 /// Resolve a `set-option` value from the remainder of a config line.
 ///
 /// A value wrapped in matching quotes that close at end of line is taken
@@ -1805,6 +1872,26 @@ fn parse_set_option(app: &mut AppState, line: &str, window_command: bool) {
     let key = strip_wrapping_quotes(&toks[i].1).to_string();
     let key = key.as_str();
     let raw_value = match toks.get(i + 1) {
+        // A user-keys element is the byte sequence a terminal sends, written
+        // with tmux's escapes (`set -s user-keys[0] "\e[5;30012~"`, tmux.1).
+        // It is read here, from the line as written, the way tmux's lexer
+        // reads it: escapes unquoted and in double quotes, none in single
+        // quotes, each once. The command line's arguments are not read
+        // again, as tmux takes them as they are.
+        Some((off, _)) if crate::option_array::is_array_name(key)
+            .is_some_and(|spec| spec.name == crate::user_keys::OPTION) =>
+        {
+            crate::commands::tmux_escaped_word(&line[*off..])
+        }
+        // A key option's bare value reads its escapes as tmux reads them, so
+        // `set -g prefix C-\\` is C-\ (issue #1118). A quoted value was read
+        // by extract_option_value already. Other bare values stay as written
+        // here, as they always have (a Windows path is full of backslashes).
+        Some((off, _)) if matches!(key, "prefix" | "prefix2")
+            && !line[*off..].starts_with(['"', '\'']) =>
+        {
+            unescape_key_backslashes(&extract_option_value(&line[*off..]))
+        }
         Some((off, _)) => extract_option_value(&line[*off..]),
         None => String::new(),
     };
@@ -1829,6 +1916,13 @@ fn parse_set_option(app: &mut AppState, line: &str, window_command: bool) {
             window_scope && !is_global,
         )
     {
+        warn_config(app, error);
+        return;
+    }
+    // An element of an option that is no array (`status-left[x]`): "not an
+    // array: NAME" with every flag, -q included (cmd-set-option.c:295-298 at
+    // tag 3.8). It used to be kept as text under that name.
+    if let Some(error) = crate::server::option_catalog::not_an_array_error(key) {
         warn_config(app, error);
         return;
     }
@@ -2346,8 +2440,9 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
             app.allow_set_title = matches!(value, "on" | "true" | "1" | "yes");
         }
         // The array options and their elements: codepoint-widths,
-        // status-format and terminal-overrides, whose smcup/rmcup decide whether the attach
-        // client uses the host's alternate screen (issue #700).
+        // status-format, terminal-overrides, whose smcup/rmcup decide whether the attach
+        // client uses the host's alternate screen (issue #700), and
+        // update-environment.
         name if crate::server::options::is_stored_array_option(name) => {
             if let Err(error) = crate::server::options::set_array_option(app, name, value, false) {
                 warn_config(app, error);
@@ -2357,10 +2452,6 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
         "default-terminal" => {
             // tmux sets the TERM env var from this option (#137)
             app.environment.insert("TERM".to_string(), value.to_string());
-        }
-        "update-environment" => {
-            // tmux: space-separated list of env var names to update from client on attach
-            app.update_environment = value.split_whitespace().map(|s| s.to_string()).collect();
         }
         "bell-action" => { app.bell_action = value.to_string(); }
         "visual-bell" => { app.visual_bell = matches!(value, "on" | "true" | "1" | "yes"); }
@@ -2807,15 +2898,32 @@ pub fn parse_bind_key(app: &mut AppState, line: &str) {
         // A flag must start with '-' AND be longer than 1 char (e.g. "-r", "-n", "-T").
         // A bare "-" is a valid key name, not a flag.
         if tok.starts_with('-') && tok.len() > 1 && tok != "--" {
+            // Read the cluster as getopt does ("nrN:T:"): a value flag takes
+            // the rest of its cluster as the value when there is one
+            // (`-Troot`, `-rTroot`), the next argument otherwise (`-T root`,
+            // `-rN note`). `-Troot` used to set -r from the `r` in `root` and
+            // bind into the prefix table.
             let flags = &tok[1..];
-            if flags.contains('r') { _repeatable = true; }
-            if flags.contains('n') { _key_table = "root".to_string(); }
-            // A value flag ends its cluster and takes the next argument
-            // (getopt), so `-rN note` and `-T tbl` both work.
-            if flags.ends_with('T') || flags.ends_with('N') {
-                if let Some((_, vend, val)) = next_quoted_token(line, pos) {
-                    pos = vend;
-                    if flags.ends_with('T') { _key_table = val; } else { note = Some(val); }
+            for (at, c) in flags.char_indices() {
+                match c {
+                    'r' => _repeatable = true,
+                    'n' => _key_table = "root".to_string(),
+                    'T' | 'N' => {
+                        let rest = &flags[at + 1..];
+                        let val = if !rest.is_empty() {
+                            Some(rest.to_string())
+                        } else if let Some((_, vend, val)) = next_quoted_token(line, pos) {
+                            pos = vend;
+                            Some(val)
+                        } else {
+                            None
+                        };
+                        if let Some(val) = val {
+                            if c == 'T' { _key_table = val; } else { note = Some(val); }
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
             }
             continue;
@@ -2853,7 +2961,7 @@ pub fn parse_bind_key(app: &mut AppState, line: &str) {
     }
 
 
-    if let Some(key) = parse_key_name(key_str) {
+    if let Some(key) = parse_config_key_name(key_str) {
         let key = normalize_key_for_binding(key);
         let action = if sub_commands.len() > 1 {
             // Multiple chained commands
@@ -2919,7 +3027,7 @@ pub fn parse_unbind_key(app: &mut AppState, line: &str) {
     }
     
     if i < parts.len() {
-        if let Some(key) = parse_key_name(parts[i]) {
+        if let Some(key) = parse_config_key_name(parts[i]) {
             let key = normalize_key_for_binding(key);
             // Remove from the targeted table only (tmux behavior).
             // Default is "prefix" when no -n or -T is specified.
@@ -3016,6 +3124,10 @@ pub fn normalize_key_for_binding(key: (KeyCode, KeyModifiers)) -> (KeyCode, KeyM
     if crate::mouse_keys::is_mouse_key(&key) {
         return key;
     }
+    // So does a user key (M-User2 and User2 are distinct, key-string.c).
+    if crate::user_keys::is_user_key(&key) {
+        return key;
+    }
     let key = fold_nul_to_ctrl_space(key);
     match key.0 {
         KeyCode::Char(c) => {
@@ -3073,6 +3185,45 @@ fn named_key(name: &str) -> Option<KeyCode> {
     }
 }
 
+/// The backslash escapes of a key name token: a backslash before a punctuation
+/// character stands for that character (`\\` is `\`, `\"` is `"`, `\;` is
+/// `;`), as in tmux. Anything else is kept as written, so a lone backslash
+/// still names the key itself: `C-\`, the form psmux's own list-keys prints,
+/// keeps working when it is sourced again.
+fn unescape_key_backslashes(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&n) = chars.peek() {
+                if n.is_ascii_punctuation() {
+                    out.push(n);
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A key name token as a config line writes it. tmux's config parser turns a
+/// backslash escape into the character everywhere but inside single quotes
+/// (cmd-parse.y), so `C-\\`, `"C-\\"` and `M-\\` name C-\ and M-\, and `\;`
+/// names `;` (issue #1118). The command line keeps [`parse_key_name`]: tmux
+/// takes an argv as it is and reads no escapes in it.
+pub fn parse_config_key_name(name: &str) -> Option<(KeyCode, KeyModifiers)> {
+    let name = name.trim();
+    let single_quoted = name.len() >= 2 && name.starts_with('\'') && name.ends_with('\'');
+    if single_quoted || !name.contains('\\') {
+        return parse_key_name(name);
+    }
+    let double_quoted = name.len() >= 2 && name.starts_with('"') && name.ends_with('"');
+    let inner = if double_quoted { &name[1..name.len() - 1] } else { name };
+    parse_key_name(&unescape_key_backslashes(inner))
+}
+
 pub fn parse_key_name(name: &str) -> Option<(KeyCode, KeyModifiers)> {
     let name = name.trim();
     // Strip surrounding quotes (single or double) — plugins often quote special chars
@@ -3086,6 +3237,10 @@ pub fn parse_key_name(name: &str) -> Option<(KeyCode, KeyModifiers)> {
 
     // tmux mouse keys (WheelUpPane, C-MouseDown1Status, ...): see mouse_keys.
     if let Some(key) = crate::mouse_keys::parse(name) {
+        return Some(key);
+    }
+    // tmux user keys (User0 to User1000, M-User2): see user_keys.
+    if let Some(key) = crate::user_keys::parse(name) {
         return Some(key);
     }
 
@@ -3205,11 +3360,11 @@ pub fn is_unmodelled_tmux_key_name(name: &str) -> bool {
     if SPECIAL.contains(&lower.as_str()) {
         return true;
     }
-    // UserN
-    if let Some(n) = lower.strip_prefix("user") {
-        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
-            return true;
-        }
+    // User0 to User1000, spelled as tmux spells them (key-string.c reads
+    // `User%u` case sensitively and refuses a number above KEYC_NUSER), so
+    // User1001 and user0 are still diagnosed as tmux reports them.
+    if crate::user_keys::parse_base(rest).is_some() {
+        return true;
     }
 
     const LOCATIONS: &[&str] = &[
@@ -3849,6 +4004,9 @@ pub fn parse_key_string(key: &str) -> Option<(KeyCode, KeyModifiers)> {
     if let Some(mouse) = crate::mouse_keys::parse(key) {
         return Some(mouse);
     }
+    if let Some(user) = crate::user_keys::parse(key) {
+        return Some(user);
+    }
     let mut mods = KeyModifiers::empty();
     let mut key_part = key;
     
@@ -3878,7 +4036,7 @@ pub fn parse_key_string(key: &str) -> Option<(KeyCode, KeyModifiers)> {
             KeyCode::Char(key_part.chars().next().unwrap())
         }
         "space" => KeyCode::Char(' '),
-        "enter" | "return" => KeyCode::Enter,
+        "enter" | "return" | "cr" => KeyCode::Enter,
         "tab" => KeyCode::Tab,
         "btab" | "backtab" => KeyCode::BackTab,
         "escape" | "esc" => KeyCode::Esc,
@@ -3971,6 +4129,12 @@ pub fn format_key_binding(key: &(KeyCode, KeyModifiers)) -> String {
     let key_str = match keycode {
         KeyCode::Char(c) if crate::mouse_keys::is_mouse_char(*c) => {
             crate::mouse_keys::name(*c).unwrap_or_else(|| "?".to_string())
+        }
+        // Spelled out in full: tmux 3.8 prints User1000 as "User100" in
+        // list-keys, which names a different key (key-string.c:422 writes
+        // it into `char tmp[8]`, key-string.c:331).
+        KeyCode::Char(c) if crate::user_keys::is_user_char(*c) => {
+            crate::user_keys::name(*c).unwrap_or_else(|| "?".to_string())
         }
         KeyCode::Char(' ') => "Space".to_string(),
         KeyCode::Char(c) => c.to_string(),
@@ -4881,3 +5045,11 @@ mod tests_issue734_followup_queue;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue823_quote_escapes.rs"]
 mod test_issue823_quote_escapes;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1014_user_keys_lines.rs"]
+mod test_issue1014_user_keys_lines;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1118_key_name_backslash.rs"]
+mod test_issue1118_key_name_backslash;

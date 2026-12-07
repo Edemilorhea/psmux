@@ -53,6 +53,15 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+/// DECAWM reset (`CSI ? 7 l`): no wrap at the right margin. A bit for the
+/// mode that is not the default, so a new screen and RIS wrap, as tmux's
+/// MODE_WRAP is on from the start (screen-write.c:430 at tag 3.8).
+const MODE_NO_AUTOWRAP: u8 = 0b0010_0000;
+/// IRM (`CSI 4 h`): a printed character moves the rest of the line right.
+const MODE_INSERT: u8 = 0b0100_0000;
+
+/// tmux keeps at most ten saved titles (screen.c:298 at tag 3.8).
+const TITLE_STACK_MAX: usize = 10;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -115,10 +124,26 @@ pub struct Screen {
     /// DECSET 1049 restored the app's colors instead of the shell's, and every
     /// line printed afterwards inherited them.
     alternate_saved_attrs: crate::attrs::Attrs,
+    /// The character sets G0 and G1 hold and the one in use (the line drawing
+    /// set, `crate::charset`). DECSC saves them with the cursor and DECRC puts
+    /// them back, one slot per screen as for the attributes, as tmux's
+    /// `input_save_state` copies the whole cell, sets included (input.c:
+    /// 849-871 at tag 3.8).
+    charsets: crate::charset::Charsets,
+    saved_charsets: crate::charset::Charsets,
+    alternate_saved_charsets: crate::charset::Charsets,
     /// Where the cursor was on the main screen when the alternate screen was
     /// entered, `None` while it is not in use (tmux's `saved_cx`/`saved_cy`,
     /// set by screen_alternate_on and reset by screen_alternate_off).
     alternate_saved_cursor: Option<(u16, u16)>,
+    /// Whether DECSET 1049 has saved the cursor that DECRST 1049 puts back,
+    /// tmux's `saved_cx != UINT_MAX`: set by 1049 on the way in and kept
+    /// after it (`screen_alternate_on` and `screen_alternate_off`, screen.c:707
+    /// and 746 at tag 3.8). 47 saves none. tmux keeps it through RIS too,
+    /// which only `screen_reinit` (screen.c:124) would reset; RIS here starts
+    /// the screen again and forgets it, as it forgets the DECSC slot it
+    /// lives in.
+    cursor_saved_by_1049: bool,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -135,6 +160,16 @@ pub struct Screen {
 
     /// Window title set by the application via OSC 0 or OSC 2.
     osc_title: String,
+    /// Titles saved by `CSI 22 ; 0 t`, the newest last, at most
+    /// `TITLE_STACK_MAX` (tmux's `screen_push_title`, screen.c:292-314 at tag
+    /// 3.8, drops the oldest beyond ten).
+    title_stack: Vec<String>,
+    /// `CSI 23 ; 0 t` restored a title saved before the program set any, so
+    /// the pane's title goes back to its first one (the host name, as tmux's
+    /// `window_pane_create` gives it, window.c:1479-1480). An empty `osc_title`
+    /// alone means "no title set" to psmux, so the server needs to hear of it
+    /// once: [`take_title_reset`](Self::take_title_reset).
+    title_reset: bool,
 
     /// Path announced by the shell via OSC 7 (`\e]7;file://host/path\a`).
     /// Used as a fallback for CWD when PEB walking fails (SSH, WSL).
@@ -159,6 +194,7 @@ pub struct Screen {
     /// so the client re-emits OSC 52 on its own stdout to reach the host
     /// terminal (Windows Terminal, etc.).
     osc52_clipboard: Option<(Vec<u8>, Vec<u8>)>,
+    pub(crate) host_events: crate::host_events::Events,
 
     /// OSC 8 hyperlink store.  URIs are interned here; a cell's `Attrs.link`
     /// is the index into this Vec plus 1 (0 = no link), mirroring tmux's
@@ -193,7 +229,14 @@ pub struct Screen {
     /// (`tmux.h:1379`) and allocates it lazily too (`colour.c:1280`).
     palette: Option<Box<crate::palette::ColourPalette>>,
 
-    /// Bumped on every change to `palette`.  The pane reader thread compares
+    /// The pane's default palette from the `pane-colours` option (issue
+    /// #980), tmux's `p->default_palette` (`colour.c:1293`), with the OSC 4
+    /// entries laid over it.  `None` while no table that reaches the pane
+    /// holds an element from 0 to 255, which is every pane of a user who never
+    /// sets the option: then nothing below reads more than this one pointer.
+    pane_colours: Option<Box<PaneColours>>,
+
+    /// Bumped on every change to `palette` or `pane_colours`.  The pane reader thread compares
     /// it to the value it last published so it can mirror the low sixteen
     /// entries for the OSC 4 query responder without locking on every batch.
     palette_generation: u64,
@@ -228,6 +271,28 @@ pub struct Screen {
     /// Copy-on-exit is the equivalent end-user behaviour.
     pub(crate) allow_alternate_screen: bool,
 
+    /// The `scroll-on-clear` option: a clear of the whole screen sends what
+    /// the screen showed to history first. On by default, as in tmux
+    /// (options-table.c:1723 at tag 3.8). It belongs to the pane, so a reset
+    /// keeps it.
+    scroll_on_clear: bool,
+
+    /// The cursor colour: the program's (`OSC 12`), and the default the
+    /// pane's `cursor-colour` option gives (tmux's `s->ccolour` and
+    /// `s->default_ccolour`, screen.c:91-92 at tag 3.8). Both survive RIS and
+    /// a respawn, since `screen_reinit` touches neither.
+    cursor_colour: CursorColour,
+
+    /// The default foreground and background: the program's (`OSC 10` and
+    /// `OSC 11`, tmux's `wp->palette.fg` and `.bg`), and the colours the
+    /// pane's styles put over and under them. RIS, a bare `OSC 104` and
+    /// `send-keys -R` drop the program's, as `colour_palette_clear` does
+    /// (colour.c:1227 at tag 3.8); a respawn keeps them.
+    default_colours: DefaultColours,
+
+    /// The cursor style the program set. See [`Screen::cursor_style`].
+    cursor_style: CursorStyle,
+
     /// True once the output stream asked its terminal for win32 input mode
     /// (`CSI ?9001h`).  On a psmux pane that request comes from the pane's
     /// console host itself, as the very first bytes it writes (`ESC[?9001h
@@ -249,6 +314,19 @@ pub struct Screen {
     /// exactly as tmux's input.c does (INPUT_CSI_MODSET / INPUT_CSI_MODOFF),
     /// and reset by RIS.  Issue #860.
     extended_keys_mode: u8,
+    /// Focus reporting (`CSI ? 1004 h`) as the program in the pane set it,
+    /// tmux's `MODE_FOCUSON`. See [`Screen::focus_reporting`].
+    focus_reporting: bool,
+    /// The previous private mode CSI, for [`Screen::focus_reporting`].
+    focus_sequence: FocusSequence,
+    /// The tab stops, one per column, as tmux's `s->tabs`. Both screens share
+    /// them, as tmux keeps one table for the normal and the alternate screen,
+    /// and a change of width puts back the default (screen.c:373 at tag 3.8).
+    /// Last, so the fields read for every printed character keep their place.
+    tabs: Vec<bool>,
+    /// Whether HTS or TBC changed `tabs` since it was last the default, so HT
+    /// can keep to the arithmetic of every eighth column until then.
+    tabs_changed: bool,
 }
 
 /// The `extended-keys` server option as a number, tmux's
@@ -308,6 +386,143 @@ pub fn xtmodkeys_off_mode(current: u8, ek: u8, resource: u16) -> u8 {
     if ek == 2 { 1 } else { 0 }
 }
 
+/// See [`Screen::cursor_colour`].
+#[derive(Clone, Copy, Debug)]
+struct CursorColour {
+    /// Set by `OSC 12`, cleared by `OSC 112`.
+    program: Option<(u8, u8, u8)>,
+    /// From the `cursor-colour` option.
+    default: Option<(u8, u8, u8)>,
+    /// See [`Screen::set_program_cursor_colour_enabled`].
+    program_enabled: bool,
+}
+
+impl CursorColour {
+    const fn new() -> Self {
+        Self { program: None, default: None, program_enabled: true }
+    }
+}
+
+/// What a pane's styles give one of its default colours, over and under the
+/// colour the program set.
+///
+/// tmux's `tty_default_colours` (tty.c:3164 at tag
+/// 3.8) draws the active pane with `window-active-style`, then the program's
+/// colour, then `window-style`, and any other pane with `window-style`, then
+/// the program's colour; the query is answered the same way
+/// (`window_pane_get_bg`, window.c:2699).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StyleColour {
+    /// Wins over the program's colour.
+    pub over: Option<(u8, u8, u8)>,
+    /// Used when neither `over` nor the program gives one.
+    pub under: Option<(u8, u8, u8)>,
+}
+
+/// One default colour. See [`Screen::default_foreground`].
+#[derive(Clone, Copy, Debug, Default)]
+struct DefaultColour {
+    program: Option<(u8, u8, u8)>,
+    style: StyleColour,
+}
+
+impl DefaultColour {
+    fn get(self) -> Option<(u8, u8, u8)> {
+        self.style.over.or(self.program).or(self.style.under)
+    }
+}
+
+/// See [`Screen::default_foreground`].
+#[derive(Clone, Copy, Debug)]
+struct DefaultColours {
+    fg: DefaultColour,
+    bg: DefaultColour,
+    /// See [`Screen::set_program_default_colours_enabled`].
+    program_enabled: bool,
+}
+
+impl DefaultColours {
+    const fn new() -> Self {
+        let none = DefaultColour { program: None, style: StyleColour { over: None, under: None } };
+        Self { fg: none, bg: none, program_enabled: true }
+    }
+
+    /// These with the program's colours dropped.
+    fn without_program(mut self) -> Self {
+        self.fg.program = None;
+        self.bg.program = None;
+        self
+    }
+}
+
+/// The cursor's shape and blink, tmux's `s->cstyle` and the
+/// `MODE_CURSOR_BLINKING` bit of `s->mode` (`screen_set_cursor_style`,
+/// screen.c:221-252 at tag 3.8).
+#[derive(Clone, Copy, Debug, Default)]
+struct CursorStyle {
+    /// 0 is none, tmux's `SCREEN_CURSOR_DEFAULT`, then 1 a block, 2 an
+    /// underline and 3 a bar.
+    shape: u8,
+    /// Set by DECSCUSR 1, 3 and 5 and by `CSI ? 12 h`, cleared by DECSCUSR 2,
+    /// 4 and 6, by `CSI ? 12 l` and by a reset of the modes.
+    blinking: bool,
+    /// tmux's `MODE_CURSOR_BLINKING_SET`: `CSI ? 12 h` or `CSI ? 12 l` set
+    /// the blink, until DECSCUSR 0 or a reset of the modes (input.c:1880-1883,
+    /// :1949-1951 and :2046-2048 at tag 3.8). With no shape either, the blink
+    /// is the `cursor-style` option's.
+    blinking_set: bool,
+}
+
+/// What the previous private mode CSI (`CSI ? ...`) was, as far as telling
+/// the console host's own `CSI ? 1004 h` from a program's goes. See
+/// [`Screen::focus_reporting`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum FocusSequence {
+    #[default]
+    Other,
+    /// `CSI ? 9001 h`.
+    Win32Input,
+    /// A `CSI ? ... l` that turned 1004 off.
+    FocusOff,
+    /// A `CSI ? 1004 h` taken as a program's, with the mode as it was before.
+    FocusOn { before: bool },
+}
+
+/// A pane's `pane-colours` default palette and the palette it draws with:
+/// the defaults with the OSC 4 entries laid over them, kept up to date as
+/// either changes so that drawing reads one table, as it did before #980.
+#[derive(Clone, Debug)]
+struct PaneColours {
+    defaults: crate::palette::ColourPalette,
+    merged: crate::palette::ColourPalette,
+}
+
+impl PaneColours {
+    fn new(
+        defaults: crate::palette::ColourPalette,
+        osc4: Option<&crate::palette::ColourPalette>,
+    ) -> Self {
+        let mut merged = defaults.clone();
+        if let Some(osc4) = osc4 {
+            for idx in 0..=255u8 {
+                if let Some(own) = osc4.entry(idx) {
+                    merged.set_colour(idx, Some(own));
+                }
+            }
+        }
+        Self { defaults, merged }
+    }
+
+    /// One OSC 4 entry changed: it wins where set, the default shows through
+    /// where it was unset.
+    fn overlay(&mut self, idx: u8, rgb: Option<(u8, u8, u8)>) {
+        let colour = rgb
+            .map(|(r, g, b)| crate::attrs::Color::Rgb(r, g, b))
+            .or_else(|| self.defaults.entry(idx));
+        self.merged.set_colour(idx, colour);
+    }
+}
+
 impl Screen {
     pub(crate) fn new(
         size: crate::grid::Size,
@@ -318,17 +533,25 @@ impl Screen {
         Self {
             grid,
             alternate_grid: crate::grid::Grid::new(size, 0),
+            tabs: default_tabs(size.cols),
+            tabs_changed: false,
 
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
             alternate_saved_attrs: crate::attrs::Attrs::default(),
+            charsets: crate::charset::Charsets::default(),
+            saved_charsets: crate::charset::Charsets::default(),
+            alternate_saved_charsets: crate::charset::Charsets::default(),
             alternate_saved_cursor: None,
+            cursor_saved_by_1049: false,
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
             mouse_encoding_flags: 0,
             osc_title: String::new(),
+            title_stack: Vec::new(),
+            title_reset: false,
             osc7_path: None,
             osc94_progress: None,
             program_status: crate::ProgramStatuses::default(),
@@ -336,22 +559,37 @@ impl Screen {
             capture_queries: false,
             pending_queries: Vec::new(),
             osc52_clipboard: None,
+            host_events: Default::default(),
             hyperlinks: Vec::new(),
             sixel_images: Vec::new(),
             osc_shell_command: None,
             palette: None,
+            pane_colours: None,
             palette_generation: 0,
             squelch_cleared: false,
             squelch_clear_pending: false,
             audible_bell_count: 0,
             allow_alternate_screen: true,
+            scroll_on_clear: true,
+            cursor_colour: CursorColour::new(),
+            default_colours: DefaultColours::new(),
+            cursor_style: CursorStyle::default(),
             win32_input_requested: false,
             extended_keys_mode: initial_extended_keys_mode(),
+            focus_reporting: false,
+            focus_sequence: FocusSequence::Other,
         }
     }
 
     /// Resizes the terminal.
     pub fn set_size(&mut self, rows: u16, cols: u16) {
+        // tmux puts the default stops back when the width changes, and
+        // keeps them for a change of height alone (screen_resize, screen.c:371
+        // to :374 at tag 3.8).
+        if cols != self.grid.size().cols {
+            self.tabs = default_tabs(cols);
+            self.tabs_changed = false;
+        }
         self.grid.set_size(crate::grid::Size { rows, cols });
         self.alternate_grid
             .set_size(crate::grid::Size { rows, cols });
@@ -411,6 +649,34 @@ impl Screen {
         self.grid.history_bytes()
     }
 
+    /// `clear-history`: free the main grid's history and nothing else, as
+    /// tmux's `grid_clear_history(wp->base.grid)` does (cmd-capture-pane.c and
+    /// grid.c at tag 3.8).  The visible rows, the cursor, the scroll region,
+    /// the modes and the alternate screen all stay.  The history is the main
+    /// grid's even while the alternate screen is up, as it is in tmux, where
+    /// entering the alternate screen sets only the visible lines aside
+    /// (screen.c `screen_alternate_on`).  A main grid image whose rows were all
+    /// in the freed history goes with them.
+    pub fn clear_history(&mut self) {
+        self.grid.clear_scrollback();
+        let first_line = self.grid.first_line();
+        self.sixel_images.retain(|img| {
+            img.on_alt || img.anchor_line + u64::from(img.cell_height) > first_line
+        });
+    }
+
+    /// `clear-history -H`: forget every hyperlink, as tmux's
+    /// `screen_reset_hyperlinks` does (screen.c, `hyperlinks_reset` in
+    /// hyperlinks.c at tag 3.8).  Cells keep their ids, which no longer
+    /// resolve.  An id is never handed out again (tmux's `next_inner` keeps
+    /// counting), so a URI that is set again later gets a new id and does not
+    /// bring the old cells' links back.
+    pub fn reset_hyperlinks(&mut self) {
+        for uri in &mut self.hyperlinks {
+            *uri = String::new();
+        }
+    }
+
     /// Reset the screen for a new process while KEEPING the main grid's
     /// history, the way tmux's `screen_reinit` (screen.c) does when
     /// `respawn-pane` / `respawn-window` reuse a pane (spawn.c, psmux issue
@@ -434,19 +700,159 @@ impl Screen {
         let history = self.grid.take_scrollback();
         let hyperlinks = std::mem::take(&mut self.hyperlinks);
         let palette = self.palette.take();
+        let pane_colours = self.pane_colours.take();
         let palette_generation = self.palette_generation;
         let allow_alternate_screen = self.allow_alternate_screen;
+        let scroll_on_clear = self.scroll_on_clear;
+        let cursor_colour = self.cursor_colour;
+        let default_colours = self.default_colours;
+        let cursor_shape = self.cursor_style.shape;
         let mut program_status = std::mem::take(&mut self.program_status);
         program_status.clear();
         let program_status_enabled = self.program_status_enabled;
         *self = Self::new(size, scrollback_len);
+        self.default_colours = default_colours;
+        // The modes go, the cursor's blink with them, but not its shape
+        // (screen.c:117 at tag 3.8).
+        self.cursor_style.shape = cursor_shape;
         self.program_status = program_status;
         self.program_status_enabled = program_status_enabled;
         self.grid.put_scrollback(history);
         self.hyperlinks = hyperlinks;
         self.palette = palette;
+        self.pane_colours = pane_colours;
         self.palette_generation = palette_generation;
         self.allow_alternate_screen = allow_alternate_screen;
+        self.scroll_on_clear = scroll_on_clear;
+        self.cursor_colour = cursor_colour;
+    }
+
+    /// The cursor colour the terminal is to draw: the program's, then the
+    /// `cursor-colour` default, `None` for the terminal's own.
+    #[must_use]
+    pub fn cursor_colour(&self) -> Option<(u8, u8, u8)> {
+        self.cursor_colour.program.or(self.cursor_colour.default)
+    }
+
+    /// The colour the program set with `OSC 12`, `None` when it set none or
+    /// reset it with `OSC 112`.
+    #[must_use]
+    pub fn program_cursor_colour(&self) -> Option<(u8, u8, u8)> {
+        self.cursor_colour.program
+    }
+
+    /// Set the default the `cursor-colour` option gives. Returns whether the
+    /// colour to draw changed.
+    pub fn set_default_cursor_colour(&mut self, colour: Option<(u8, u8, u8)>) -> bool {
+        let before = self.cursor_colour();
+        self.cursor_colour.default = colour;
+        before != self.cursor_colour()
+    }
+
+    /// Whether `OSC 12` and `OSC 112` from the program are taken. On by
+    /// default. A host that passes on the colour a program sets but drops the
+    /// reset, as the inbox Windows console host does, turns it off, so that a
+    /// colour never outlives the program that set it.
+    pub fn set_program_cursor_colour_enabled(&mut self, enabled: bool) {
+        self.cursor_colour.program_enabled = enabled;
+        if !enabled {
+            self.cursor_colour.program = None;
+        }
+    }
+
+    /// Set or reset the program's cursor colour, unless that is turned off.
+    pub(crate) fn set_program_cursor_colour(&mut self, colour: Option<(u8, u8, u8)>) {
+        if self.cursor_colour.program_enabled {
+            self.cursor_colour.program = colour;
+        }
+    }
+
+    /// The pane's default foreground as tmux answers `OSC 10 ; ?` with it:
+    /// the styles' colour over the program's, the program's, then the
+    /// styles' colour under it (see [`StyleColour`]). `None` leaves it to the
+    /// outer terminal's.
+    #[must_use]
+    pub fn default_foreground(&self) -> Option<(u8, u8, u8)> {
+        self.default_colours.fg.get()
+    }
+
+    /// The pane's default background, as [`Screen::default_foreground`].
+    #[must_use]
+    pub fn default_background(&self) -> Option<(u8, u8, u8)> {
+        self.default_colours.bg.get()
+    }
+
+    /// The foreground and background the program set with `OSC 10` and
+    /// `OSC 11`, `None` for one it set none of or reset.
+    #[must_use]
+    pub fn program_default_colours(&self) -> (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>) {
+        (self.default_colours.fg.program, self.default_colours.bg.program)
+    }
+
+    /// Set what the pane's styles give its foreground and background.
+    pub fn set_style_colours(&mut self, fg: StyleColour, bg: StyleColour) {
+        self.default_colours.fg.style = fg;
+        self.default_colours.bg.style = bg;
+    }
+
+    /// Whether `OSC 10`, `OSC 11`, `OSC 110` and `OSC 111` from the program
+    /// are taken, as [`Screen::set_program_cursor_colour_enabled`] is for the
+    /// cursor colour.
+    pub fn set_program_default_colours_enabled(&mut self, enabled: bool) {
+        self.default_colours.program_enabled = enabled;
+        if !enabled {
+            self.default_colours = self.default_colours.without_program();
+        }
+    }
+
+    /// Set or reset the program's foreground, unless that is turned off.
+    pub(crate) fn set_program_foreground(&mut self, colour: Option<(u8, u8, u8)>) {
+        if self.default_colours.program_enabled {
+            self.default_colours.fg.program = colour;
+        }
+    }
+
+    /// Set or reset the program's background, unless that is turned off.
+    pub(crate) fn set_program_background(&mut self, colour: Option<(u8, u8, u8)>) {
+        if self.default_colours.program_enabled {
+            self.default_colours.bg.program = colour;
+        }
+    }
+
+    /// The cursor style the program set with DECSCUSR, numbered as DECSCUSR
+    /// numbers it: 1 to 6, or 0 when it set no shape, or set 0. The blink
+    /// that `CSI ? 12 h` and `CSI ? 12 l` set counts only with a shape, as in
+    /// tmux's `input_handle_decrqss` (input.c:2571-2590 at tag 3.8).
+    #[must_use]
+    pub fn cursor_style(&self) -> u8 {
+        match self.cursor_style.shape {
+            0 => 0,
+            shape => shape * 2 - u8::from(self.cursor_style.blinking),
+        }
+    }
+
+    /// DECSCUSR, `CSI Ps SP q`, as tmux's `screen_set_cursor_style`
+    /// (screen.c:221-252 at tag 3.8): 0 drops the shape and leaves the blink,
+    /// and a style past 6 changes nothing.
+    pub(crate) fn decscusr(&mut self, style: u16) {
+        if let Ok(style @ 1..=6) = u8::try_from(style) {
+            self.cursor_style.shape = (style + 1) / 2;
+            self.cursor_style.blinking = style % 2 == 1;
+        } else if style == 0 {
+            self.cursor_style.shape = 0;
+            self.cursor_style.blinking_set = false;
+        }
+    }
+
+    /// The `scroll-on-clear` option. See the field.
+    #[must_use]
+    pub fn scroll_on_clear(&self) -> bool {
+        self.scroll_on_clear
+    }
+
+    /// Set the `scroll-on-clear` option. See the field.
+    pub fn set_scroll_on_clear(&mut self, on: bool) {
+        self.scroll_on_clear = on;
     }
 
     /// Updates the maximum scrollback buffer size for the main grid.  Rows
@@ -969,6 +1375,18 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Whether autowrap (DECAWM, `CSI ? 7 h`) is on; it is from the start.
+    #[must_use]
+    pub fn autowrap(&self) -> bool {
+        !self.mode(MODE_NO_AUTOWRAP)
+    }
+
+    /// Whether insert mode (IRM, `CSI 4 h`) is on.
+    #[must_use]
+    pub fn insert_mode(&self) -> bool {
+        self.mode(MODE_INSERT)
+    }
+
     /// Whether the output stream has asked for win32 input mode
     /// (`CSI ?9001h`) at any point.  See the field for why it is sticky.
     #[must_use]
@@ -984,8 +1402,7 @@ impl Screen {
         self.extended_keys_mode
     }
 
-    /// Carry [`Self::extended_keys_mode`] into a fresh screen that replaces
-    /// this one for the same application (clear-history swaps the parser).
+    /// Set [`Self::extended_keys_mode`], 0 to 2.
     pub fn set_extended_keys_mode(&mut self, mode: u8) {
         self.extended_keys_mode = mode.min(2);
     }
@@ -1005,13 +1422,6 @@ impl Screen {
     pub(crate) fn xtmodkeys_off(&mut self, resource: u16) {
         self.extended_keys_mode =
             xtmodkeys_off_mode(self.extended_keys_mode, extended_keys_option(), resource);
-    }
-
-    /// Carry [`Self::win32_input_requested`] into a fresh screen that replaces
-    /// this one for the same output stream (clear-history swaps the parser
-    /// while the console host behind it stays the same).
-    pub fn set_win32_input_requested(&mut self, requested: bool) {
-        self.win32_input_requested = requested;
     }
 
     /// Returns the currently active [`MouseProtocolMode`].
@@ -1090,6 +1500,31 @@ impl Screen {
         }
     }
 
+    /// `CSI 22 ; 0 t` / `CSI 22 ; 2 t`: save the title (input.c:2187-2196
+    /// at tag 3.8). At most ten are kept, and the oldest goes first.
+    pub(crate) fn push_title(&mut self) {
+        if self.title_stack.len() >= TITLE_STACK_MAX {
+            self.title_stack.remove(0);
+        }
+        self.title_stack.push(self.osc_title.clone());
+    }
+
+    /// `CSI 23 ; 0 t` / `CSI 23 ; 2 t`: restore the newest saved title, or
+    /// nothing when none is saved (input.c:2198-2209, screen.c:321-337).
+    pub(crate) fn pop_title(&mut self) {
+        if let Some(title) = self.title_stack.pop() {
+            self.title_reset = title.is_empty();
+            self.osc_title = title;
+        }
+    }
+
+    /// True once after `CSI 23 ; 0 t` restored a title saved before any was
+    /// set: the pane's title is to go back to its first one. Taking it
+    /// clears it.
+    pub fn take_title_reset(&mut self) -> bool {
+        std::mem::take(&mut self.title_reset)
+    }
+
     /// Returns the path announced by the shell via OSC 7, if any.
     #[must_use]
     pub fn path(&self) -> Option<&str> {
@@ -1160,6 +1595,53 @@ impl Screen {
         std::mem::take(&mut self.pending_queries)
     }
 
+    /// A DECRQM with the mode's value as it stands here, in the stream, where
+    /// tmux answers it (`INPUT_CSI_QUERY`, input.c:1638-1650, and
+    /// `INPUT_CSI_QUERY_PRIVATE`, input.c:1651-1722 at tag 3.8). Any other
+    /// query is returned as it is.
+    ///
+    /// 2031 stays 0, which tmux answers: psmux sends no theme change
+    /// notification (`CSI ? 997 ; Ps n`), so a program told the mode is known
+    /// would wait for notifications that never come.
+    ///
+    /// Kept out of line: the parser calls it for every query from
+    /// `csi_dispatch`, and inlined there it cost about 7% on a stream of
+    /// cursor moves and erases, which asks nothing.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decrqm(&self, query: crate::TerminalQuery) -> crate::TerminalQuery {
+        let onoff = |on: bool| if on { 1 } else { 2 };
+        match query {
+            crate::TerminalQuery::DecrqmPrivate { mode, .. } => {
+                let value = match mode {
+                    1 => Some(onoff(self.application_cursor())),
+                    3 => Some(4),
+                    6 => Some(onoff(self.origin_mode())),
+                    7 => Some(onoff(self.autowrap())),
+                    12 => (self.cursor_style.shape != 0 || self.cursor_style.blinking_set)
+                        .then(|| onoff(self.cursor_style.blinking)),
+                    25 => Some(onoff(!self.hide_cursor())),
+                    47 | 1047 | 1049 => Some(onoff(self.alternate_screen())),
+                    1000 => Some(onoff(self.mouse_standard_flag())),
+                    1002 => Some(onoff(self.mouse_button_flag())),
+                    1003 => Some(onoff(self.mouse_all_flag())),
+                    1004 => Some(onoff(self.focus_reporting)),
+                    1005 => Some(onoff(self.mouse_utf8_flag())),
+                    1006 => Some(onoff(self.mouse_sgr_flag())),
+                    2004 => Some(onoff(self.bracketed_paste())),
+                    2026 => None,
+                    _ => Some(0),
+                };
+                crate::TerminalQuery::DecrqmPrivate { mode, value }
+            }
+            crate::TerminalQuery::DecrqmAnsi { mode, .. } => crate::TerminalQuery::DecrqmAnsi {
+                mode,
+                value: if mode == 4 { onoff(self.insert_mode()) } else { 0 },
+            },
+            other => other,
+        }
+    }
+
     /// Queries past [`crate::MAX_PENDING_QUERIES`] before the host drains them
     /// are not captured, so pane output cannot make the host build and send
     /// replies without bound.
@@ -1179,11 +1661,17 @@ impl Screen {
         self.osc94_progress
     }
 
-    /// Store an OSC 9;4 progress indicator. State is clamped to 0..=4 and
-    /// value to 0..=100 to match the Windows Terminal contract.
-    pub fn set_progress(&mut self, state: u8, value: u8) {
+    /// Store an OSC 9;4 progress indicator, as tmux's
+    /// `screen_set_progress_bar` (screen.c:344 at tag 3.8) does: the state
+    /// always changes, and the value only when one is given and the state is
+    /// not indeterminate (3). State is clamped to 0..=4 and value to 0..=100.
+    pub fn set_progress(&mut self, state: u8, value: Option<u8>) {
         let s = state.min(4);
-        let v = value.min(100);
+        let last = self.osc94_progress.map_or(0, |(_, v)| v);
+        let v = match value {
+            Some(v) if s != 3 => v.min(100),
+            _ => last,
+        };
         self.osc94_progress = Some((s, v));
     }
 
@@ -1231,13 +1719,15 @@ impl Screen {
 
     /// Ends a sixel the way the pane's console host does: `scroll` line feeds
     /// at the bottom margin to make room, then the text cursor goes to `row`,
-    /// back in the column the image started in.
+    /// back in the column the image started in. The lines scrolled in take
+    /// the current background, as tmux's do (screen-write.c:3120 at tag 3.8).
     pub(crate) fn finish_sixel(&mut self, scroll: u16, row: u16, col: u16) {
         let (_, _, bottom) = self.sixel_text_area();
+        let fill = self.attrs.erased();
         let grid = self.grid_mut();
         if scroll > 0 {
             grid.row_set(bottom);
-            grid.row_inc_scroll(scroll);
+            grid.row_inc_scroll(scroll, fill);
         }
         grid.row_set(row);
         grid.col_set(col);
@@ -1407,6 +1897,19 @@ impl Screen {
         }
     }
 
+    /// Drain exact notifications and enabled tmux passthrough bodies, once, in order.
+    pub fn take_host_events(&mut self) -> Vec<crate::HostEvent> {
+        self.host_events.take()
+    }
+
+    /// Queue an unescaped passthrough body as the parser does for an enabled
+    /// `DCS tmux;`. Public so server tests can queue one without flipping
+    /// the process wide `allow-passthrough` flag under parallel tests.
+    #[doc(hidden)]
+    pub fn push_host_passthrough(&mut self, bytes: Vec<u8>) {
+        self.host_events.push(bytes, true);
+    }
+
     /// Store an OSC 52 clipboard copy request emitted by the child.
     /// `selector` is the raw selector field (e.g. `b"c"`), `data` is the
     /// base64-encoded payload exactly as received.  Later writes overwrite
@@ -1434,14 +1937,23 @@ impl Screen {
     /// pays a single null check for the whole frame.
     #[must_use]
     pub fn colour_palette(&self) -> Option<&crate::palette::ColourPalette> {
-        self.palette.as_deref()
+        match &self.pane_colours {
+            Some(colours) => Some(&colours.merged),
+            None => self.palette.as_deref(),
+        }
     }
 
     /// The RGB override for one index, if set.  tmux's `colour_palette_get`
     /// (`colour.c:1251`).
     #[must_use]
     pub fn palette_entry(&self, idx: u8) -> Option<(u8, u8, u8)> {
-        self.palette.as_ref().and_then(|p| p.get(idx))
+        let own = self.palette.as_ref().and_then(|p| p.get(idx));
+        match &self.pane_colours {
+            // colour_palette_get (colour.c:1251-1268): the OSC 4 entry, then
+            // the pane-colours default.
+            Some(colours) => own.or_else(|| colours.defaults.get(idx)),
+            None => own,
+        }
     }
 
     /// Set or unset one palette entry.  Returns `true` when the stored value
@@ -1462,20 +1974,53 @@ impl Screen {
             .get_or_insert_with(|| Box::new(crate::palette::ColourPalette::default()));
         if palette.set(idx, rgb) {
             self.palette_generation = self.palette_generation.wrapping_add(1);
+            if let Some(colours) = self.pane_colours.as_mut() {
+                colours.overlay(idx, rgb);
+            }
             true
         } else {
             false
         }
     }
 
-    /// Drop the whole palette (`colour_palette_clear`, `colour.c:1227`).
-    /// Returns `true` when something was dropped.
+    /// Drop the whole palette (`colour_palette_clear`, `colour.c:1227`),
+    /// which holds the program's default colours too. Returns `true` when an
+    /// entry was dropped.
     pub fn clear_palette(&mut self) -> bool {
+        self.default_colours = self.default_colours.without_program();
         let dropped = self.palette.take().is_some_and(|p| !p.is_empty());
         if dropped {
             self.palette_generation = self.palette_generation.wrapping_add(1);
+            if let Some(colours) = self.pane_colours.as_mut() {
+                colours.merged = colours.defaults.clone();
+            }
         }
         dropped
+    }
+
+    /// Install the pane's `pane-colours` default palette (issue #980), or
+    /// drop it with `None`.  tmux rebuilds it whenever the option changes or
+    /// the pane is created or moved (options.c:1411-1414, window.c:1333,
+    /// cmd-join-pane.c:508); psmux's server calls this at the same moments.
+    /// Returns `true` when it changed.
+    pub fn set_pane_colours(
+        &mut self,
+        defaults: Option<crate::palette::ColourPalette>,
+    ) -> bool {
+        let defaults = defaults.filter(|d| !d.is_empty());
+        if self.pane_colours.as_ref().map(|c| &c.defaults) == defaults.as_ref() {
+            return false;
+        }
+        self.pane_colours = defaults
+            .map(|d| Box::new(PaneColours::new(d, self.palette.as_deref())));
+        self.palette_generation = self.palette_generation.wrapping_add(1);
+        true
+    }
+
+    /// The pane-colours default palette as installed, if any.
+    #[must_use]
+    pub fn pane_colours(&self) -> Option<&crate::palette::ColourPalette> {
+        self.pane_colours.as_ref().map(|c| &c.defaults)
     }
 
     /// A counter bumped on every accepted palette change.  The pane reader
@@ -1493,7 +2038,7 @@ impl Screen {
     #[inline]
     #[must_use]
     pub fn resolve_colour(&self, c: crate::attrs::Color) -> crate::attrs::Color {
-        match &self.palette {
+        match self.colour_palette() {
             Some(p) => p.resolve(c),
             None => c,
         }
@@ -1531,7 +2076,11 @@ impl Screen {
         if id == 0 {
             return None;
         }
-        self.hyperlinks.get((id - 1) as usize).map(String::as_str)
+        // An empty entry is one `reset_hyperlinks` freed.
+        self.hyperlinks
+            .get((id - 1) as usize)
+            .map(String::as_str)
+            .filter(|uri| !uri.is_empty())
     }
 
     /// Peek at the pending OSC 52 clipboard payload without consuming it.
@@ -1591,6 +2140,16 @@ impl Screen {
     /// set `squelch_cleared` to `true`.
     pub fn set_squelch_clear_pending(&mut self, v: bool) {
         self.squelch_clear_pending = v;
+    }
+
+    /// True while the squelch detector is armed and no CSI 2J/3J has arrived
+    /// since.  Read only: unlike [`take_squelch_cleared`], asking does not
+    /// disturb the layout serialiser's signal.  The server arms it just before
+    /// injecting `cd <dir>; cls`, so once it reads false again the injected
+    /// `cd` has run.
+    #[must_use]
+    pub fn squelch_clear_armed(&self) -> bool {
+        self.squelch_clear_pending
     }
 
     /// Internal: fire the squelch signal if armed.
@@ -1677,16 +2236,27 @@ impl Screen {
     }
 
     fn enter_alternate_grid(&mut self) {
-        if !self.mode(MODE_ALTERNATE_SCREEN) {
+        let entering = !self.mode(MODE_ALTERNATE_SCREEN);
+        if entering {
             let pos = self.grid.pos();
             self.alternate_saved_cursor = Some((pos.col, pos.row));
         }
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
+        if entering {
+            // tmux has one cursor for both screens, so it stays where it was
+            // (screen_alternate_on, screen.c at tag 3.8), and both console
+            // hosts keep it too. The alternate grid keeps a cursor of its
+            // own, which would otherwise start at 0,0 or where the last
+            // alternate session left it (#1032 follow up).
+            let pos = self.grid.pos();
+            self.alternate_grid.set_pos_absolute(pos);
+        }
         // Start the alternate screen's DECSC slot clean so a value left by a
         // previous alternate-screen session cannot surface in this one.
         self.alternate_saved_attrs = crate::attrs::Attrs::default();
+        self.alternate_saved_charsets = crate::charset::Charsets::default();
     }
 
     fn exit_alternate_grid(&mut self) {
@@ -1761,18 +2331,37 @@ impl Screen {
         // the two screens cannot overwrite each other (issue #502).
         if self.mode(MODE_ALTERNATE_SCREEN) {
             self.alternate_saved_attrs = self.attrs;
+            self.alternate_saved_charsets = self.charsets;
         } else {
             self.saved_attrs = self.attrs;
+            self.saved_charsets = self.charsets;
         }
     }
 
     fn restore_cursor(&mut self) {
         self.grid_mut().restore_cursor();
-        self.attrs = if self.mode(MODE_ALTERNATE_SCREEN) {
-            self.alternate_saved_attrs
+        (self.attrs, self.charsets) = if self.mode(MODE_ALTERNATE_SCREEN) {
+            (self.alternate_saved_attrs, self.alternate_saved_charsets)
         } else {
-            self.saved_attrs
+            (self.saved_attrs, self.saved_charsets)
         };
+    }
+
+    /// `ESC ( 0` / `ESC ( B` into G0 (`g1` false), `ESC ) 0` / `ESC ) B`
+    /// into G1.
+    pub(crate) fn designate_charset(&mut self, g1: bool, line_drawing: bool) {
+        self.charsets.designate(g1, line_drawing);
+    }
+
+    /// SO (`shifted`) chooses G1, SI chooses G0.
+    pub(crate) fn shift_charset(&mut self, shifted: bool) {
+        self.charsets.shift(shifted);
+    }
+
+    /// The character a printed `c` stands for in the set in use.
+    #[inline]
+    pub(crate) fn charset_map(&self, c: char) -> char {
+        self.charsets.map(c)
     }
 
     fn set_mode(&mut self, mode: u8) {
@@ -1990,6 +2579,17 @@ impl Screen {
             return;
         }
 
+        // Autowrap off and insert mode are rare, so one test of the mode
+        // bits keeps them off the path of every other printed character.
+        let autowrap = if self.modes & (MODE_NO_AUTOWRAP | MODE_INSERT) == 0 {
+            true
+        } else {
+            match self.text_modes(width) {
+                Some(autowrap) => autowrap,
+                None => return,
+            }
+        };
+
         // it doesn't make any sense to wrap if the last column in a row
         // didn't already have contents. don't try to handle the case where a
         // character wraps because there was only one column left in the
@@ -1999,7 +2599,7 @@ impl Screen {
         // (xterm handles this by introducing the concept of triple width
         // cells, which i really don't want to do).
         let mut wrap = false;
-        if pos.col > size.cols - width {
+        if autowrap && pos.col > size.cols - width {
             let last_cell = self
                 .grid()
                 .drawing_cell(crate::grid::Pos {
@@ -2014,7 +2614,8 @@ impl Screen {
                 wrap = true;
             }
         }
-        self.grid_mut().col_wrap(width, wrap);
+        let fill = self.attrs.erased();
+        self.grid_mut().col_wrap(width, wrap, fill);
         let pos = self.grid().pos();
         // The hot path for every printed character: skip the image check
         // entirely when the pane holds no image.
@@ -2099,6 +2700,48 @@ impl Screen {
             }
             self.grid_mut().col_inc(1);
         }
+        // With no wrap the cursor stays on the last column, so the next
+        // character replaces it (screen-write.c:2790-2794 at tag 3.8).
+        if !autowrap {
+            self.text_stay_on_last_column();
+        }
+    }
+
+    /// The part of `text` for autowrap off or insert mode, before the
+    /// character is placed. `None` drops the character; otherwise whether
+    /// autowrap is on.
+    #[cold]
+    #[inline(never)]
+    fn text_modes(&mut self, width: u16) -> Option<bool> {
+        let pos = self.grid().pos();
+        let size = self.grid().size();
+        let autowrap = !self.mode(MODE_NO_AUTOWRAP);
+        // With autowrap off, a wide character that does not fit before the
+        // right margin is dropped (screen-write.c:2695-2698 at tag 3.8).
+        if !autowrap && width > 1 && pos.col != size.cols && pos.col > size.cols - width {
+            return None;
+        }
+        // Insert mode makes room for the character at the cursor before the
+        // wrap is decided, as tmux does (screen-write.c:2701-2704); what
+        // moves past the right margin is lost.
+        if self.mode(MODE_INSERT) {
+            self.grid_mut().insert_cells(width, crate::attrs::Attrs::default());
+        }
+        // No wrap: the character replaces the last one that fits
+        // (screen-write.c:2707 wraps only with MODE_WRAP).
+        if !autowrap && pos.col > size.cols - width {
+            self.grid_mut().col_set(size.cols - width);
+        }
+        Some(autowrap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn text_stay_on_last_column(&mut self) {
+        let cols = self.grid().size().cols;
+        if self.grid().pos().col > cols - 1 {
+            self.grid_mut().col_set(cols - 1);
+        }
     }
 
     // control codes
@@ -2107,12 +2750,90 @@ impl Screen {
         self.grid_mut().col_dec(1);
     }
 
+    /// HT: to the next tab stop, or the last column when there is none, and
+    /// nowhere from the last column (input.c:1331-1350 at tag 3.8).
     pub(crate) fn tab(&mut self) {
-        self.grid_mut().col_tab();
+        let last = self.grid().size().cols.saturating_sub(1);
+        let mut col = self.grid().pos().col;
+        if col >= last {
+            return;
+        }
+        if self.tabs_changed {
+            loop {
+                col += 1;
+                if col >= last || self.is_tab_stop(col) {
+                    break;
+                }
+            }
+        } else {
+            // The default table, every eighth column, without reading it.
+            col = (col - col % 8 + 8).min(last);
+        }
+        self.grid_mut().col_set(col);
+    }
+
+    /// The tab stops, the columns `#{pane_tabs}` lists.
+    pub fn tab_stops(&self) -> impl Iterator<Item = u16> + '_ {
+        (0u16..)
+            .zip(self.tabs.iter())
+            .filter(|&(_, &set)| set)
+            .map(|(col, _)| col)
+    }
+
+    fn is_tab_stop(&self, col: u16) -> bool {
+        self.tabs.get(usize::from(col)).copied().unwrap_or(false)
+    }
+
+    // ESC H: a tab stop at the cursor, unless it waits past the last column
+    // (input.c:1420-1423).
+    pub(crate) fn hts(&mut self) {
+        let col = usize::from(self.grid().pos().col);
+        if let Some(stop) = self.tabs.get_mut(col) {
+            *stop = true;
+            self.tabs_changed = true;
+        }
+    }
+
+    // CSI Ps g: 0 clears the stop at the cursor, 3 every stop, and any other
+    // value nothing (input.c:1854-1868).
+    pub(crate) fn tbc(&mut self, mode: u16) {
+        match mode {
+            0 => {
+                let col = usize::from(self.grid().pos().col);
+                if let Some(stop) = self.tabs.get_mut(col) {
+                    *stop = false;
+                    self.tabs_changed = true;
+                }
+            }
+            3 => {
+                self.tabs.fill(false);
+                self.tabs_changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    // CSI Ps Z: back to the previous tab stop, `count` times, or to column 0,
+    // from the last column when the cursor waits past it (input.c:1491-1505).
+    pub(crate) fn cbt(&mut self, count: u16) {
+        let last = self.grid().size().cols.saturating_sub(1);
+        let mut col = self.grid().pos().col.min(last);
+        let mut count = count;
+        while col > 0 && count > 0 {
+            count -= 1;
+            loop {
+                col -= 1;
+                if col == 0 || self.is_tab_stop(col) {
+                    break;
+                }
+            }
+        }
+        self.grid_mut().col_set(col);
     }
 
     pub(crate) fn lf(&mut self) {
-        self.grid_mut().row_inc_scroll(1);
+        let fill = self.attrs.erased();
+        self.grid_mut().row_inc_scroll(1, fill);
     }
 
     pub(crate) fn vt(&mut self) {
@@ -2167,7 +2888,8 @@ impl Screen {
 
     // ESC M
     pub(crate) fn ri(&mut self) {
-        self.grid_mut().row_dec_scroll(1);
+        let fill = self.attrs.erased();
+        self.grid_mut().row_dec_scroll(1, fill);
     }
 
     // ESC c
@@ -2178,19 +2900,73 @@ impl Screen {
         let capture = self.capture_queries;
         let program_status_enabled = self.program_status_enabled;
         let win32_input_requested = self.win32_input_requested;
+        // The title and the saved titles stay, as in tmux, whose RIS and
+        // `send-keys -R` go through screen_write_reset, which touches neither
+        // (input.c:1407-1411 at tag 3.8; `screen_free_titles` is only in
+        // `screen_reinit`). An OSC 2 and an RIS in one burst used to lose the
+        // title, before the server had copied it to the pane.
+        let osc_title = std::mem::take(&mut self.osc_title);
+        let title_stack = std::mem::take(&mut self.title_stack);
+        let title_reset = self.title_reset;
+        // So does the progress indicator: only `screen_reinit` resets it
+        // (screen.c:139 at tag 3.8).
+        let progress = self.osc94_progress;
+        // RIS drops the OSC 4 entries only; the pane-colours defaults belong
+        // to the pane's options, not to the program (input.c:1407 clears
+        // `p->palette` and leaves `p->default_palette`).
+        let pane_colours = self.pane_colours.take().map(|c| c.defaults);
+        // The history stays, and with `scroll-on-clear` the screen joins it,
+        // as tmux's RIS and `send-keys -R` go through screen_write_clearscreen
+        // (screen-write.c:435). In the alternate screen tmux stays there and
+        // keeps the normal screen. Both console hosts leave it and blank the
+        // normal screen, so this does too, which is the reason the normal
+        // screen's rows go to history rather than being lost. The hyperlink
+        // table stays because history cells point into it.
+        let scroll_on_clear = self.scroll_on_clear;
+        let cursor_colour = self.cursor_colour;
+        // The program's default colours go, as tmux's RIS clears the palette
+        // they live in (input.c:1408); the styles' stay.
+        let default_colours = self.default_colours.without_program();
+        // The cursor keeps its shape and loses its blink, which is a mode
+        // (`screen_write_reset`, screen-write.c:430 at tag 3.8).
+        let cursor_shape = self.cursor_style.shape;
+        if scroll_on_clear {
+            self.grid
+                .erase_all_into_history(crate::attrs::Attrs::default());
+        }
+        let scrollback = self.grid.scrollback();
+        let frozen = self.grid.frozen();
+        let history = self.grid.take_scrollback();
+        let hyperlinks = std::mem::take(&mut self.hyperlinks);
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+        self.grid.put_scrollback(history);
+        self.grid.set_scrollback(scrollback);
+        self.grid.set_frozen(frozen);
+        self.hyperlinks = hyperlinks;
+        self.scroll_on_clear = scroll_on_clear;
+        self.cursor_colour = cursor_colour;
+        self.default_colours = default_colours;
+        self.cursor_style.shape = cursor_shape;
+        if let Some(defaults) = pane_colours {
+            self.pane_colours = Some(Box::new(PaneColours::new(defaults, None)));
+        }
         self.program_status = statuses;
         self.pending_queries = queries;
         self.capture_queries = capture;
         self.program_status_enabled = program_status_enabled;
         self.win32_input_requested = win32_input_requested;
+        self.osc_title = osc_title;
+        self.title_stack = title_stack;
+        self.title_reset = title_reset;
+        self.osc94_progress = progress;
     }
 
     // csi codes
 
     // CSI @
     pub(crate) fn ich(&mut self, count: u16) {
-        self.grid_mut().insert_cells(count);
+        let fill = self.attrs.erased();
+        self.grid_mut().insert_cells(count, fill);
     }
 
     // CSI A
@@ -2239,21 +3015,43 @@ impl Screen {
     }
 
     // CSI J
+    //
+    // `CSI 2 J`, and `CSI 0 J` from the top left corner, are the two forms
+    // that clear the whole screen, and tmux sends the screen to history for
+    // both when `scroll-on-clear` is on and the alternate screen is not in use
+    // (screen-write.c:1941 and 2093 at tag 3.8).
     pub(crate) fn ed(
         &mut self,
         mode: u16,
+        unhandled: impl FnMut(&mut Self),
+    ) {
+        let into_history =
+            self.scroll_on_clear && !self.mode(MODE_ALTERNATE_SCREEN);
+        self.erase_in_display(mode, into_history, unhandled);
+    }
+
+    fn erase_in_display(
+        &mut self,
+        mode: u16,
+        into_history: bool,
         mut unhandled: impl FnMut(&mut Self),
     ) {
-        let attrs = self.attrs;
+        let attrs = self.attrs.erased();
         let pos = self.grid().pos();
         let size = self.grid().size();
         let line = self.grid().absolute_line_of_cursor();
         let top = line - u64::from(pos.row);
         match mode {
             0 => {
-                self.grid_mut().erase_all_forward(attrs);
+                // The images first: their lines are counted from where the
+                // rows are now, and a row keeps its line as it goes to history.
                 self.erase_image_cells(line, 1, pos.col, size.cols);
                 self.erase_image_cells(line + 1, u64::from(size.rows - 1 - pos.row), 0, size.cols);
+                if into_history && pos.row == 0 && pos.col == 0 {
+                    self.grid_mut().erase_all_into_history(attrs);
+                } else {
+                    self.grid_mut().erase_all_forward(attrs);
+                }
             }
             1 => {
                 self.grid_mut().erase_all_backward(attrs);
@@ -2261,7 +3059,11 @@ impl Screen {
                 self.erase_image_cells(line, 1, 0, pos.col + 1);
             }
             2 => {
-                self.grid_mut().erase_all(attrs);
+                if into_history {
+                    self.grid_mut().erase_all_into_history(attrs);
+                } else {
+                    self.grid_mut().erase_all(attrs);
+                }
                 self.drop_current_grid_images();
                 self.check_squelch_signal();
             }
@@ -2275,12 +3077,15 @@ impl Screen {
     }
 
     // CSI ? J
+    //
+    // Selective erase, not a clear of the screen, so nothing goes to history.
+    // tmux has no such sequence (input.c:314 lists `J` with no prefix only).
     pub(crate) fn decsed(
         &mut self,
         mode: u16,
         unhandled: impl FnMut(&mut Self),
     ) {
-        self.ed(mode, unhandled);
+        self.erase_in_display(mode, false, unhandled);
     }
 
     // CSI K
@@ -2289,7 +3094,7 @@ impl Screen {
         mode: u16,
         mut unhandled: impl FnMut(&mut Self),
     ) {
-        let attrs = self.attrs;
+        let attrs = self.attrs.erased();
         let pos = self.grid().pos();
         let cols = self.grid().size().cols;
         let line = self.grid().absolute_line_of_cursor();
@@ -2321,56 +3126,133 @@ impl Screen {
 
     // CSI L
     pub(crate) fn il(&mut self, count: u16) {
-        self.grid_mut().insert_lines(count);
+        let fill = self.attrs.erased();
+        self.grid_mut().insert_lines(count, fill);
     }
 
     // CSI M
     pub(crate) fn dl(&mut self, count: u16) {
-        self.grid_mut().delete_lines(count);
+        let fill = self.attrs.erased();
+        self.grid_mut().delete_lines(count, fill);
     }
 
     // CSI P
     pub(crate) fn dch(&mut self, count: u16) {
-        self.grid_mut().delete_cells(count);
+        let fill = self.attrs.erased();
+        self.grid_mut().delete_cells(count, fill);
     }
 
     // CSI S
     pub(crate) fn su(&mut self, count: u16) {
-        self.grid_mut().scroll_up(count);
+        let fill = self.attrs.erased();
+        self.grid_mut().scroll_up(count, fill);
     }
 
     // CSI T
     pub(crate) fn sd(&mut self, count: u16) {
-        self.grid_mut().scroll_down(count);
+        let fill = self.attrs.erased();
+        self.grid_mut().scroll_down(count, fill);
     }
 
     // CSI X
     pub(crate) fn ech(&mut self, count: u16) {
-        let attrs = self.attrs;
+        let attrs = self.attrs.erased();
         let pos = self.grid().pos();
         let line = self.grid().absolute_line_of_cursor();
         self.grid_mut().erase_cells(count, attrs);
         self.erase_image_cells(line, 1, pos.col, pos.col.saturating_add(count));
     }
 
-    // CSI d
+    // CSI d, counted from the top of the scroll region in origin mode
+    // (input.c:1870 at tag 3.8).
     pub(crate) fn vpa(&mut self, row: u16) {
-        self.grid_mut().row_set(row - 1);
+        self.grid_mut().row_set_in_origin(row - 1);
+    }
+
+    // ESC # 8
+    pub(crate) fn decaln(&mut self) {
+        self.grid_mut().alignment_pattern();
+        // tmux drops the images with them (screen-write.c:1327).
+        self.drop_current_grid_images();
+    }
+
+    /// The scroll region of the screen in use, its top and bottom rows
+    /// counted from 0 (format.c:2834 and :2843 at tag 3.8).
+    #[must_use]
+    pub fn scroll_region(&self) -> (u16, u16) {
+        self.grid().scroll_region()
+    }
+
+    /// Whether origin mode (DECOM) is on, as `#{origin_flag}` shows it.
+    #[must_use]
+    pub fn origin_mode(&self) -> bool {
+        self.grid().origin_mode()
+    }
+
+    /// Whether the program in the pane turned focus reporting on
+    /// (`CSI ? 1004 h`), tmux's `MODE_FOCUSON` (input.c:1698-1700 at tag 3.8).
+    ///
+    /// The console host turns the mode on too, for focus events of its own,
+    /// and its `CSI ? 1004 h` comes in the same output as the program's. Both
+    /// hosts write it beside a `CSI ? 9001 h`, when a pane starts and after
+    /// an RIS: the inbox conhost as `CSI ? 9001 h CSI ? 1004 h`, `OpenConsole`
+    /// 1.25 as `CSI ? 1004 h CSI ? 9001 h`. `OpenConsole`, which passes the
+    /// program's own on, also turns it back on right after the program turns
+    /// it off, before anything else, a `CSI ? 1004 ; 1000 l` included. So a
+    /// lone `CSI ? 1004 h` beside a lone `CSI ? 9001 h`, or right after a
+    /// `CSI ? ... l` that turned 1004 off, is the host's and does not count.
+    /// "Beside" and "right after" count only private mode CSIs, the one
+    /// kind the hosts write there, so that no other CSI pays for the check.
+    /// The inbox conhost of build 26300 passes neither the program's 1004 nor
+    /// a DECRQM on; the Windows 10 one (build 19045) passes both.
+    #[must_use]
+    pub fn focus_reporting(&self) -> bool {
+        self.focus_reporting
+    }
+
+    /// The previous private mode CSI, for [`Screen::focus_reporting`],
+    /// which a private mode CSI replaces. It is nearly always `Other`, which
+    /// needs no write.
+    #[inline]
+    pub(crate) fn take_focus_sequence(&mut self) -> FocusSequence {
+        match self.focus_sequence {
+            FocusSequence::Other => FocusSequence::Other,
+            previous => {
+                self.focus_sequence = FocusSequence::Other;
+                previous
+            }
+        }
     }
 
     // CSI ? h
     pub(crate) fn decset(
         &mut self,
         params: &vte::Params,
+        previous: FocusSequence,
         mut unhandled: impl FnMut(&mut Self),
     ) {
+        let lone = params.len() == 1;
         for param in params {
             match param {
                 [1] => self.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(true),
+                // DECAWM (input.c:2043 at tag 3.8).
+                [7] => self.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
+                // The cursor blinks (input.c:2046-2048 at tag 3.8).
+                [12] => {
+                    self.cursor_style.blinking = true;
+                    self.cursor_style.blinking_set = true;
+                }
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
-                [47] => self.enter_alternate_grid(),
+                // tmux clears the alternate screen for 47 as for 1049
+                // (screen_alternate_on), and keeps the cursor for both.
+                [47] => {
+                    if !self.mode(MODE_ALTERNATE_SCREEN) {
+                        self.alternate_grid.clear();
+                    }
+                    self.enter_alternate_grid();
+                }
                 [1000] => {
                     self.set_mouse_mode(MouseProtocolMode::PressRelease);
                 }
@@ -2384,13 +3266,37 @@ impl Screen {
                 [1006] => {
                     self.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                // On the alternate screen tmux does nothing for 1049: no
+                // save, no clear (screen_alternate_on, screen.c:700 at tag
+                // 3.8).
                 [1049] => {
-                    self.decsc();
-                    self.alternate_grid.clear();
-                    self.enter_alternate_grid();
+                    if !self.mode(MODE_ALTERNATE_SCREEN) {
+                        self.decsc();
+                        self.cursor_saved_by_1049 = true;
+                        self.alternate_grid.clear();
+                        self.enter_alternate_grid();
+                    }
+                }
+                [1004] => {
+                    let host = lone && matches!(previous, FocusSequence::Win32Input | FocusSequence::FocusOff);
+                    if !host {
+                        if lone {
+                            self.focus_sequence = FocusSequence::FocusOn { before: self.focus_reporting };
+                        }
+                        self.focus_reporting = true;
+                    }
                 }
                 [2004] => self.set_mode(MODE_BRACKETED_PASTE),
-                [9001] => self.win32_input_requested = true,
+                [9001] => {
+                    self.win32_input_requested = true;
+                    if lone {
+                        // The `CSI ? 1004 h` just before it was the host's.
+                        if let FocusSequence::FocusOn { before } = previous {
+                            self.focus_reporting = before;
+                        }
+                        self.focus_sequence = FocusSequence::Win32Input;
+                    }
+                }
                 _ => unhandled(self),
             }
         }
@@ -2406,10 +3312,27 @@ impl Screen {
             match param {
                 [1] => self.clear_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(false),
+                // DECAWM (input.c:1946 at tag 3.8).
+                [7] => self.set_mode(MODE_NO_AUTOWRAP),
                 [9] => self.clear_mouse_mode(MouseProtocolMode::Press),
+                // input.c:1949-1951 at tag 3.8.
+                [12] => {
+                    self.cursor_style.blinking = false;
+                    self.cursor_style.blinking_set = true;
+                }
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
+                // 47 saves no cursor, so the cursor stays where the
+                // alternate screen left it (screen_alternate_off with cursor
+                // 0 at tag 3.8), as in both console hosts. 1049 below puts
+                // back the one it saved.
                 [47] => {
+                    let carried = self
+                        .mode(MODE_ALTERNATE_SCREEN)
+                        .then(|| self.alternate_grid.pos());
                     self.exit_alternate_grid();
+                    if let Some(pos) = carried {
+                        self.grid.set_pos_absolute(pos);
+                    }
                 }
                 [1000] => {
                     self.clear_mouse_mode(MouseProtocolMode::PressRelease);
@@ -2426,11 +3349,60 @@ impl Screen {
                 [1006] => {
                     self.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                // The cursor comes back only if 1049 saved one
+                // (screen_alternate_off, screen.c:746 at tag 3.8); after 47
+                // it stays where the alternate screen left it, as for 47.
                 [1049] => {
+                    let carried = self
+                        .mode(MODE_ALTERNATE_SCREEN)
+                        .then(|| self.alternate_grid.pos());
                     self.exit_alternate_grid();
-                    self.decrc();
+                    if self.cursor_saved_by_1049 {
+                        self.decrc();
+                    } else if let Some(pos) = carried {
+                        self.grid.set_pos_absolute(pos);
+                    }
+                }
+                [1004] => {
+                    self.focus_reporting = false;
+                    self.focus_sequence = FocusSequence::FocusOff;
                 }
                 [2004] => self.clear_mode(MODE_BRACKETED_PASTE),
+                _ => unhandled(self),
+            }
+        }
+    }
+
+    // CSI h: of the ANSI modes only IRM, insert mode (input.c:2007 at tag
+    // 3.8); tmux's other one, 34, is a cursor style psmux does not keep.
+    // `dectcem_25` reads mode 25 as DECTCEM, as the Windows 10 inbox conhost
+    // writes it (perform's `CONHOST_WIN10`).
+    pub(crate) fn sm(
+        &mut self,
+        params: &vte::Params,
+        dectcem_25: bool,
+        mut unhandled: impl FnMut(&mut Self),
+    ) {
+        for param in params {
+            match param {
+                [4] => self.set_mode(MODE_INSERT),
+                [25] if dectcem_25 => self.clear_mode(MODE_HIDE_CURSOR),
+                _ => unhandled(self),
+            }
+        }
+    }
+
+    // CSI l (input.c:1910 at tag 3.8).
+    pub(crate) fn rm(
+        &mut self,
+        params: &vte::Params,
+        dectcem_25: bool,
+        mut unhandled: impl FnMut(&mut Self),
+    ) {
+        for param in params {
+            match param {
+                [4] => self.clear_mode(MODE_INSERT),
+                [25] if dectcem_25 => self.set_mode(MODE_HIDE_CURSOR),
                 _ => unhandled(self),
             }
         }
@@ -2445,8 +3417,13 @@ impl Screen {
         // XXX really i want to just be able to pass in a default Params
         // instance with a 0 in it, but vte doesn't allow creating new Params
         // instances
+        //
+        // vte hands a bare `CSI m` over as `0` too, so it keeps the OSC 8
+        // link as `CSI 0 m` does. tmux 3.8 takes a shortcut for no
+        // parameters (input.c:2387-2390) that 9e14c1f8 left as it was, and
+        // drops the link there; both console hosts keep it.
         if params.is_empty() {
-            self.attrs = crate::attrs::Attrs::default();
+            self.attrs.reset_rendition();
             return;
         }
 
@@ -2483,7 +3460,7 @@ impl Screen {
 
         loop {
             match next_param!() {
-                [0] => self.attrs = crate::attrs::Attrs::default(),
+                [0] => self.attrs.reset_rendition(),
                 [1] => self.attrs.set_bold(),
                 [2] => self.attrs.set_dim(),
                 [3] => self.attrs.set_italic(true),
@@ -2643,6 +3620,12 @@ impl Screen {
     pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16)) {
         self.grid_mut().set_scroll_region(top - 1, bottom - 1);
     }
+}
+
+/// Every eighth column from column 8, as tmux's `screen_reset_tabs` sets them
+/// (screen.c:190-202 at tag 3.8).
+fn default_tabs(cols: u16) -> Vec<bool> {
+    (0..cols).map(|col| col != 0 && col % 8 == 0).collect()
 }
 
 fn u16_to_u8(i: u16) -> Option<u8> {

@@ -9,9 +9,8 @@
 //! they say 3.8.
 //!
 //! [`ARRAY_OPTIONS`] lists the options built on this so far. tmux 3.7c has
-//! more, and they move here one at a time: terminal-features and user-keys
-//! split on `,`; update-environment and pane-colours on space and `,`; every
-//! hook is an array of commands that does not split at all.
+//! more, and they move here one at a time: user-keys splits on `,`;
+//! every hook is an array of commands that does not split at all.
 
 use std::collections::BTreeMap;
 
@@ -54,6 +53,18 @@ pub static ARRAY_OPTIONS: &[ArraySpec] = &[
         default: "",
         trim: true,
     },
+    // options-table.c:1614-1620 at tag 3.8, a window and pane option of
+    // colours with no default (issue #980). It names no separator, so a value
+    // without an index is split on space and `,`. Only this global window
+    // array is kept here; a window's and a pane's own live in
+    // crate::pane_colours, and so does the check that every element is a
+    // colour.
+    ArraySpec {
+        name: crate::pane_colours::OPTION,
+        separator: " ,",
+        default: "",
+        trim: false,
+    },
     // options-table.c:1030-1040 at tag 3.8. It names no separator, so a
     // value without an index is split on space and `,` (options.c:640-641).
     // The default is psmux's own and empty: tmux's is three formats
@@ -67,6 +78,21 @@ pub static ARRAY_OPTIONS: &[ArraySpec] = &[
         default: "",
         trim: false,
     },
+    // options-table.c:553-563 at tag 3.8, a server option split on `,`. Of its
+    // features psmux reads only `progressbar`
+    // (crate::terminal_features::progressbar_enabled); the others come from
+    // the attaching client's own report (#763). The last element is psmux's:
+    // tmux turns the feature on for the terminals it identifies, and psmux
+    // does not ask the terminal, so it starts on for all of them.
+    ArraySpec {
+        name: "terminal-features",
+        separator: ",",
+        default: "xterm*:clipboard:ccolour:cstyle:focus:title,\
+                  screen*:title,\
+                  rxvt*:ignorefkeys,\
+                  *:progressbar",
+        trim: false,
+    },
     // options-table.c:518-525
     ArraySpec {
         name: "terminal-overrides",
@@ -74,18 +100,65 @@ pub static ARRAY_OPTIONS: &[ArraySpec] = &[
         default: "linux*:AX@",
         trim: false,
     },
+    // options-table.c:1210-1220 at tag 3.8, a session option. It names no
+    // separator, so a value without an index is split on space and `,`.
+    // The default is tmux 3.8's list without MSYSTEM, for a Windows reason:
+    // psmux clients attach from mixed shells (PowerShell, Git Bash, MSYS2),
+    // so copying it either removed MINGW64 from a usrin or MSYS2 bash
+    // pane (no mingw64/bin on its PATH) or leaked MINGW64 into PowerShell
+    // panes. `set -ga update-environment MSYSTEM` restores tmux's list.
+    ArraySpec {
+        name: "update-environment",
+        separator: " ,",
+        default: "DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK \
+                  SSH_AGENT_PID SSH_CONNECTION WAYLAND_DISPLAY \
+                  WINDOWID XAUTHORITY XDG_CURRENT_DESKTOP \
+                  XDG_SESSION_DESKTOP XDG_SESSION_TYPE",
+        trim: false,
+    },
+    // options-table.c:734-743 at tag 3.8, a server option split on `,`, no
+    // default. Element N is the byte sequence of the key UserN
+    // (crate::user_keys).
+    ArraySpec {
+        name: crate::user_keys::OPTION,
+        separator: ",",
+        default: "",
+        trim: false,
+    },
 ];
+
+/// The elements of the array option `name` as it starts out.
+pub fn default_values(name: &str) -> Vec<&'static str> {
+    spec(name).map_or_else(Vec::new, |spec| spec.default.split(spec.separator).collect())
+}
 
 /// The array option `name` is, judged by its base name.
 pub fn spec(name: &str) -> Option<&'static ArraySpec> {
     let (base, _) = parse_name(name).ok()?;
+    let base = canonical_base(base);
     ARRAY_OPTIONS.iter().find(|spec| spec.name == base)
+}
+
+/// An array's base name as tmux spells it: `pane-colors` is the other name
+/// of `pane-colours` (options-table.c:284, options_map_name).
+pub fn canonical_base(base: &str) -> &str {
+    if base == crate::pane_colours::ALIAS {
+        crate::pane_colours::OPTION
+    } else {
+        base
+    }
 }
 
 /// The array option `name` names, as the bare name or as `name[...]` with
 /// anything between the brackets, so `set` can answer a bad index with
 /// `invalid option` from [`parse_name`] instead of keeping it as text.
 pub fn is_array_name(name: &str) -> Option<&'static ArraySpec> {
+    let name = match name.strip_prefix(crate::pane_colours::ALIAS) {
+        Some(rest) if rest.is_empty() || rest.starts_with('[') => {
+            return is_array_name(&format!("{}{}", crate::pane_colours::OPTION, rest));
+        }
+        _ => name,
+    };
     ARRAY_OPTIONS.iter().find(|spec| {
         name == spec.name
             || name
@@ -153,8 +226,8 @@ pub fn parse_name(name: &str) -> Result<(&str, Option<ArrayKey>), String> {
 }
 
 /// The elements of one array option, by key. Values are strings
-/// (`OPTIONS_TABLE_STRING`); hooks and pane-colours widen this when they move
-/// here.
+/// (`OPTIONS_TABLE_STRING`); pane-colours keeps each colour in tmux's spelling
+/// (crate::pane_colours); hooks widen this when they move here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptionArray {
     items: BTreeMap<ArrayKey, String>,
@@ -185,6 +258,14 @@ impl OptionArray {
         self.items.iter().map(|(key, value)| (key, value.as_str()))
     }
 
+    /// Every element's value in key order, as tmux walks an array with
+    /// options_array_first and options_array_next (environ.c:197-213 at tag
+    /// 3.8 for update-environment). Owned, so a caller can let go of the
+    /// option before it changes what the values are applied to.
+    pub fn values(&self) -> Vec<String> {
+        self.items.values().cloned().collect()
+    }
+
     /// The numbered elements alone, in order.
     pub fn numbered(&self) -> impl Iterator<Item = (u32, &str)> {
         self.items.iter().filter_map(|(key, value)| match key {
@@ -195,6 +276,12 @@ impl OptionArray {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Whether the elements are the ones `spec` starts with, in order. This
+    /// allocates nothing, for a check made on every frame.
+    pub fn holds_default(&self, spec: &ArraySpec) -> bool {
+        self.items.values().map(String::as_str).eq(spec.default.split(spec.separator))
     }
 
     /// options.c:409-419, `options_array_clear`.
@@ -305,10 +392,55 @@ impl OptionArray {
                 if values_only {
                     format!("{}\n", value)
                 } else {
-                    format!("{}[{}] {}\n", name, key, crate::util::quote_arg_if_needed(value))
+                    format!("{}[{}] {}\n", name, key, show_value(value))
                 }
             })
             .collect()
+    }
+}
+
+/// An element's value as a `show` line prints it. A value with a C0 control
+/// character, DEL (a `user-keys` sequence holds an ESC) or a backslash is
+/// escaped the way tmux's `args_escape` does (arguments.c:604-649 at tag
+/// 3.8, `utf8_stravis` with VIS_CSTYLE): octal or C style escapes (`\033`,
+/// `\t`, `\n`), a backslash doubled, and double quotes when the value holds
+/// one of ` #';${}%` (a `"` then escaped), else single quotes when it holds
+/// a space or `"`. Measured: `user-keys[0] "\033[5;30012~"`, `user-keys[3]
+/// \033Oz` and `user-keys[6] \\e[96~`. Any other value keeps psmux's
+/// quoting, so a listing without those characters does not change. `-v`
+/// prints the value as it is, as tmux does.
+pub(crate) fn show_value(value: &str) -> String {
+    let control = |c: char| (c as u32) < 0x20 || c as u32 == 0x7f;
+    if !value.chars().any(|c| control(c) || c == '\\') {
+        return crate::util::quote_arg_if_needed(value);
+    }
+    let quotes = if value.chars().any(|c| " #';${}%".contains(c)) {
+        Some('"')
+    } else if value.chars().any(|c| " \"".contains(c)) {
+        Some('\'')
+    } else {
+        None
+    };
+    let mut out = String::with_capacity(value.len() + 8);
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '"' if quotes == Some('"') => out.push_str("\\\""),
+            c if control(c) => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    match quotes {
+        Some('"') => format!("\"{}\"", out),
+        Some(_) => format!("'{}'", out),
+        None => out,
     }
 }
 

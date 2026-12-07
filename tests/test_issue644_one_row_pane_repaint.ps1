@@ -79,7 +79,11 @@ if (-not (Test-Path $csc)) {
 }
 $capSrc = Join-Path $PSScriptRoot "conptycap.cs"
 $capExe = Join-Path $work "conptycap.exe"
-if ((Test-Path $capSrc) -and (Test-Path $csc) -and -not (Test-Path $capExe)) {
+# Built on every run. The folder outlives the run, and an exe an older checkout
+# left there ran that checkout's conptycap: on a Windows 10 guest, one from
+# before it closed its pseudo console.
+Remove-Item $capExe -Force -EA SilentlyContinue
+if ((Test-Path $capSrc) -and (Test-Path $csc)) {
     & $csc -nologo -optimize "-out:$capExe" $capSrc 2>&1 | Out-Null
 }
 
@@ -361,7 +365,9 @@ Kill-Sess $sess
 Write-Test "#644 a click at row 1 selects the one row pane"
 $hostSrc = Join-Path $PSScriptRoot "docker_conpty_attach_host.cs"
 $hostExe = Join-Path $work "attachhost644.exe"
-if ((Test-Path $hostSrc) -and (Test-Path $csc) -and -not (Test-Path $hostExe)) {
+# Built on every run, as conptycap is above.
+Remove-Item $hostExe -Force -EA SilentlyContinue
+if ((Test-Path $hostSrc) -and (Test-Path $csc)) {
     & $csc -nologo -optimize "-out:$hostExe" $hostSrc 2>&1 | Out-Null
 }
 if (-not (Test-Path $hostExe)) {
@@ -445,6 +451,10 @@ set NO_COLOR=
         Write-Pass "the click moved the active pane from 1 to 0, the one row pane"
     } elseif ($after -eq "0") {
         Write-Pass "the one row pane is active after the click (was '$before')"
+    } elseif ([Environment]::OSVersion.Version.Build -lt 22000) {
+        # The click is an SGR report written into the client's pseudo console,
+        # and the inbox one of Windows 10 (19045) has no ConPTY mouse (#457).
+        Write-Skip "Windows 10 pseudo console hands the client no click (active '$before' then '$after')"
     } else {
         Write-Fail "the click did not reach the one row pane (active '$before' then '$after')"
     }
@@ -453,6 +463,7 @@ set NO_COLOR=
 # === SUMMARY =================================================================
 & $PSMUX -L $SOCK kill-server 2>&1 | Out-Null
 Start-Sleep -Milliseconds 400
+Remove-Item $work -Recurse -Force -EA SilentlyContinue
 
 Write-Host ""
 Write-Host "=========================================" -ForegroundColor Cyan

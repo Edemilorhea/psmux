@@ -35,7 +35,7 @@
 # WHAT ELSE IS TIMED HERE
 #
 #   variants     the split flags the deep cells do not cover: -f, -b, -bh, -bv,
-#                -l in cells and in percent (each checked to have produced the
+#                -l in cells and in percent, -p (each checked to have produced the
 #                size it asked for), a split issued in a ZOOMED window (checked
 #                to really be zoomed first) and a split that carries its own
 #                command. Five samples each
@@ -226,6 +226,8 @@ param(
     [int]$ColdLaunchBetweenMs = 300,
     [int]$ColdLaunchC4P50LimitMs = 150,
     [switch]$SkipColdLaunch,
+    # new-window -d / split -d, and new-window / splits with a client attached.
+    [switch]$SkipAttached,
     [string]$MetricsDir = ""
 )
 
@@ -298,6 +300,9 @@ $Sess = "gate"
 $PromptRe = 'PS [A-Z]:\\'
 
 function Remove-Namespace {
+    # CPU and peak working set of every psmux process of this run, read while
+    # they are still alive (see Add-PerfPsmuxUsage); lands in psmux_usage.
+    Add-PerfPsmuxUsage -Binary $Binary -NsPattern ([regex]::Escape($Ns))
     try { & $Binary -L $Ns kill-server 2>&1 | Out-Null } catch {}
     Start-Sleep -Milliseconds 400
     Get-ChildItem "$DataDir\$($Ns)__*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -518,11 +523,16 @@ function Test-ColdLaunchRun {
     $median = $s[[int][Math]::Floor(($s.Count - 1) / 2)]
     $list = (($c4 | ForEach-Object { [int]$_ }) -join ', ')
     Write-Perf ("{0,-18} med={1,6:N0} max={2,6:N0} ms  [{3}]" -f "cold c4 (human)", $median, $s[-1], $list)
-    if ($median -le $ColdLaunchC4P50LimitMs) {
-        Write-Pass ("cold launch creation 4 p50 {0:N0}ms is within {1}ms" -f $median, $ColdLaunchC4P50LimitMs)
-    } else {
-        Write-Fail ("cold launch creation 4 p50 {0:N0}ms exceeds {1}ms - the pool is too shallow for a few windows opened after launch  [{2}]" -f $median, $ColdLaunchC4P50LimitMs, $list)
-    }
+    # Judged like the other tails (Assert-Tail): hard on a quiet machine, a
+    # warning on a loaded one. Creation 4 is served by a spare the pool is
+    # still FILLING, so it waits out a cold pwsh start that a busy machine
+    # stretches no matter how deep the pool is: on 2026-11-10 at 92 percent
+    # total CPU the installed build read [868, 500, 691] ms here, while the
+    # same build reads 15 to 16 ms on a quiet box. A quiet run still fails the
+    # depth two defect (p50 791 ms) by five times the budget.
+    Assert-Tail ($median -le $ColdLaunchC4P50LimitMs) `
+        ("cold launch creation 4 p50 {0:N0}ms is within {1}ms" -f $median, $ColdLaunchC4P50LimitMs) `
+        ("cold launch creation 4 p50 {0:N0}ms exceeds {1}ms - the pool is too shallow for a few windows opened after launch  [{2}]" -f $median, $ColdLaunchC4P50LimitMs, $list)
     $all = @($runs | ForEach-Object { $_ } | Where-Object { $_ -ge 0 })
     $mx = ($all | Measure-Object -Maximum).Maximum
     Assert-Tail ($mx -le $MaxLimitMs) `
@@ -566,6 +576,10 @@ function Test-Variants {
         # through the same claim as a plain split and are budgeted like one.
         "split -l 10"    = @{ cmd = "split-window -v -l 10";  limit = $VariantP50LimitMs }
         "split -l 30%"   = @{ cmd = "split-window -h -l 30%"; limit = $VariantP50LimitMs }
+        # -p is the older percentage flag, still parsed by tmux next to -l
+        # (cmd-split-window.c args "...l:m:p:..."), and scripts written for
+        # tmux 2.x use it, so it is timed and size checked like -l N%.
+        "split -p 25"    = @{ cmd = "split-window -v -p 25";  limit = $VariantP50LimitMs }
         # A split issued while the window is ZOOMED. tmux unzooms first
         # (cmd-split-window.c, window_unzoom) and then splits, so this is the
         # unzoom plus resize of every pane plus the claim. It needs a window
@@ -604,8 +618,8 @@ function Test-Variants {
             # split under the wrong name, so the first sample of a sized cell
             # checks the new pane really got the size it asked for (within two
             # cells, for the border and percentage rounding).
-            if ($ms -ge 0 -and $i -eq 0 -and $cells[$label].cmd -match '-l (\d+)(%?)') {
-                $want = [int]$Matches[1]; $pct = ($Matches[2] -eq '%')
+            if ($ms -ge 0 -and $i -eq 0 -and $cells[$label].cmd -match '-([lp]) (\d+)(%?)') {
+                $want = [int]$Matches[2]; $pct = ($Matches[3] -eq '%' -or $Matches[1] -eq 'p')
                 $dim = if ($cells[$label].cmd -match '-h') { 'width' } else { 'height' }
                 $got = (Get-Text (Invoke-Psmux $inf.Port $inf.Key "display-message -p '#{pane_$dim} #{window_$dim}'")).Trim().Trim("'") -split '\s+'
                 if ($got.Count -ge 2) {
@@ -640,6 +654,101 @@ function Test-Variants {
     }
     Remove-Namespace
     Add-PerfLoadSample "after variants" | Out-Null
+}
+
+# ── creations the cells above do not cover: -d, and with a client attached ─
+#
+# `new-window -d` and `split-window -d` leave the active pane where it was, so
+# Measure-Creation's "the active pane changed" rule cannot see them. They are
+# timed by the pane list instead: the first pane id that was not there before
+# the command, to a prompt in that pane.
+#
+# Every cell above runs DETACHED: no client, so the server never builds or
+# pushes a frame. A user creates panes with a client attached, and then each
+# creation also pays a layout change, a frame and its draw. The attached cells
+# run the same creations with a client in its own console window.
+function Get-PaneIdSet {
+    param([int]$Port, [string]$Key)
+    $r = Invoke-Psmux $Port $Key "list-panes -a -F '#{pane_id}'"
+    return @($r.lines | ForEach-Object { $_.Trim().Trim("'") } | Where-Object { $_ -match '^%\d+$' })
+}
+
+function Measure-CreationNew {
+    param([int]$Port, [string]$Key, [string]$Cmd, [int]$TimeoutMs = 25000)
+    $before = Get-PaneIdSet $Port $Key
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Psmux $Port $Key $Cmd
+    if (-not $r.ok) { return @{ ms = -1; id = "" } }
+    $msg = ($r.lines -join " ")
+    if ($msg -match 'too small|no space|error|unknown command') { Write-Info "  creation refused: $msg"; return @{ ms = -1; id = "" } }
+    $id = ""
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        if (-not $id) {
+            $now = Get-PaneIdSet $Port $Key
+            $id = @($now | Where-Object { $before -notcontains $_ }) | Select-Object -First 1
+        }
+        if ($id -and ((Get-Text (Invoke-Psmux $Port $Key "capture-pane -p -t $id")) -match $PromptRe)) {
+            return @{ ms = $sw.Elapsed.TotalMilliseconds; id = $id }
+        }
+        Start-Sleep -Milliseconds $PollMs
+    }
+    return @{ ms = -1; id = $id }
+}
+
+function Add-CellResult {
+    param([string]$Label, [double[]]$T, [int]$Want, [int]$Limit)
+    $allSamples[$Label] = @($T | ForEach-Object { [math]::Round($_, 1) })
+    if ($T.Count -lt $Want) { Write-Fail "$Label - only $($T.Count) of $Want creations produced a pane"; return }
+    $st = Get-PerfStats $T 1
+    $list = (($T | ForEach-Object { [int]$_ }) -join ', ')
+    Write-Perf ("{0,-22} med={1,6:N0} p90={2,6:N0} max={3,6:N0} ms  [{4}]" -f $Label, $st.p50, $st.p90, $st.max, $list)
+    if ($st.p50 -le $Limit) { Write-Pass ("$Label p50 {0:N0}ms is within {1}ms" -f $st.p50, $Limit) }
+    else { Write-Fail ("$Label p50 {0:N0}ms exceeds {1}ms  [{2}]" -f $st.p50, $Limit, $list) }
+}
+
+function Test-DetachedAndAttached {
+    foreach ($mode in @("detached", "attached")) {
+        Write-Test "$mode creations x$VariantCount each: new-window -d, split -d$(if ($mode -eq 'attached') { ', new-window, split -v, split -h' })"
+        Remove-Namespace
+        $client = $null
+        try {
+            if ($mode -eq "attached") {
+                try { $client = Start-PerfConsoleProcess -FilePath $Binary -ArgumentList @("-L", $Ns, "new-session", "-s", $Sess) }
+                catch { Write-Fail "$mode - could not launch an attached client: $_"; continue }
+            } else {
+                Start-Process -FilePath $Binary -ArgumentList "-L", $Ns, "new-session", "-d", "-s", $Sess -WindowStyle Hidden | Out-Null
+            }
+            $inf = Wait-Registered
+            if ($null -eq $inf -or -not (Wait-FirstPrompt $inf.Port $inf.Key)) { Write-Fail "$mode - the test session never reached a prompt"; continue }
+            Start-Sleep -Milliseconds $SettleMs
+            $prefix = if ($mode -eq "attached") { "attached " } else { "" }
+            $cells = [ordered]@{ "new-window -d" = "new-window -d"; "split -d" = "split-window -d -v" }
+            if ($mode -eq "attached") {
+                $cells["new-window"] = "new-window"
+                $cells["split -v"] = "split-window -v"
+                $cells["split -h"] = "split-window -h"
+            }
+            foreach ($c in @($cells.Keys)) {
+                $t = @()
+                $killCmd = if ($cells[$c] -like "new-window*") { "kill-window" } else { "kill-pane" }
+                for ($i = 0; $i -lt $VariantCount; $i++) {
+                    $m = Measure-CreationNew $inf.Port $inf.Key $cells[$c]
+                    if ($m.ms -ge 0) { $t += $m.ms } else { Write-Info "  $prefix$c sample $($i + 1) produced no pane" }
+                    if ($m.id) { Invoke-Psmux $inf.Port $inf.Key "$killCmd -t $($m.id)" | Out-Null }
+                    Start-Sleep -Milliseconds 150
+                }
+                Add-CellResult -Label "$prefix$c" -T $t -Want $VariantCount -Limit $VariantP50LimitMs
+            }
+            if ($mode -eq "attached" -and $client -and $client.HasExited) {
+                Write-Fail "attached - the client exited during the run (exit $($client.ExitCode)), so these were not attached creations"
+            }
+        } finally {
+            Remove-Namespace
+            try { if ($client -and -not $client.HasExited) { Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    Add-PerfLoadSample "after detached and attached" | Out-Null
 }
 
 # ── new-session, with the warm server pool and without it ─────────────────
@@ -868,7 +977,7 @@ function Test-Resources {
     Remove-Namespace
     $client = $null
     try {
-        $client = Start-Process -FilePath $Binary -ArgumentList "-L", $Ns, "new-session", "-s", $Sess -PassThru
+        $client = Start-PerfConsoleProcess -FilePath $Binary -ArgumentList @("-L", $Ns, "new-session", "-s", $Sess)
     } catch {
         Write-Fail "resources - could not launch an attached client: $_"
         return
@@ -952,6 +1061,7 @@ Test-Cell -Label "split-window -v" -Cmd "split-window -v" -KillAfter
 Test-Cell -Label "split-window -h" -Cmd "split-window -h" -KillAfter
 if (-not $SkipColdLaunch) { Test-ColdLaunchRun }
 if (-not $SkipVariants) { Test-Variants }
+if (-not $SkipAttached) { Test-DetachedAndAttached }
 if (-not $SkipSessions) { Test-Sessions }
 if (-not $SkipKill)     { Test-Kill }
 if (-not $SkipResources) { Test-Resources }

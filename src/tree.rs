@@ -391,13 +391,90 @@ pub fn kill_leaf(node: &mut Node, path: &Vec<usize>) {
 /// Kill a node and all its child processes before dropping it.
 /// Uses platform-specific process tree killing to ensure all descendant
 /// processes (shells, sub-processes, servers, etc.) are terminated.
-pub fn kill_node(mut n: Node) {
-    match &mut n {
-        Node::Leaf(p) => { process_kill::kill_process_tree(&mut p.child); }
+///
+/// The node is already out of the layout, so the kill itself runs on the pane
+/// kill worker (`pane_kill`): a tree kill is two full process snapshot walks,
+/// 11 to 28 ms each on a busy machine, and doing them here held the server loop
+/// 50 to 100 ms on every `kill-pane` while tmux returns at once.
+pub fn kill_node(n: Node) {
+    match n {
+        Node::Leaf(p) => pane_kill::kill_in_background(p),
         Node::Split { children, .. } => {
-            for child in children.iter_mut() {
-                kill_all_children(child);
+            for child in children {
+                kill_node(child);
             }
+        }
+    }
+}
+
+/// The worker that kills a removed pane's process tree off the server loop.
+///
+/// One thread, fed in order, so a burst of kills cannot become a burst of
+/// threads. It runs the very same `kill_process_tree` (descendants leaf first
+/// in two passes, then the root, each guarded by creation time) and only then
+/// drops the pane, so the ConPTY is still closed after its processes are dead,
+/// as before. The pane keeps its `Child`, whose open process handle keeps the
+/// root's pid from being reused until the walk is over.
+pub mod pane_kill {
+    use super::process_kill;
+    use crate::types::Pane;
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+
+    enum Job {
+        Kill(Box<Pane>),
+        Flush(mpsc::Sender<()>),
+    }
+
+    fn worker() -> Option<&'static mpsc::Sender<Job>> {
+        static TX: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("psmux-pane-kill".into())
+                .spawn(move || {
+                    for job in rx {
+                        match job {
+                            Job::Kill(mut p) => {
+                                process_kill::kill_process_tree(&mut p.child);
+                                drop(p);
+                            }
+                            Job::Flush(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+    }
+
+    /// Kill `p`'s process tree on the worker, or right here when there is no
+    /// worker (its thread could not be started).
+    pub fn kill_in_background(p: Pane) {
+        let job = Job::Kill(Box::new(p));
+        let job = match worker() {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return,
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        if let Job::Kill(mut p) = job {
+            process_kill::kill_process_tree(&mut p.child);
+        }
+    }
+
+    /// Wait until every kill queued so far has run, up to `timeout`. Called
+    /// before the server exits: `process::exit` would otherwise end the worker
+    /// halfway and leave a queued pane's shell running.
+    pub fn flush(timeout: std::time::Duration) {
+        let Some(tx) = worker() else { return };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(Job::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(timeout);
         }
     }
 }
@@ -739,6 +816,9 @@ pub fn kill_all_children_batch(windows: &mut [crate::types::Window]) {
     if !all_children.is_empty() {
         process_kill::kill_process_trees_batch(&mut all_children);
     }
+    // Every teardown path runs this right before it exits: finish the panes
+    // already removed from the layout whose kill is still queued.
+    pane_kill::flush(std::time::Duration::from_secs(3));
 }
 
 /// Returns borders as (path, kind, idx, pixel_pos, total_pixels_along_axis).
@@ -876,7 +956,7 @@ pub fn prune_exited(
                         p.dead = true;
                         p.dead_info = Some(crate::types::DeadInfo {
                             status: status.exit_code(),
-                            time: chrono::Local::now(),
+                            time: jiff::Timestamp::now(),
                         });
                         dead_ids.push(p.id);
                         (Some(Node::Leaf(p)), 1)
@@ -891,6 +971,11 @@ pub fn prune_exited(
                         // processes (see AppState::kill_descendants_on_exit).
                         if kill_descendants {
                             crate::platform::process_kill::kill_process_tree(&mut p.child);
+                        } else {
+                            // The pane's armed job would end them all the same
+                            // when the pane is dropped below.
+                            #[cfg(windows)]
+                            portable_pty::win::release_pane_job(p.child.as_mut());
                         }
                         (None, 0)
                     }
@@ -1315,6 +1400,33 @@ fn focus_pane_by_id_inner(app: &mut AppState, pid: usize, update_mru: bool) {
     }
 }
 
+/// Bring floating pane `fi` of `win` to the front, the end of `floating`
+/// (drawn last, hit first), keeping `floating_focus` on the pane it named.
+/// Returns its new index. tmux moves a floating pane to the head of the
+/// window's z-index when it becomes the active pane
+/// (`window_redraw_active_switch`, window.c), which `select-pane` and a
+/// press on it both do.
+pub fn raise_floating(win: &mut crate::types::Window, fi: usize) -> usize {
+    let last = win.floating.len().saturating_sub(1);
+    if fi >= last {
+        return fi;
+    }
+    let focused = win.floating_focus.and_then(|i| win.floating.get(i)).map(|fp| fp.id);
+    let fp = win.floating.remove(fi);
+    win.floating.push(fp);
+    win.floating_focus = focused.and_then(|id| win.floating.iter().position(|fp| fp.id == id));
+    last
+}
+
+/// `select-pane -t %pid` on a floating pane of the active window: bring it to
+/// the front (see [`raise_floating`]). Nothing for any other pane.
+pub fn raise_floating_by_id(app: &mut AppState, pid: usize) {
+    let win = &mut app.windows[app.active_idx];
+    if let Some(fi) = win.floating.iter().position(|fp| fp.id == pid) {
+        raise_floating(win, fi);
+    }
+}
+
 /// The window and index of floating pane `pid`, if it is one.
 pub fn find_floating_by_id(app: &AppState, pid: usize) -> Option<(usize, usize)> {
     app.windows.iter().enumerate().find_map(|(wi, w)| {
@@ -1474,6 +1586,10 @@ fn has_any_exited(node: &mut Node) -> bool {
 }
 
 pub fn reap_children(app: &mut AppState) -> io::Result<(bool, bool, bool)> {
+    // A pane or a window that exits moves the focus without the switch the
+    // focus commands go through: the mode goes with the pane, and the pane
+    // that gets the focus brings its own back (copy_mode::remove_keeping_modes).
+    let focused = crate::copy_mode::active_pane_id(app);
     let global_remain = app.remain_on_exit;
     let kill_descendants = app.kill_descendants_on_exit();
     let mut newly_dead: Vec<usize> = Vec::new();
@@ -1546,6 +1662,12 @@ pub fn reap_children(app: &mut AppState) -> io::Result<(bool, bool, bool)> {
     // (server-fn.c:395-417, PANE_STATUSDRAWN).
     for pane_id in newly_dead {
         crate::server::helpers::write_remain_on_exit_text(app, pane_id);
+    }
+    if any_pruned {
+        crate::copy_mode::forget_dead_clocks(app);
+        if !app.windows.is_empty() {
+            crate::copy_mode::retarget_mode_to_active_pane(app, focused);
+        }
     }
     Ok((app.windows.is_empty(), any_pruned, any_newly_dead))
 }

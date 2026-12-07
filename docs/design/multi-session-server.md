@@ -512,7 +512,8 @@ had it: the switch is never planted in it.
 window or pane of another session, `choose-tree` and the session chooser;
 `rename-session`;
 cross session move-window/join-pane/swap-pane/link-window and session groups
-(`new-session -t` is refused); `new-session` from a hook, binding or prompt;
+(`new-session -t` is refused; control mode and `new-session -t` from the CLI
+came later, see section 11, step 3 item 2);
 run-shell, if-shell, source-file, buffers, popups, menus and the rest of the
 command set (refused with the unknown command reply); `update-environment` from a
 later session's client (panes inherit the server's start environment); warm
@@ -520,7 +521,9 @@ spares inside the process; and per session status-interval hooks. A command run
 from inside the loop (a hook, the config) that targets ANOTHER session of the
 same server goes over TCP to that session's listener, which this same loop
 serves, so it waits for its reply timeout; the server wide writes are delivered
-from connection threads for exactly that reason. The config is loaded once per
+from connection threads for exactly that reason. A hook's `set` of a user
+option of a different session is different in some conditions. The known
+differences below give these conditions. The config is loaded once per
 session (as each per session server loads it), so a config's `run-shell` runs per
 session.
 
@@ -529,6 +532,83 @@ unsupported command answers `ERROR: unknown command: <name>`; whether the CLI th
 exits 1 depends on that command's CLI path, exactly as for any `ERROR` reply
 today. A crash that `catch_unwind` cannot catch (stack overflow, abort, a native
 fault) ends every session of the namespace (section 8).
+
+A line on a connection for one command to the `listener` of session A can name
+session B, for example `server-info -t B:` or `info -t $1`. The `listener` then
+sends the line to B before the alias changes it to `show-messages`, and the
+summary shows B. The same target with `show-messages` or `showmsgs` shows A.
+
+The `uptime` line shows the time since the `created_at` value of the session.
+Each session in the `shared` mode uses the value from its `AppState`. Two
+sessions can show the same `uptime`. All sessions of the `shared` server show
+the same `pid`.
+
+A hook's `new-session` makes its session after the hook, in the same loop cycle
+or in the next cycle. Thus a subsequent command of the same hook cannot find the new session.
+The session is always made as with `-d`, and the client stays in its session.
+When the start is correct, no message shows, as in `tmux` without `-P`. The
+`per-session` mode shows `created session 'NAME'`.
+
+When the start is not correct, the error shows on the status line of the hook's
+session at the next frame of that session. With no `-c` or a relative `-c`, the
+start directory of the hook's session must be an absolute directory that is on
+the disk. If it is not, the start gives an error, but the `per-session` mode
+makes the session.
+
+A hook of A can set a user option of a different session B, or remove it with
+`-u`. The command then operates on the state of B in the loop, after the
+request of A. This occurs only when the command agrees with all of these
+conditions, after psmux changes the target `B`, `B*` or `=B` to `B:`:
+
+- The command is `set` or `set-option`, with no flags other than `-t`, `-q`
+  and `-u`.
+- The command has one `-t`, and its target names only the session, for
+  example `B` or `B:`.
+- The option name starts with `@`, has one or more ASCII letters, numbers,
+  `_` or `-` after it, and is not `@plugin`.
+- The command has no value with `-u`, and one value without `-u`.
+- No word has a space, a quote, `;`, `\` or `#`, and the value does not start
+  with `-`.
+- The words have one space between them.
+
+Two such commands for B in one hook keep their sequence, thus
+`set -t B: @x 1 \; set -t B: @x 2` gives `2` on B. If B stops before the loop
+gets to the command, the command does not operate.
+
+The loop operates these commands at four points of each cycle. The part of the
+cycle between two such points is an interval. An interval is one request, the
+`upkeep` of all the sessions, or all the session starts in the queue of the
+hooks. When a command for B goes to the control port of B, each subsequent
+command for B in the interval also goes to the port. This occurs also when the
+command agrees with the conditions.
+
+Thus the two commands of `set -t B: @x "a b" \; set -t B: @x c` go to the
+port, as before. An interval can hold more than one hook. If a hook sends a
+command for B to the port, a `set` for B in a subsequent hook of the interval
+also goes there.
+
+The errors of other commands for a different session show where they showed
+before. For example, the hook `kill-window -t B:9 \; set -t B: @x 1` shows
+`can't find window: 9` on the status line of B, and the `set` also sets `@x`
+on B. In `tmux`, the error stops the remaining commands of the group
+(`cmd-queue.c`).
+
+Other commands for a different session keep the previous path through the
+control port of that session. These include `new-window`, `split-window`,
+`send-keys`, each server wide write, and each other `set`. Such a command can
+operate after a subsequent command of the same hook.
+
+A command for B on the port can come from one interval, and a `set` for B in
+the loop from a subsequent interval. These two commands can operate in the
+opposite sequence. This also applies to a server wide write and to a command
+from a thread other than the loop. This can change the result when they write
+or read the same option.
+
+This also applies to a hook of B that the command on the port starts. For
+example, the hook of one request sends
+`new-window -t B:`, the `after-new-window` hook of B sets `@x`, and the hook of
+the next request sends `set -t B: @x c`. The `set` can operate before the hook
+of B, and then B keeps the value from the hook of B.
 
 **Measured** (`tests/perf_issue798_shared_vs_per_session.ps1`, 5 rounds of three
 `new-session -d` in a fresh namespace, Windows 11 26200, metrics JSON in
@@ -589,7 +669,8 @@ Gate: section 7 in full, twice (both modes), plus the shared mode only suites.
 * `move-window -s A:2 -t B:` moves the `Window` between two `AppState`s in one
   process. Ids are kept.
 * `join-pane`, `swap-pane`, `break-pane` between sessions of one shared server become
-  in process tree moves. The proxy remains only for moves between different servers
+  in process tree moves (done in round 23, section 11 step 3 item 5). (Their forms inside one session, and move-window and
+  swap-window inside one session, are served since round 22, see section 11.) The proxy remains only for moves between different servers
   (different namespaces, or a mixed namespace), and only after its stage 0 bug fixes.
 * Parity suites: tmux 3.4 transcripts of each command and its error strings.
 
@@ -600,7 +681,9 @@ Gate: section 7 in full, twice (both modes), plus the shared mode only suites.
   refactor (653 `app.windows` sites) and lands only after stage 2 has shipped.
 * `link-window` and `unlink-window` with tmux semantics; `window_linked_sessions`
   becomes a real count.
-* Session groups (`new-session -t`) share winlinks.
+* Session groups (`new-session -t`) share winlinks. A first slice without the
+  slab is in (section 11, step 3 item 2): the group's windows live in one
+  member and are lent to the member a request runs for.
 * `switch-client -t`, `-n`, `-p`, `-l` and `choose-tree` switch sessions inside the
   server; the `SWITCH` reconnect remains for targets on other servers.
 
@@ -789,6 +872,10 @@ Step 3, the next one, each item its own PR and still entirely behind the switch:
      selected there by the destination's own copied arm (its hooks fire
      there), then the client switches as for a session target. A target
      that does not resolve is the error, and nothing changes anywhere.
+   * A hook's `set` of a user option of a different session can operate on
+     that session in the loop (`set -t B: @x 1`). The known differences give
+     the conditions. Most other commands of a hook for a different session go
+     to the control port of that session.
    * `new-session` from a binding or the prompt: the protocol handler runs it
      on a connection thread and starts `psmux server -s NAME ...` as a per
      session server would; inside the shared server `check_server_start`
@@ -807,18 +894,17 @@ Step 3, the next one, each item its own PR and still entirely behind the switch:
      (one more loopback hop per frame, and `#{client_pid}` and the read
      only check would have to be carried over), or a narrow hook in
      `connection.rs`.
-   * Commands the in server route runs in place rather than sending them to
-     the listener (`set -t B: ...`, `kill-window -t B:1`, ...) from a hook:
-     they act on, or fail in, the hook's own session.
-   * `new-session` from a hook: it runs on the loop thread, and the in
-     server route then waits for the new session's files, which only that
-     same thread can make. It stays refused (`new-session from a hook or the
-     config is not supported yet`). It needs a narrow hook in `commands.rs`
-     that hands the arguments to the shared server.
+   * `new-session` from a hook: the call in `commands.rs`
+     (`queue_loop_start`) puts the start in a queue of the loop. The loop
+     makes the session after the hook, in the same loop cycle or in the next
+     cycle. Thus the loop
+     thread does not wait for a session that it must make, and the start is
+     not stopped.
    * The config: on the shared server its command lines do not run at all,
      not even for their own session (`config.rs` keeps no startup source
      job for the shared server, and the shared loop runs none), so there is
-     nothing to route yet. That belongs with source-file in item 3.
+     nothing to route yet. That belongs with source-file in item 3 (source-file
+     itself is served since round 21; the startup config's commands are not).
 
    Also in this sub step: a one shot `copy-mode` was refused by the router
    although the dispatcher had its arms, so `copy-mode -t =a:` left
@@ -839,6 +925,138 @@ Step 3, the next one, each item its own PR and still entirely behind the switch:
    | `send-keys` echo seen by `capture-pane` | 44 / 47 | 36 / 39 |
 2. Control mode (`-C`/`-CC`) on the shared server, with `%sessions-changed` to
    every control client on create and destroy (section 6, stage 1 list).
+
+   **Sub step 2a (implemented, round 20): session groups and control mode
+   clients.** Moved up for a real workload on #798 (an agent dashboard whose
+   desktop and phone views each look at a different window of one session,
+   through grouped sessions and a `-CC` client). Measured before it on master
+   (shared mode, `-L` namespace): `new-session -d -t a -s b` and
+   `new-session -d -t a` exited 1 with `session groups are not supported by
+   the shared server yet`; `ls -F '#{session_grouped} #{session_group_size}'`
+   said `0 0`; `psmux -CC attach -t a` got the opening `%begin/%end` and then
+   `%exit` with no reply to its command (the router refused the `CONTROL`
+   opening); `-CC new-session` exited 1 with `control mode (-C/-CC) is not
+   supported by the shared server yet`.
+
+   tmux parity (session.c `session_group_*`, cmd-new-session.c,
+   server-fn.c, format.c, read from the tmux source):
+
+   | | tmux | shared mode now |
+   |---|---|---|
+   | `new-session -t A` | joins A's group, made and named after A when A has none | same |
+   | `-t` naming no session | joins, or starts, the group of that name (the new session spawns its own window) | same |
+   | name without `-s` | `<group>-<session id>` | same |
+   | invalid group name | `invalid session group name: X` | same (empty, `:` or `.`) |
+   | window list | shared: one set of winlinks per member, synchronized | shared: one `Vec<Window>`, lent |
+   | window ids, panes | the same in every member | same |
+   | current window, last window | per member | per member, kept by window id |
+   | new-window / kill-window in one member | in every member | same |
+   | member whose current window is killed | its last window, else the previous one, else the next | same (`groups::fix_position`) |
+   | session name, options, hooks, environment | per member | per member (each an `AppState`) |
+   | kill-session of one member | the others keep every window | same |
+   | the windows run out | every member ends (`server_destroy_session_group`) | same |
+   | a group of one | kept until its last member ends | same |
+   | `ls` | `(group NAME)` after the date | same |
+   | `session_grouped`, `session_group` | 1, the name | same |
+   | `session_group_size`, `_list`, `_attached`, `_attached_list`, `_many_attached` | over the members | same, in `ls -F`, `display -p` and the other format requests |
+   | `kill-session -g` | kills the whole group | same (round 21) |
+   | window size with two clients of different sizes | over every session that has the window | the latest resize wins (as `window-size latest`) |
+
+   How, all in `src/server/shared/`: `groups.rs` (pure: membership, the
+   position fix up, naming, the group formats) and `server.rs`. A window owns
+   its ConPTY, so it cannot sit in two `AppState`s; the group's windows stay in
+   one member, the holder, and `run_in` lends them to the member a request,
+   the loop's upkeep or a hook's line runs for (as the server already lends
+   its id counters and buffers), then gives them back and moves every other
+   member's current and last window to where their windows went. The per pane
+   passes (colours, device replies, the data ready work) run once, for the
+   holder. A member that ends gives the windows to the next member first;
+   when they run out, every member ends. The per session format code cannot
+   see the group (it answers `session_group_size` 1), so the format requests
+   of a grouped session have the group values put in as text first
+   (`groups::group_fmt`).
+
+   Control mode: the router hands a `CONTROL`, `CONTROL_QUIET` or
+   `CONTROL_NOECHO` opening to the per session handler, the control requests
+   (`ControlRegister`, `ControlDeregister`, subscribe, pause and continue,
+   `ControlClientResize`) have copied arms, and the loop's
+   `flush_control_output` (a copy of `control::flush_pane_output` for many
+   sessions) drains each pane's ring once per pass and sends its `%output`
+   to the control clients of every session that shows the pane. A control
+   client of a session that ends gets `%exit`. `psmux -CC new-session [-t
+   ...]` makes the session and then runs `psmux -CC attach -t NAME`.
+
+   Tests: `tests/test_issue798_shared_session_groups.ps1` (59 checks: CLI,
+   TCP, two `-CC` clients on two members switching windows independently,
+   `%output` and `%window-add` fanned out to both, an attached TUI client per
+   member in a conhost window, kill-session of the holder, a group of one,
+   groups by name, the group ending) and
+   `tests-rs/test_issue798_shared_session_groups.rs` (13 unit tests).
+
+   Measured (`tests/perf_issue798_shared_ops.ps1`, 16 runs, master build and
+   this build interleaved twice, on a host busy with other work, so every
+   number is higher than the table in item 1): shared mode p50 for
+   `new-session -d` 64 and 95 ms on master against 71 and 91 ms now,
+   `new-window -d` 62 / 47 against 47 / 62, `split-window -d` 63 / 48 against
+   47 / 63, `send-keys` echo 92 / 74 against 86 / 66. No difference shows
+   above the noise; an ungrouped session pays one map lookup per request.
+
+   **Sub step 2b (implemented, round 21): groups from inside, and
+   `kill-session -g`.** Measured on master first (shared mode,
+   `tests/test_issue798_shared_group_inside.ps1`, 13 of 27 checks failed):
+   a binding's or the prompt's `new-session -d -t A -s G1` exited quietly
+   and made G1 in NO group (one `cmd` window of its own, `session_group`
+   empty), because the protocol handler takes `-t` off the arguments before
+   its arm runs, so the `SetSessionGroup` branch was never reached; a hook's
+   `new-session -t` was made ungrouped the same way by the in server arm
+   (commands.rs), which skipped the `-t`; and `kill-session -g` ended only the
+   target, from the CLI, a binding and a hook alike (every route sends a bare
+   `kill-session`).
+
+   Now, still only under the switch:
+
+   * `new-session -t` on a connection thread (a binding or the prompt) is
+     made through the server's control listener exactly as the CLI's is
+     (`create_grouped_session`), and without `-d` the client switches to it;
+     on the loop thread (a hook) it is queued for the loop with its group
+     (`queue_grouped_start`), as a hook's ungrouped start already was.
+   * `kill-session -g` (tmux `aCgf:t:`, cmd-kill-session.c): the route that
+     ends the session marks it, by name; when the loop ends that session it
+     also ends every other member of its group (`end_group_members`). `-a`
+     and `-C` win over `-g`, as in tmux. A session in no group ends alone. A
+     mark nobody used (the kill was refused) lapses after 5 s. The CLI sends
+     `kill-session -g` instead of `kill-session` only when `-g` is given AND
+     the switch says shared.
+
+   The hooks this needs outside `src/server/shared/`, each returning at its
+   first check in a per session server (`IN_SHARED_SERVER` is false there):
+   the new-session and kill-session arms of `commands.rs` and of
+   `connection.rs`, and in `main.rs` the CLI's kill-session line (the same
+   bytes as master unless `-g` is given under the switch). The commit audit
+   in `tests/test_issue798_shared_server.ps1` lists them.
+
+   Tests: `tests/test_issue798_shared_group_inside.ps1` (27 checks: binding,
+   prompt with and without `-d`, hook, group sizes, `-g` on an ungrouped
+   session, from a binding, the CLI and a hook, a plain kill-session of a
+   member, the default mode) and `tests-rs/test_issue798_shared_group_inside.rs`
+   (8 unit tests: the getopt reading of `-g`/`-a`/`-C`/`-t`, the marks, the
+   CLI line in every mode, nothing taken outside the shared server).
+
+   Still not done for groups and control mode:
+
+   * A one shot `new-session` line sent to a session's listener (not the
+     CLI, which works) is still `unknown command` in shared mode.
+   * `%sessions-changed` to the control clients of the OTHER sessions on
+     create and destroy; `%subscription-changed` (the subscriptions are
+     stored, but the loop does not check them yet). Left for a later round:
+     they need the loop to walk every session's control clients on each
+     create and destroy, and a subscription check pass, which is more than a
+     small step.
+   * Window size over every member's clients (tmux), instead of the latest
+     resize. Left for a later round: it touches the resize path every
+     attached client takes, so it wants its own measured step.
+   * `link-window`, and windows shared between sessions that are not grouped,
+     still wait for the slab (stage 3 above).
 3. The rest of the command set, each a copied arm with its test. Done so far
    (copied arms, `tests-rs/test_shared_dropped_requests.rs` and
    `tests/test_shared_dropped_requests.ps1`): select-layout, next-layout,
@@ -848,24 +1066,233 @@ Step 3, the next one, each item its own PR and still entirely behind the switch:
    load-buffer, clear-history and respawn-pane, from an attached client and as
    one shot commands. Buffers are server wide, as in tmux (#925): the server
    keeps one set and lends it to a session for each request, as it lends the
-   id counters (`src/server/shared/buffers.rs`).
+   id counters (`src/server/shared/buffers.rs`). A `show-messages`, `showmsgs`,
+   `server-info` or `info` line on a connection for one command shows the
+   summary of the session. The `dispatch.rs` file had the arm, but `router.rs`
+   stopped the line.
+
+   Second batch (round 16), again copied arms only: respawn-window,
+   resize-window, find-window, list-clients (`-F`, `-f` too) and
+   refresh-client, from an attached client and as one shot commands. Measured
+   on master first (shared mode): find-window, respawn-window, list-clients
+   and refresh-client answered `unknown command`, and `resize-window -x 90 -y
+   20` exited 0 while the window stayed 120x30. list-clients lists the
+   clients of the session it runs in, as a per session server does; the CLI
+   already asks each session for a bare `list-clients`, so the output is the
+   same as the default mode's. A one shot `refresh-client -C/-B/-A/-f` stays
+   the handler's own `not a control client` error, as in the default mode.
+   show-window-options was never refused as a one shot command (the handler
+   sends `ShowWindowOptionsFor`, which step 2 already served); only the old
+   `ShowWindowOptions` request, which nothing sends any more, still has a name
+   in `refused.rs`.
+
+   Several namespaces side by side (`tests/test_issue798_multi_namespace_shared.ps1`):
+   two `-L` namespaces in shared mode with the same session names, next to a
+   namespace in the default mode, in one data directory. Each shared namespace
+   has one process and its own marker, every session its own port, key and
+   files, names never resolve across namespaces, send-keys, capture-pane,
+   attach, switch-client, kill-session and kill-server stay inside their
+   namespace, and the default namespace keeps one server per session. Nothing
+   needed fixing.
+
+   Many servers, each with many sessions (round 21,
+   `tests/test_issue798_multi_server_multi_session.ps1`, 59 checks, all
+   passing on master and on this round's build): three shared `-L`
+   namespaces whose first sessions start at the same moment (twelve
+   concurrent `new-session`, four per namespace) get exactly one server each
+   with all four sessions; a namespace switched by its config file
+   (`set -s server-mode shared`) runs its own single server beside them; two
+   `-S` paths in shared mode are two more servers; names never cross between
+   any of the six (`has-session`, `attach -t`, `switch-client -t`), send-keys
+   and capture-pane reach only their own server, a command typed inside a
+   pane answers from that pane's server and `switch-client` there moves only
+   that namespace's client, `kill-session` and `kill-server -L x` / `-S p`
+   leave every other server, its sessions, files and attached clients
+   intact, a killed namespace restarts with a fresh shared server, and the
+   default namespace gains no process and no file. Nothing needed fixing.
+   Seen on the way, the same in the default mode, so not a shared mode bug
+   and left alone: `psmux ls` typed inside a `-L` pane does not find its
+   namespace (display-message there does).
+
+   source-file (round 21, `src/server/shared/source.rs`). Measured on master
+   first (shared mode, `-L` namespace): `source-file f` from the CLI, `-t B`,
+   `if-shell ... "source-file f"` and a line on a session's listener all
+   answered `unknown command: source-file`; a binding or the prompt put `not
+   supported in shared server mode yet: source-file` on the status line. Only
+   the startup config's own `source-file` lines worked (the config parse reads
+   them in place). Now the shared server runs a sourced file exactly as a per
+   session server does (the copied SourceFile, SourceReplay and SourceJobDone
+   arms: the lines before the first command in place, the rest in file order
+   by a source job), plus what many sessions need:
+   * tmux keeps one copy of the global options, hooks, environment and key
+     tables. Every server wide write the parse applies in place (`set -g`,
+     `setw -g`, `set-hook -g`, `setenv -g`, `bind`, `unbind`, in the file, in
+     a nested file, in an `if-shell` branch, before or after the first
+     command) is noted on the loop thread (`shared::note_config_line`, the one
+     hunk outside `src/server/shared`: a call in `config::parse_config_line`
+     that returns at its first check outside the shared server), sent to every
+     other session and kept for sessions made later, before the source goes on
+     or answers its client. A session option (`set` without `-g`) stays in the
+     sourcing session, as in tmux.
+   * The source job's commands reach the session's listener with a
+     `SOURCE-JOB` / `CURRENT-FILE` header; `router::parse_opening` reads those
+     as header lines, so each command is checked and routed like any other
+     line (a refused command in a file is that line's `unknown command`
+     error, and the rest of the file still runs). Their `CtrlReq::InFile`
+     wrapper, which the shared loop dropped, is unwrapped as run_server does.
+   * Every route: the CLI (`-t`, `-q`, `-n`, globs, nesting, a file that
+     sources itself, a bad line's error and exit code, all worded as the
+     default mode), a line on a listener, `if-shell`, a command list, a hook,
+     a key binding, the prompt and a `-CC` client
+     (`tests/test_issue798_shared_source_file.ps1`).
+   Not the same yet: sourcing the startup config again (`bind r source-file
+   ~/.psmux.conf`) resets the key tables to the defaults in the sourcing
+   session only, as a per session server does for itself; the other sessions
+   get the file's bindings but keep any binding the file no longer makes.
+   And the startup config's commands (not its options and bindings) still do
+   not run in shared mode: tmux runs them once per server, the default mode
+   once per session, so it needs a decision first.
+
+   Also in round 21, found by the command sweep
+   (`tests/test_issue798_shared_command_sweep.ps1`: every command name of the
+   default mode's `list-commands`, bare, from the CLI and as a line on a
+   session's listener, in both modes): resize-pane, display-panes,
+   clock-mode, send-prefix, command-prompt, choose-tree, choose-client and
+   the `has` alias had copied arms but were refused as lines (a script, a
+   hook, a sourced file); they are served now, and list-commands got its
+   copied arm. Each answers as in the default mode and leaves the same state.
+
+   Moves inside one session (round 22, `src/server/shared/moves.rs`,
+   `tests/test_issue798_shared_inside_moves.ps1`). Measured on master first
+   (shared mode, `-L` namespace): break-pane, join-pane, move-pane,
+   swap-window and move-window answered `unknown command: NAME` from the CLI
+   and as a line on a session's listener, and a binding or the prompt put `not
+   supported in shared server mode yet: NAME` on the status line;
+   `rename-session` from the CLI exited 0 and renamed nothing (its line was
+   refused, and the CLI does not read the reply), and from a hook it renamed
+   the session in memory only, so `ls`, `has-session` and `attach` kept the
+   old name. Now:
+   * break-pane, join-pane, move-pane, swap-window and move-window run with
+     the default mode's arms (copied into `dispatch.rs`) and every flag the
+     default mode reads (`-a -b -d -P -F -n -s -t`, `-h -v -l`, `-k -r`), with
+     the same replies, errors and hooks (after-break-pane, after-join-pane,
+     after-swap-window), from the CLI, a line on a listener, a hook, a key
+     binding, the prompt (prefix ! too) and a `-CC` client. A grouped
+     session's move shows in every member.
+   * One whose `-s` or `-t` names ANOTHER session of the server (an explicit
+     session part: `B:1`, `=B:`, `$2:0`) is stage 2 and keeps the error it had:
+     `unknown command: NAME` on a line (`moves::cross_session_in_line`,
+     checked where the router checks a line, aliases applied), the status line
+     message for an attached client (`moves::cross_session_name`), and the
+     CLI's own `cross-session join-pane failed` for join-pane.
+   * rename-session is the registry rename of the default mode (copied arm):
+     the `.port`, `.key`, `.sid`, `.pid` and `.act` files move, a duplicate is
+     `duplicate session: NAME` and renames nothing, after-rename-session fires
+     and a `-CC` client of the session gets `%session-renamed`. What the loop
+     keeps per session follows it (`server::follow_rename`): the single name
+     guard (so the old name can be made again at once) and the session's peer
+     entry (name, base, and the job identity its connections hand their jobs).
+     `rename-session -t B NAME` sent to A's listener renames B, as in tmux
+     (`route.rs` reads its `-t` as a session). A grouped session keeps its
+     group's name, as in tmux: after `rename-session -t A A5` the group is
+     still `A`, `#{session_group_list}` shows `A5`, and `new-session -t A`
+     joins the group by its name. The hook route in `commands.rs` (the one
+     hunk outside `src/server/shared`, inside its `in_shared_server_process()`
+     branch) sends the rename to the listener instead of renaming in memory.
+   Seen on the way, the same in the default mode, so left alone: a `-CC`
+   client's `move-window` is `unknown command` (the control handler has no
+   move-window arm in either mode).
+
+   Round 22 (`tests/test_issue798_shared_menus_shell.ps1`). Measured on master
+   first (shared mode): run-shell, if-shell, wait-for, pipe-pane, display-menu,
+   display-popup, choose-buffer and customize-mode as a line on a session's
+   listener all answered `unknown command: <name>`, and so did the CLI's
+   pipe-pane and display-popup. They are served now, as the default mode
+   serves them (copied arms, and the popup close and pipe-pane pumps of
+   run_server's loop in `upkeep`), plus what many sessions need:
+   * run-shell's job runs as the session it was sent to: `#{session_name}`,
+     its environment, and a `psmux` it runs reaches that session (the job
+     identity `serve_session_connection` already set). From a line, a
+     binding, the prompt, a hook and a `-CC` client.
+   * if-shell on a listener: the router reads its branches (flags, `-t`,
+     `{ }` blocks, aliases, a branch's own if-shell) and refuses the line
+     when either branch names a command the shared server does not run, so
+     the branch the protocol handler runs in place cannot skip the check.
+   * wait-for: one channel table for the server (`shared::wait_for`), as tmux
+     keeps one per server, never shared with another namespace's server.
+     Not the same as tmux yet, in both modes: `wait-for ch` does not block
+     (run_server registers no waiter, and the CLI reads the reply with a 3 s
+     bound), so there is nothing for `-S` to wake. Making it block needs the
+     CLI and the protocol handler, outside `src/server/shared`, and the same
+     change in the default mode: an owner decision.
+   * a menu item naming a command the shared server does not run puts the
+     refusal on the status line instead of running it in place; a menu
+     item's server wide writes (`set -g`, `bind`) reach every session.
+   * a customize-mode edit or reset is a global write: every other session
+     gets it, and sessions made later (`set -g`, `set -s` for a server option).
+   * choose-buffer lists the server's one set of buffers.
+   Seen on the way, the same in the default mode, so left alone: pipe-pane is
+   not a control mode (`-CC`) command, and `#{pane_pipe}` is always 0.
+   Open, measured on master too: a server wide write that the protocol
+   handler runs in place for an attached client (`set -g` from a key binding
+   or the prompt) reaches only that client's session; a line, the CLI, a
+   sourced file and now a menu item reach every session. An if-shell line on
+   a listener whose chosen branch is such a write is in the same class (its
+   branch is not known before the condition runs). One fix for the class
+   (the shared dispatch spreading a global SetOption, SetHook, BindKey and
+   SetEnvironment request it serves) is the next step.
 
    Still refused. A one shot command gets `unknown command`; an attached client's
    binding, prompt or menu puts `not supported in shared server mode yet: <name>`
    on that session's status line instead of doing nothing (`refused.rs`):
-   break-pane, join-pane, new-pane (floats), respawn-window, resize-window,
-   pipe-pane, move-window, swap-window, link-window, unlink-window,
-   find-window, rename-session (the registry rename), `new-session -t` (groups),
-   choose-buffer, display-menu, display-popup, customize-mode, list-clients,
+   new-pane (floats), link-window, unlink-window,
    detach-client (`-a`, `-s`, another client), lock-client, suspend-client,
-   refresh-client, source-file, show-messages, show-window-options,
-   list-commands, the prompt history commands, run-shell and wait-for. The
-   requests the server sends itself (finished config jobs, cross session
+   `refresh-client -f` from an attached client, the prompt
+   history commands. The
+   `router.rs` file also stops the internal request `__config-warnings`. An
+   attached client sees the name `show-messages` in the status line message for
+   this request. The requests the server sends itself (finished config jobs, cross session
    forwarding, control mode bookkeeping) are dropped silently, as before.
+   `tests-rs/test_issue798_shared_source_file.rs` keeps this list equal to
+   what the router refuses.
 4. Spare panes inside the shared process, so a new session's first pane is not a
    cold spawn.
-5. Then stage 2 of the plan: cross session move-window/join-pane/swap-pane as in
-   process moves.
+5. Stage 2 of the plan (round 23, `src/server/shared/across.rs`): move-window,
+   swap-window, join-pane, move-pane, swap-pane and break-pane between two
+   sessions of one shared server are in process moves. The loop takes the
+   source window out of the source session, lends it to the destination
+   session at a free index past its windows, and runs the request there
+   through the destination's own copied arm with the source rewritten to the
+   lent window's `@id` or the pane's `%id`, so flags, errors, hooks, `-P`
+   formats and selection are those of the command inside one session. Then it
+   settles: a move-window that succeeded leaves the window in the
+   destination; a swap-window that succeeded sends the swapped window to the
+   source's index; anything else sends the lent window back where it was,
+   unless its last pane was taken. Window and pane ids and the pane processes
+   do not change. A session whose last window goes ends (tmux
+   server_destroy_session_group); `window-linked` fires in the destination,
+   `window-unlinked` in the source; control clients of both get
+   `%window-add` / `%window-close` from the window list diff (a lend is not
+   announced). Between two members of one group a pane command runs inside
+   the group; move-window and swap-window are tmux's "sessions are grouped"
+   refusals. A hook's, binding's, menu's or the prompt's move whose `-t`
+   names another session runs from its own session with its source spelled
+   out (tmux reads a missing `-s` as the current window or pane of the
+   session the command runs from). join-pane, move-pane and break-pane lines
+   are routed to the session their `-t` names; the CLI's join-pane sends the
+   line to the server instead of building a proxy pane when one live shared
+   server holds both sessions (`shared::cli_join_in_process`, the only hunk
+   outside `src/server/shared`, inert without a shared marker). The members
+   of a group now also share one set of window numbers (`run_in` copies the
+   numbers of the member that ran a request to the others); master gave K
+   `0 1 2` and K2 `0 5 8` after a new-window and a move-window in K2.
+   Tests: `tests-rs/test_issue798_shared_cross_moves.rs`,
+   `tests/test_issue798_cross_session_moves.ps1`.
+
+   Still not done: link-window and unlink-window (one window shown by two
+   sessions that are not grouped) need the window in two `AppState`s at once,
+   which is stage 3's window slab; a session of another namespace is another
+   server and stays unreachable, as in tmux.
 
 The original stage 0a text, for the record:
 

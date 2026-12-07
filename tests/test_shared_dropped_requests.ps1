@@ -1,8 +1,9 @@
 # shared (#798): an attached client's binding that the shared server dropped.
 # prefix Space (next-layout) and prefix ] (paste-buffer) did nothing in shared
-# mode, and prefix ! (break-pane, still not run there) gave no word either.
-# Now the first two run, list-buffers runs as a one shot command, and the
-# refused one says so on the status line.
+# mode, and prefix ! (break-pane, not run there then) gave no word either.
+# Now the first two run, list-buffers runs as a one shot command, prefix !
+# runs break-pane (served within a session since #798 round 22), and a
+# binding of a command still refused (link-window) says so on the status line.
 #
 # Isolation: a unique -L namespace, a private PSMUX_DATA_DIR, an empty config;
 # cleanup only with `-L <ns> kill-server` and the client window by PID.
@@ -56,8 +57,44 @@ try {
     $buffers = (P list-buffers -t A) -join ' | '
     if ($buffers -match 'DROPS_MARKER_42') { Write-Pass "list-buffers runs as a one shot command" } else { Write-Fail "list-buffers: $buffers" }
 
+    # #798 step 3 item 3, second batch, as one shot commands (refused on the
+    # shared server before: unknown command, or nothing at exit 0)
+    P new-window -d -t A: -n findme | Out-Null
+    $o = (P find-window -t A findme) -join ' | '
+    if ($o -match '^\d+: findme') { Write-Pass "find-window lists the matching window ($o)" } else { Write-Fail "find-window: $o" }
+    $o = (P show-window-options -g -t A mode-keys) -join ' '
+    if ($o -match '^mode-keys ') { Write-Pass "show-window-options answers ($o)" } else { Write-Fail "show-window-options: $o" }
+    $pp0 = (P display -p -t A:findme '#{pane_pid}') -join ''
+    $o = (P respawn-window -k -t A:findme) -join ' '; $rc = $LASTEXITCODE
+    Start-Sleep -Milliseconds 800
+    $pp1 = (P display -p -t A:findme '#{pane_pid}') -join ''
+    if ($rc -eq 0 -and $pp0 -and $pp1 -and $pp0 -ne $pp1) { Write-Pass "respawn-window -k starts a new process ($pp0 -> $pp1)" } else { Write-Fail "respawn-window -k: rc=$rc $o pid $pp0 -> $pp1" }
+    $o = (P resize-window -t A:findme -x 90 -y 20) -join ' '; $rc = $LASTEXITCODE
+    $sz = (P display -p -t A:findme '#{window_width}x#{window_height}') -join ''
+    if ($rc -eq 0 -and $sz -eq '90x20') { Write-Pass "resize-window -x 90 -y 20 resizes the window" } else { Write-Fail "resize-window: rc=$rc $o size=$sz" }
+    $szB = (P display -p -t B '#{window_width}x#{window_height}') -join ''
+    if ($szB -eq '120x30') { Write-Pass "and B's window keeps its size" } else { Write-Fail "B size $szB" }
+    $o = (P list-clients -t A) -join ' | '
+    if ($o -notmatch 'unknown command|ERROR') { Write-Pass "list-clients answers with no client attached ('$o')" } else { Write-Fail "list-clients: $o" }
+    $o = (P refresh-client -t A) -join ' '; $rc = $LASTEXITCODE
+    if ($rc -eq 0 -and $o -notmatch 'unknown command|ERROR') { Write-Pass "refresh-client runs" } else { Write-Fail "refresh-client: rc=$rc $o" }
+    P kill-window -t A:findme | Out-Null
+
     $proc = Start-Process -FilePath $Exe -ArgumentList "-L", $ns, "attach", "-t", "A" -PassThru
     Start-Sleep -Seconds 3
+
+    $o = (P list-clients -F '#{client_session}') -join ','
+    if ($o -eq 'A') { Write-Pass "list-clients -F lists the attached client in A" } else { Write-Fail "list-clients -F: '$o'" }
+    $o = (P list-clients -t B) -join ','
+    if ($o -eq '') { Write-Pass "list-clients -t B lists no client" } else { Write-Fail "list-clients -t B: '$o'" }
+    P bind -n F8 refresh-client | Out-Null
+    Start-Sleep -Milliseconds 400
+    & $injector $proc.Id "{F8}" | Out-Null
+    Start-Sleep -Milliseconds 800
+    $dump = (P dump-state -t A) -join ''
+    $sm = if ($dump -match '"status_message":"([^"]*)"') { $Matches[1] } else { '' }
+    if ($sm -notmatch 'not supported') { Write-Pass "a binding's refresh-client is not refused ('$sm')" } else { Write-Fail "F8 refresh-client: '$sm'" }
+    P unbind -n F8 | Out-Null
 
     $l0 = (P display -p -t A '#{window_layout}') -join ''
     & $injector $proc.Id "^b{SLEEP:400} " | Out-Null
@@ -71,14 +108,21 @@ try {
     if ($cap -match 'DROPS_MARKER_42') { Write-Pass "prefix ] pastes the buffer into the pane" } else { Write-Fail "prefix ] pasted nothing" }
 
     if ($Mode -eq "shared") {
+        P split-window -d -t A | Out-Null
         $w0 = (P display -p -t A '#{session_windows}') -join ''
         & $injector $proc.Id "^b{SLEEP:400}!" | Out-Null
         Start-Sleep -Milliseconds 1200
         $w1 = (P display -p -t A '#{session_windows}') -join ''
+        if ([int]$w1 -eq [int]$w0 + 1) { Write-Pass "prefix ! runs break-pane ($w0 -> $w1 windows)" } else { Write-Fail "prefix ! windows $w0 -> $w1" }
+        P bind -n F9 link-window -d | Out-Null
+        Start-Sleep -Milliseconds 400
+        & $injector $proc.Id "{F9}" | Out-Null
+        Start-Sleep -Milliseconds 1200
+        $w2 = (P display -p -t A '#{session_windows}') -join ''
         $dump = (P dump-state -t A) -join ''
         $sm = if ($dump -match '"status_message":"([^"]*)"') { $Matches[1] } else { '' }
-        if ($sm -eq 'not supported in shared server mode yet: break-pane') { Write-Pass "prefix ! says break-pane is not supported yet" } else { Write-Fail "prefix ! status message: '$sm'" }
-        if ($w0 -eq $w1) { Write-Pass "the refused break-pane changed nothing ($w0 windows)" } else { Write-Fail "windows $w0 -> $w1" }
+        if ($sm -eq 'not supported in shared server mode yet: link-window') { Write-Pass "a binding's link-window says it is not supported yet" } else { Write-Fail "F9 link-window status message: '$sm'" }
+        if ($w1 -eq $w2) { Write-Pass "the refused link-window changed nothing ($w1 windows)" } else { Write-Fail "windows $w1 -> $w2" }
         $dumpB = (P dump-state -t B) -join ''
         if ($dumpB -notmatch 'not supported in shared server mode yet') { Write-Pass "session B is not told" } else { Write-Fail "B got A's message" }
     }

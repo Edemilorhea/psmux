@@ -19,8 +19,9 @@ pub(crate) fn csi_query(
         ('c', [], 0) => Some(TerminalQuery::Da1),
         ('c', [b'>'], 0) => Some(TerminalQuery::Da2),
         ('n', [], 5) => Some(TerminalQuery::DsrStatus),
-        ('p', [b'?', b'$'], mode) if mode > 0 => Some(TerminalQuery::DecrqmPrivate(mode)),
-        ('p', [b'$'], mode) if mode > 0 => Some(TerminalQuery::DecrqmAnsi(mode)),
+        // The live parser puts in the value (`Screen::decrqm`).
+        ('p', [b'?', b'$'], mode) if mode > 0 => Some(TerminalQuery::DecrqmPrivate { mode, value: None }),
+        ('p', [b'$'], mode) if mode > 0 => Some(TerminalQuery::DecrqmAnsi { mode, value: 0 }),
         // XTWINOPS size reports, which tmux answers in
         // input_csi_dispatch_winops (input.c:2163-2186).  Issue #841: tmux
         // 3.8 asks its outer terminal `CSI 18 t CSI 14 t` whenever the tty
@@ -35,15 +36,41 @@ pub(crate) fn csi_query(
         // a version request.
         ('q', [b'>'], 0) => Some(TerminalQuery::Xtversion),
         ('n', [b'?'], 996) => Some(TerminalQuery::ColourScheme),
+        // XTSMGRAPHICS, which tmux answers whatever it holds, unless it has
+        // more than three parameters (input_csi_dispatch_sm_graphics,
+        // input.c:2103 in tmux 3.8).
+        // `Params::len` counts subparameters too, which tmux does not.
+        ('S', [b'?'], _) if params.iter().count() <= 3 => Some(graphics_attribute(params)),
         _ => None,
     }
 }
 
-pub(crate) fn osc_query(params: &[&[u8]], program_status: bool) -> Option<TerminalQuery> {
+/// An XTSMGRAPHICS's parameters as tmux's `input_get(ictx, n, 0, 0)` reads
+/// them: a missing one is 0 and one holding a colon is -1.
+fn graphics_attribute(params: &vte::Params) -> TerminalQuery {
+    let mut read = params.iter().map(|p| match p {
+        [n] => i32::from(*n),
+        _ => -1,
+    });
+    let mut next = || read.next().unwrap_or(0);
+    TerminalQuery::GraphicsAttribute { item: next(), action: next(), value: next() }
+}
+
+pub(crate) fn osc_query(params: &[&[u8]], program_status: bool, bel: bool) -> Option<TerminalQuery> {
     match params {
         [b"7501", b"?"] if program_status => Some(TerminalQuery::ProgramStatus),
-        [b"10", b"?"] => Some(TerminalQuery::ForegroundColour),
-        [b"11", b"?"] => Some(TerminalQuery::BackgroundColour),
+        // The colours are filled in by the live parser; the detector only
+        // needs to know a reply may be due.
+        [b"10", b"?"] => Some(TerminalQuery::ForegroundColour { colour: None, bel }),
+        [b"11", b"?"] => Some(TerminalQuery::BackgroundColour { colour: None, bel }),
+        [b"12", b"?"] => Some(TerminalQuery::CursorColour { colour: None, bel }),
+        // tmux keeps the selection characters it knows, each once, and
+        // answers with the first (`input_osc_52_parse`, input.c:3371 at tag
+        // 3.8), so `xc` is `c` and `x` or nothing is none.
+        [b"52", selection, b"?"] => Some(TerminalQuery::Clipboard {
+            selection: selection.iter().copied().find(|c| b"cpqs01234567".contains(c)).unwrap_or(0),
+            bel,
+        }),
         // OSC 4 can hold several queries among its sets, so the live parser
         // takes them pair by pair (`palette_pairs`), not here.
         _ => None,
@@ -60,18 +87,87 @@ pub(crate) fn palette_pairs<'a>(
         .map_while(|pair| crate::palette::parse_palette_index(pair[0]).map(|i| (i, pair[1])))
 }
 
-/// Whether an `OSC 4` pair asks for a colour psmux answers: a `?` for one
-/// of the sixteen ANSI colours, the ones it knows the outer terminal's
-/// values for.
-pub(crate) fn is_palette_query(index: u8, spec: &[u8]) -> bool {
-    spec == b"?" && index < 16
-}
-
-/// Whether an OSC asks for any palette colour psmux answers.
+/// Whether an OSC asks for a palette colour: a `?` for any index, as tmux's
+/// `input_osc_4` takes one (input.c:2945-2958 at tag 3.8). The host answers
+/// it from the pane's entry, the outer terminal's sixteen colours, or the
+/// xterm 256 colour table, so every one is a query here.
 fn asks_palette(params: &[&[u8]]) -> bool {
     match params {
-        [b"4", rest @ ..] => palette_pairs(rest).any(|(i, spec)| is_palette_query(i, spec)),
+        [b"4", rest @ ..] => palette_pairs(rest).any(|(_, spec)| spec == b"?"),
         _ => false,
+    }
+}
+
+/// A DECRQSS, `DCS $ q Pt ST`, as tmux reads one (`input_dcs_dispatch`,
+/// input.c:2660-2664, and `input_handle_decrqss`, input.c:2554-2617 at tag
+/// 3.8). Only the start of `Pt` matters: `SP q` asks for the cursor style,
+/// whatever follows it, and anything else is a setting tmux does not know.
+/// A parameter before the `$` changes nothing.
+///
+/// tmux reads everything up to the ST as the string: a CAN, a SUB, an ESC
+/// that does not begin the ST, and the sequences after it (input.c:683-702).
+/// So it answers once, at that ST, and answers nothing the string holds, a
+/// DA1 or another DCS among them. vte ends the DCS at the first of those and
+/// parses the rest, so the string's start is read up to there and the query
+/// waits for the next ST, holding back the queries met meanwhile. tmux gives
+/// up on a DCS 5 seconds after it began (`input_start_ground_timer`,
+/// input.c:826-832, started at input.c:2547), and so does this. A string as
+/// long as `input-buffer-size` is dropped (`INPUT_DISCARD`, input.c:2641).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Decrqss {
+    /// The first two bytes of `Pt` and its length, while vte is in the DCS.
+    reading: Option<([u8; 2], usize)>,
+    /// When the DCS began.
+    since: Option<std::time::Instant>,
+    /// vte has ended the DCS; true when it asked for the cursor style. The
+    /// query is answered at the next ST.
+    open: Option<bool>,
+}
+
+/// tmux's ground timer, after which an unfinished DCS is dropped.
+const GROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Decrqss {
+    pub(crate) fn hook(&mut self, intermediates: &[u8], action: char) {
+        // A DCS inside the string is part of it.
+        if self.open() {
+            return;
+        }
+        self.open = None;
+        let decrqss = action == 'q' && intermediates == b"$";
+        self.reading = decrqss.then_some(([0; 2], 0));
+        self.since = decrqss.then(std::time::Instant::now);
+    }
+
+    pub(crate) fn put(&mut self, byte: u8) {
+        if let Some((head, len)) = &mut self.reading {
+            if let Some(slot) = head.get_mut(*len) {
+                *slot = byte;
+            }
+            *len += 1;
+            if *len >= crate::perform::input_buffer_size() {
+                self.reading = None;
+            }
+        }
+    }
+
+    pub(crate) fn unhook(&mut self) {
+        if let Some((head, len)) = self.reading.take() {
+            self.open = Some(len >= 2 && head == *b" q");
+        }
+    }
+
+    /// Whether a string is still waiting for its ST, so that what comes is
+    /// part of it.
+    pub(crate) fn open(&self) -> bool {
+        self.open.is_some() && self.since.is_some_and(|t| t.elapsed() < GROUND_TIMEOUT)
+    }
+
+    /// The ST (`ESC \`): whether the string it ends asked for the cursor
+    /// style, or `None` when it ends none.
+    pub(crate) fn st(&mut self) -> Option<bool> {
+        let live = self.open();
+        self.open.take().filter(|_| live)
     }
 }
 
@@ -104,6 +200,7 @@ impl QueryDetector {
 struct ReplyRequests {
     pending: bool,
     program_status: bool,
+    decrqss: Decrqss,
 }
 
 impl vte::Perform for ReplyRequests {
@@ -114,10 +211,29 @@ impl vte::Perform for ReplyRequests {
         ignore: bool,
         action: char,
     ) {
-        self.pending |= csi_query(params, intermediates, ignore, action).is_some();
+        self.pending |= csi_query(params, intermediates, ignore, action).is_some() && !self.decrqss.open();
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        self.pending |= osc_query(params, self.program_status).is_some() || asks_palette(params);
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        self.pending |= (osc_query(params, self.program_status, bell_terminated).is_some() || asks_palette(params))
+            && !self.decrqss.open();
+    }
+
+    fn hook(&mut self, _params: &vte::Params, intermediates: &[u8], _ignore: bool, action: char) {
+        self.decrqss.hook(intermediates, action);
+    }
+
+    fn put(&mut self, byte: u8) {
+        self.decrqss.put(byte);
+    }
+
+    fn unhook(&mut self) {
+        self.decrqss.unhook();
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if intermediates.is_empty() && byte == b'\\' {
+            self.pending |= self.decrqss.st().is_some();
+        }
     }
 }

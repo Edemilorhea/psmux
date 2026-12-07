@@ -182,7 +182,8 @@ set -g pane-border-format " #{pane_index}: #{pane_title} "
 ## Popups
 
 ```powershell
-# Open a popup running a command
+# Open a popup running a command; it stays open when the command ends,
+# Escape or C-c closes it
 psmux display-popup "Get-Process"
 
 # Set width and height (absolute or percentage)
@@ -191,11 +192,15 @@ psmux display-popup -w 80% -h 50% "htop"
 # Set the starting directory
 psmux display-popup -d "C:\Projects" -w 100 -h 30
 
-# Close popup on command exit (default behavior, -E inverts it)
+# Close the popup when the command exits
 psmux display-popup -E "git log --oneline -20"
 
-# Keep popup open after command finishes
-psmux display-popup -K "echo done"
+# Close it only when the command exits with 0; otherwise it stays open
+# with the command's output until Escape or C-c (-k: any key)
+psmux display-popup -EE "cargo build"
+
+# psmux: keep the popup open after the command finishes, even with -E
+psmux display-popup -K -E "echo done"
 
 # Title the frame, pick its lines and colours (tmux flags)
 psmux display-popup -T "Logs" -b rounded -S "fg=#3b434d" -s "bg=colour235" "Get-Content app.log -Wait"
@@ -203,6 +208,17 @@ psmux display-popup -T "Logs" -b rounded -S "fg=#3b434d" -s "bg=colour235" "Get-
 # No frame: the command draws its own and gets the whole 80x24 area
 psmux display-popup -B -E -w 80 -h 24 "lazygit"
 ```
+
+As in tmux, `display-popup` run from a shell or a script waits until the popup closes and exits with the exit code of the command in it, so a script can use a popup as a step:
+
+> **Behaviour change (#1111):** before this, a `display-popup` without `-E` closed as soon as its command ended, Escape was passed to the command, and a call from a script returned at once with exit code 0. psmux now follows tmux: without `-E` the popup stays open until a key closes it, Escape or C-c close it even while the command runs, and the call waits. Add `-E` to bindings and scripts that relied on the old default.
+
+```powershell
+psmux display-popup -E -w 90% -h 90% "vim notes.txt"
+if ($LASTEXITCODE -ne 0) { "vim exited with $LASTEXITCODE" }
+```
+
+Without `-E`, or with `-EE` and a command that fails, the popup stays open after its command ends, so the call returns when it is closed with Escape or C-c, still with the command's exit code. A popup closed before its command ends (by Escape or C-c without `-E`, by `display-popup -C`, or by opening another popup over it) gives 129, tmux's code for it. With no client attached to the session nobody could close the popup, so the call returns at once there with exit code 0. If the last client detaches while a call is waiting, the call returns then with the code tmux gives when a popup's client goes away: the command's exit code if it has ended, else 129. Unlike tmux, which destroys the popup with its client, psmux keeps the popup on the session, so it is still there when a client attaches again. A popup opened by a key binding or from the command prompt never holds anything up. To open a popup from a script without waiting, start the call in the background, for example with `Start-Process`.
 
 ## Menus
 
@@ -416,6 +432,9 @@ not part of it. Capture again after any split you want to keep.
 | `#{pane_current_command}` | Foreground process name |
 | `#{pane_current_path}` | Current working directory of the pane. Under `wsl` or `ssh` this needs shell integration, see [the FAQ](faq.md) |
 | `#{pane_path}` | Path the pane announced over `OSC 7` or `OSC 9;9`, untranslated, empty if none |
+| `#{pane_tabs}` | The pane's tab stops, comma separated, every 8 columns unless the program set its own (see [Tab Stops](compatibility.md#tab-stops-hts-tbc-cbt-hpa)) |
+| `#{pane_pb_state}` | Progress indicator state the pane set with `OSC 9;4`: `hidden`, `normal`, `error`, `indeterminate` or `paused`. `hidden` if it set none |
+| `#{pane_pb_progress}` | Progress indicator percentage the pane set with `OSC 9;4`, `0` if it set none |
 | `#{pane_start_command}` | Command the pane was started with, **empty** when it was started with the default shell. A `--` argv is reported as its token list, a single command string is quoted when it contains spaces (tmux `args_escape`). A respawn replaces it only when the respawn carried a command of its own |
 | `#{pane_pid}` | PID of the pane's shell |
 | `#{pane_tty}` | Pseudo terminal name, for example `/dev/pty1` |
@@ -443,9 +462,12 @@ bind-key -n C-h if-shell -F "#{pane_at_left}" "send-keys C-h" "select-pane -L"
 |----------|-------------|
 | `#{cursor_x}` / `#{cursor_y}` | Cursor position in the active pane, zero based |
 | `#{cursor_character}` | Character under the cursor |
-| `#{mouse_x}` / `#{mouse_y}` | Position of the last mouse event |
-| `#{mouse_line}` | Full line under the last mouse event |
-| `#{mouse_word}` | Word under the last mouse event |
+| `#{cursor_colour}` | Cursor colour of the pane: the one its program set with `ESC ] 12` as `#rrggbb`, then `cursor-colour` by its colour name, then `none` |
+| `#{mouse_x}` / `#{mouse_y}` | Where the mouse event of the running binding happened: the cell in its pane, or the column and status line for a status line event; empty outside a mouse binding |
+| `#{mouse_line}` | Full line under the mouse event, in the pane it happened in |
+| `#{mouse_word}` | Word under the mouse event, in the pane it happened in |
+| `#{mouse_status_line}` | The status line a status line mouse event happened on, 0 for the first |
+| `#{mouse_status_range}` | The range clicked on the status line: `window`, `session`, `pane`, `left`, `right`, `control`, a `range=user|X` range's `X`, or empty outside every range |
 | `#{copy_cursor_x}` / `#{copy_cursor_y}` | Copy mode cursor position |
 | `#{copy_cursor_word}` / `#{copy_cursor_line}` | Word and line under the copy mode cursor |
 | `#{selection_present}` / `#{selection_active}` | `1` if a copy mode selection exists |
@@ -454,7 +476,8 @@ bind-key -n C-h if-shell -F "#{pane_at_left}" "send-keys C-h" "select-pane -L"
 | `#{search_present}` | `1` if a copy mode search is active |
 | `#{search_match}` | The current search match |
 | `#{scroll_position}` | Lines scrolled back from the live bottom |
-| `#{scroll_region_lower}` | Lower bound of the scroll region |
+| `#{scroll_region_upper}` / `#{scroll_region_lower}` | Top and bottom rows of the pane's scroll region, counted from 0. The whole pane until a program sets one with `ESC [ top ; bottom r` (see [Scroll Region](compatibility.md#scroll-region-origin-mode-and-decaln)) |
+| `#{origin_flag}` | `1` while the pane is in origin mode (`ESC [ ? 6 h`) |
 
 ### Buffer variables
 
@@ -486,9 +509,9 @@ client attached, the identity variables (`client_name`, `client_pid`, `client_re
 | `#{client_activity}` / `#{client_created}` | Timestamps for the client |
 | `#{client_activity_string}` / `#{client_created_string}` | The same, already formatted |
 | `#{client_termname}` / `#{client_termtype}` | Terminal type reported by the client |
-| `#{client_termfeatures}` | Comma-separated terminal features reported at attach for the selected client; empty with no client |
+| `#{client_termfeatures}` | Comma-separated terminal features reported at attach for the selected client, and `progressbar` when `terminal-features` gives it that; empty with no client |
 
-Feature reporting covers these terminal profiles:
+Feature reporting covers these terminal profiles. `progressbar` is not part of a report: the server reads it from `terminal-features` against the `TERM` the client attached with, so with the default option each list below ends in `,progressbar`:
 
 | Terminal | Features |
 |---|---|
@@ -522,12 +545,14 @@ are empty. Incomplete ConEmu hints use that fallback too.
 All other environments retain `256,RGB,hyperlinks,title` as a compatibility assumption, not verified
 capability support. Clients that send no valid report receive the independently owned four-bit server
 fallback. Detection uses the attaching client's environment and passive local console observations at each
-attachment, including reconnection. It does not probe the terminal. `terminal-features` configuration and
-feature-based output gating are not implemented; OSC 8 forwarding is unchanged.
+attachment, including reconnection. It does not probe the terminal. The `terminal-features` option is kept
+as an array, as tmux keeps it. Only its `progressbar` feature is read, which decides whether the client
+writes the progress indicator (see [Progress Indicator](compatibility.md#progress-indicator-osc-94));
+feature-based output gating is not implemented for the others, and OSC 8 forwarding is unchanged.
 
 The optional attach argument is `features=0x<hex digits>`, an unsigned 64-bit mask. Leading zeroes
 are optional. Bits 0, 1, 2, and 3 represent `256`, `RGB`, `hyperlinks`, and `title`, respectively.
-Unknown bits are retained, but only known feature names appear in `client_termfeatures`.
+Unknown bits are retained, but only known feature names appear in `client_termfeatures`. Bit 4 is `progressbar`, which a report does not set; the server decides it.
 Malformed or overflowing reports are ignored without rejecting the attachment; a zero mask is valid
 and produces an empty feature list.
 
@@ -545,6 +570,7 @@ and produces an empty feature list.
 | `#{socket_path}` | The server that answered: `<psmux dir>/default`, `<psmux dir>/<label>` under `-L`, or the `-S` path |
 | `#{history_size}` | Lines currently held in the pane's scrollback |
 | `#{alternate_on}` | `1` if the pane is on the alternate screen |
+| `#{bracket_paste_flag}` | `1` if the pane's program turned on bracketed paste, DECSET 2004, so a paste reaches it wrapped in markers; `0` while the pane is in copy mode, as in tmux |
 | `#{mouse_any_flag}` | `1` if the pane has any mouse tracking mode on (DECSET 1000, 1002 or 1003) |
 | `#{mouse_standard_flag}` | `1` if the pane enabled normal tracking, DECSET 1000 (or X10 tracking, DECSET 9) |
 | `#{mouse_button_flag}` | `1` if the pane enabled button event tracking, DECSET 1002 |
@@ -587,14 +613,13 @@ rather than live state. They exist for tmux format compatibility. Do not build l
 | `#{window_cell_width}` / `#{window_cell_height}` | `8` / `16` |
 | `#{window_linked_sessions_list}` | empty |
 | `#{pane_dead_signal}` / `#{pane_dead_status}` / `#{pane_dead_time}` | `0` |
-| `#{pane_start_path}` / `#{pane_tabs}` | empty |
+| `#{pane_start_path}` | empty |
 | `#{cursor_flag}` | `0` |
-| `#{scroll_region_upper}` | `0` |
 | `#{client_utf8}` | `1` |
 | `#{client_cell_width}` / `#{client_cell_height}` | a fixed value |
 | `#{client_written}` / `#{client_discarded}` | `0` |
 | `#{alternate_saved_x}` / `#{alternate_saved_y}` | `0` |
-| `#{origin_flag}` / `#{insert_flag}` / `#{keypad_cursor_flag}` / `#{keypad_flag}` | `0` |
+| `#{insert_flag}` / `#{keypad_cursor_flag}` / `#{keypad_flag}` | `0` |
 | `#{wrap_flag}` | `1` |
 | `#{line}`, `#{command}`, `#{command_list_name}`, `#{command_list_alias}`, `#{command_list_usage}`, `#{config_files}` | empty |
 
@@ -714,8 +739,10 @@ Treat both as unavailable rather than as documented behaviour.
 ## Advanced Commands
 
 ```powershell
-# Discover supported commands
+# Discover supported commands (tmux's rows: name (alias) usage)
 psmux list-commands
+psmux list-commands split-window               # one command, by name, alias or prefix
+psmux list-commands -F '#{command_list_name}'  # names only
 
 # Server/session management
 psmux kill-server
@@ -793,7 +820,7 @@ psmux set-hook -g session-created "set -g status-left '[#S] ' \; display-message
 | `set-hook -ga <name> <command>` | The same, written globally. `-ag` is also accepted |
 | `set-hook -u <name>` | Unset, removing every handler for `<name>` |
 | `set-hook -gu <name>` | The same, globally. `-ug` is also accepted |
-| `show-hooks` | Print every registered hook and its handlers |
+| `show-hooks [-gpw] [hook]` | Print hooks and their handlers, as tmux does (see below) |
 
 The plain (non append) form **replaces**, so re-running a config cannot stack handlers on a hook
 you set with `set-hook`. Appends are **deduplicated**: appending a command that is already
@@ -805,31 +832,52 @@ psmux set-hook -ga after-new-window "display-message one"
 psmux set-hook -ga after-new-window "display-message one"   # ignored, identical
 psmux set-hook -ga after-new-window "display-message two"
 psmux show-hooks
-# after-new-window[0] -> display-message one
-# after-new-window[1] -> display-message two
+# after-new-window[0] display-message one
+# after-new-window[1] display-message two
 ```
 
-`show-hooks` prints `name -> command` when a hook has a single handler and `name[N] -> command`
-when it has several.
+### show-hooks output
 
-### Warning: hook names are not validated
+`show-hooks` prints what tmux 3.8 prints. Hooks are array options there, so every handler is one
+row `name[N] command`, indexed even when there is only one. Which hooks are listed depends on the
+scope, as in tmux:
 
-`set-hook` stores **any** name you give it. A misspelled hook is accepted silently, appears in
-`show-hooks`, and then simply never fires:
+| Form | Lists |
+|------|-------|
+| `show-hooks` | The session hooks that are set. Nothing at all when none is |
+| `show-hooks -g` | Every session hook in tmux's table order: set ones as `name[N] command` rows, empty ones as the bare name |
+| `show-hooks -w` / `-p` | The window and pane hooks that are set (`-p`: the pane hooks only) |
+| `show-hooks -gw` | Every window and pane hook (`pane-exited`, `pane-died`, `window-renamed`, ...), bare names for empty ones |
+| `show-hooks [-g] <hook>` | That hook's rows. Under `-g` an empty hook prints its bare name. `<hook>[N]` prints one row |
+
+Pane and window hooks such as `pane-died` and `pane-exited` are window options in tmux, so they
+are listed by `-w` / `-gw`, not by `-g`. After `set-hook -gu <name>` the hook is empty, so
+`show-hooks -g` still prints its bare name: check for `name[` to see whether a handler is set.
 
 ```powershell
-psmux set-hook -g after-new-windwo "display-message oops"   # accepted, never fires
-psmux show-hooks
-# after-new-windwo -> display-message oops
+psmux set-hook -g pane-exited "display-message bye"
+psmux show-hooks -gw | Select-String pane-exited
+# pane-exited[0] display-message bye
+psmux show-hooks -g session-created
+# session-created
 ```
 
-There is no error and no warning. After adding a hook, run `show-hooks` and check the name
-against the table below before assuming the hook is broken for some other reason.
+### Hook names are validated
+
+`set-hook` and `show-hooks` refuse a name that is no hook (or option), as tmux does:
+
+```powershell
+psmux set-hook -g after-new-windwo "display-message oops"
+# psmux: invalid option: after-new-windwo   (exit 1)
+```
+
+A name tmux knows but psmux does not fire yet is accepted. Check the table below for the hooks
+psmux fires.
 
 ### Available Hook Events
 
-Every hook below is fired by psmux. Names not in this table are accepted by `set-hook` but never
-fire.
+Every hook below is fired by psmux. Other tmux hook names are accepted by `set-hook` but never
+fire; a name that is no hook at all is refused.
 
 | Hook | Fires when... |
 |------|---------------|
@@ -1285,8 +1333,17 @@ psmux new-session -s work -n "editor"
 ### new-pane (floating panes)
 
 `new-pane` (alias `newp`) creates a pane that floats **above** the tiled layout instead of taking
-space from it. It has its own border and title, and with `mouse` on it can be dragged to move and
-dragged by its edge to resize.
+space from it. It has its own border and title. With `mouse` on it takes the mouse as in tmux:
+
+| Where | Press | Drag |
+|-------|-------|------|
+| Inside | Makes it the active pane and brings it to the front; a program in it that asked for the mouse gets the click | Goes to that program |
+| Top border | Makes it the active pane and brings it to the front | Moves the pane |
+| Left, right or bottom border | The same | Resizes that side only |
+| A corner (a left one also from the top or bottom border cell next to it) | The same | Resizes both ways |
+
+A press where floating panes overlap goes to the front one. A pane with `-B none` has no border,
+so it cannot be moved or resized with the mouse.
 
 ```powershell
 # A 60x20 floating pane at column 10, row 5
@@ -1316,8 +1373,9 @@ psmux new-pane -E -x 40 -y 10
 | `-P` | Print the new pane id |
 | `-E` | Create the pane empty, with no shell |
 
-A floating pane is not part of the window's layout tree, so it does not appear in `list-panes`
-output and layout commands such as `select-layout` leave it alone.
+A floating pane is not part of the window's layout tree, so layout commands such as
+`select-layout` leave it alone. `list-panes` lists it after the tiled panes, with
+`#{pane_floating_flag}` set to 1, the front one last.
 
 ## Copy Mode Commands (`send-keys -X`)
 
@@ -1572,6 +1630,5 @@ psmux mouse-drag 30 5
 psmux mouse-up 30 5
 ```
 
-Coordinates are client cell coordinates, zero based, the same space `#{mouse_x}` and
-`#{mouse_y}` report. These commands act on the client's view, so they need `mouse` to be on and a
+Coordinates are client cell coordinates, zero based. These commands act on the client's view, so they need `mouse` to be on and a
 client attached to have a visible effect.

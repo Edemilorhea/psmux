@@ -5,12 +5,8 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// set_consumed replaces the whole consumed set, so tests that use it run
-// one at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
-
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn ring() -> Ring {
@@ -134,6 +130,98 @@ fn reader_waiting_on_a_closed_pane_is_released() {
     set_consumed(&[], false);
 }
 
+// The server loop stuck while a reader waits on a full ring: on Windows that
+// is a cycle, since the loop's AttachConsole and ResizePseudoConsole wait for
+// a console host that is itself waiting on the pipe this reader stopped
+// reading. No test here calls set_consumed after the start, which is what a
+// loop that stopped passing looks like to the reader.
+#[test]
+fn reader_stops_waiting_for_a_stuck_loop() {
+    let _g = serial();
+    let r = ring();
+    set_consumed(&[&r], true);
+    let r2 = r.clone();
+    let t0 = Instant::now();
+    let writer = std::thread::spawn(move || {
+        push(&r2, &vec![b'a'; RING_HIGH + 10]);
+    });
+    std::thread::sleep(LOOP_STUCK_AFTER / 2);
+    assert!(!writer.is_finished(), "a reader must wait for a loop that may still come back");
+    while !writer.is_finished() && t0.elapsed() < LOOP_STUCK_AFTER + Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(writer.is_finished(), "reader stays blocked on a stuck loop");
+    assert!(t0.elapsed() >= LOOP_STUCK_AFTER, "gave up before the limit");
+    assert_eq!(len(&r), RING_HIGH);
+    set_consumed(&[], false);
+}
+
+#[test]
+fn while_the_loop_stays_stuck_more_output_does_not_wait_and_keeps_the_newest() {
+    let _g = serial();
+    let r = ring();
+    set_consumed(&[&r], true);
+    let r2 = r.clone();
+    std::thread::spawn(move || push(&r2, &vec![b'a'; RING_HIGH + 10])).join().unwrap();
+    // The reader already found the loop stuck: these neither wait nor grow.
+    let t0 = Instant::now();
+    for i in 0..50u8 {
+        push(&r, &vec![i; 1000]);
+    }
+    assert!(t0.elapsed() < LOOP_STUCK_AFTER, "a read must not wait again while the loop is stuck");
+    assert_eq!(len(&r), RING_HIGH);
+    let kept: Vec<u8> = r.lock().unwrap().iter().copied().collect();
+    assert_eq!(kept[kept.len() - 1000..], vec![49u8; 1000][..]);
+    assert_eq!(kept[0], b'a', "the oldest bytes are the ones dropped");
+    set_consumed(&[], false);
+}
+
+// All clients behind: flush_pane_output keeps passing and leaves the ring
+// alone on purpose (#875). A timeout alone would turn this hold into dropped
+// output after two seconds.
+#[test]
+fn reader_keeps_waiting_while_the_loop_passes_without_draining() {
+    let _g = serial();
+    let r = ring();
+    set_consumed(&[&r], true);
+    let r2 = r.clone();
+    let writer = std::thread::spawn(move || {
+        push(&r2, &vec![b'b'; RING_HIGH + 10]);
+    });
+    let t0 = Instant::now();
+    while t0.elapsed() < LOOP_STUCK_AFTER + Duration::from_secs(1) {
+        set_consumed(&[&r], false);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!writer.is_finished(), "a reader must wait for a live loop however long it holds back");
+    assert_eq!(len(&r), RING_HIGH + 10, "nothing is dropped while the loop runs");
+    let mut got = drain(&r).len();
+    notify_drained();
+    writer.join().unwrap();
+    got += drain(&r).len();
+    assert_eq!(got, RING_HIGH + 10);
+    set_consumed(&[], false);
+}
+
+#[test]
+fn a_loop_that_passes_again_is_waited_for_again() {
+    let _g = serial();
+    let r = ring();
+    set_consumed(&[&r], true);
+    let r2 = r.clone();
+    std::thread::spawn(move || push(&r2, &vec![b'c'; RING_HIGH + 10])).join().unwrap();
+    // The loop came back, without draining yet.
+    set_consumed(&[&r], false);
+    let r2 = r.clone();
+    let writer = std::thread::spawn(move || push(&r2, b"more"));
+    std::thread::sleep(LOOP_STUCK_AFTER / 2);
+    assert!(!writer.is_finished(), "a live loop's full ring holds the reader again");
+    assert_eq!(drain(&r).len(), RING_HIGH + 4);
+    notify_drained();
+    writer.join().unwrap();
+    set_consumed(&[], false);
+}
+
 #[test]
 fn first_attach_empties_the_rings_but_a_later_pane_keeps_its_output() {
     let _g = serial();
@@ -155,46 +243,48 @@ fn first_attach_empties_the_rings_but_a_later_pane_keeps_its_output() {
 }
 
 #[test]
-fn drain_holds_back_a_split_utf8_character() {
+fn drain_preserves_a_split_utf8_character() {
     let _g = serial();
     let r = ring();
     set_consumed(&[&r], true);
     let s = "box \u{2500}\u{2502} end".as_bytes().to_vec();
     // Cut inside the 3 byte U+2502.
     let cut = s.len() - " end".len() - 1;
+    assert!(std::str::from_utf8(&s[..cut]).is_err());
     push(&r, &s[..cut]);
     let first = drain(&r);
+    assert_eq!(first, s[..cut]);
+    assert_eq!(len(&r), 0);
     push(&r, &s[cut..]);
     let second = drain(&r);
-    assert!(std::str::from_utf8(&first).is_ok());
-    assert!(std::str::from_utf8(&second).is_ok());
+    assert_eq!(second, s[cut..]);
+    assert_eq!(len(&r), 0);
     assert_eq!([first, second].concat(), s);
     set_consumed(&[], false);
 }
 
 #[test]
-fn complete_utf8_len_cases() {
-    assert_eq!(complete_utf8_len(b""), 0);
-    assert_eq!(complete_utf8_len(b"abc"), 3);
-    let e = "\u{e9}".as_bytes(); // 2 bytes
-    assert_eq!(complete_utf8_len(&[b'a', e[0]]), 1);
-    assert_eq!(complete_utf8_len(&[b'a', e[0], e[1]]), 3);
-    let w = "\u{1F600}".as_bytes(); // 4 bytes
-    assert_eq!(complete_utf8_len(&w[..3]), 0);
-    assert_eq!(complete_utf8_len(w), 4);
-    // Invalid bytes are passed on, not held forever.
-    assert_eq!(complete_utf8_len(&[0x80, 0x80, 0x80, 0x80]), 4);
-    assert_eq!(complete_utf8_len(&[b'a', 0xFF]), 2);
+fn drain_keeps_arbitrary_bytes_including_incomplete_utf8_tails() {
+    let r = ring();
+    for bytes in [b"".as_slice(), b"abc", b"\x80\xff", b"\xc2", b"\xe2\x94", b"\xf0\x9f\x98"] {
+        r.lock().unwrap().extend(bytes);
+        assert_eq!(len(&r), bytes.len());
+        assert_eq!(drain(&r), bytes);
+        assert_eq!(len(&r), 0);
+    }
 }
 
 #[test]
-fn chunks_split_on_character_boundaries() {
-    assert_eq!(chunks("short".into()), vec!["short".to_string()]);
-    let s: String = "\u{2500}".repeat(50_000); // 150 000 bytes
-    let parts = chunks(s.clone());
-    assert!(parts.len() >= 3);
-    assert!(parts.iter().all(|p| p.len() <= OUTPUT_CHUNK_MAX && !p.is_empty()));
-    assert_eq!(parts.concat(), s);
+fn chunks_preserve_bytes_at_the_payload_limit() {
+    for size in [0, 5, OUTPUT_CHUNK_MAX - 1, OUTPUT_CHUNK_MAX, OUTPUT_CHUNK_MAX + 1, 150_000] {
+        let data: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
+        let parts = chunks(data.clone());
+        assert!(parts.iter().all(|p| p.len() <= OUTPUT_CHUNK_MAX));
+        assert_eq!(parts.concat(), data);
+        if size > 0 {
+            assert!(parts.iter().all(|p| !p.is_empty()));
+        }
+    }
 }
 
 #[test]

@@ -59,8 +59,12 @@ pub(crate) fn set_warm_pool_size(app: &mut AppState, value: &str) {
 fn array_option_mut<'a>(app: &'a mut AppState, base: &str) -> Option<&'a mut OptionArray> {
     match base {
         "codepoint-widths" => Some(&mut app.codepoint_widths),
+        crate::pane_colours::OPTION => Some(&mut app.pane_colours.global),
         "status-format" => Some(&mut app.status_format),
+        "terminal-features" => Some(&mut app.terminal_features),
         "terminal-overrides" => Some(&mut app.terminal_overrides),
+        crate::user_keys::OPTION => Some(&mut app.user_keys),
+        "update-environment" => Some(&mut app.update_environment),
         _ => None,
     }
 }
@@ -68,8 +72,12 @@ fn array_option_mut<'a>(app: &'a mut AppState, base: &str) -> Option<&'a mut Opt
 fn array_option<'a>(app: &'a AppState, base: &str) -> Option<&'a OptionArray> {
     match base {
         "codepoint-widths" => Some(&app.codepoint_widths),
+        crate::pane_colours::OPTION => Some(&app.pane_colours.global),
         "status-format" => Some(&app.status_format),
+        "terminal-features" => Some(&app.terminal_features),
         "terminal-overrides" => Some(&app.terminal_overrides),
+        crate::user_keys::OPTION => Some(&app.user_keys),
+        "update-environment" => Some(&app.update_environment),
         _ => None,
     }
 }
@@ -85,8 +93,17 @@ pub(crate) fn is_stored_array_option(name: &str) -> bool {
 pub(crate) fn set_array_option(app: &mut AppState, name: &str, value: &str, append: bool) -> Result<(), String> {
     let (base, key) = crate::option_array::parse_name(name)?;
     let spec = crate::option_array::spec(base).ok_or_else(|| format!("invalid option: {}", name))?;
+    let base = spec.name;
+    // pane-colours holds colours (#980): each is checked and kept in tmux's
+    // spelling, and `-a` on one element sets it, as options_array_set does
+    // for a colour.
+    let (value, append) = if base == crate::pane_colours::OPTION {
+        (crate::pane_colours::global_value(key.as_ref(), value)?, append && key.is_none())
+    } else {
+        (value.to_string(), append)
+    };
     let array = array_option_mut(app, base).ok_or_else(|| format!("invalid option: {}", name))?;
-    array.apply_set(key, value, append, spec);
+    array.apply_set(key, &value, append, spec);
     array_option_changed(app, base);
     Ok(())
 }
@@ -96,6 +113,7 @@ pub(crate) fn set_array_option(app: &mut AppState, name: &str, value: &str, appe
 pub(crate) fn unset_array_option(app: &mut AppState, name: &str) -> Result<(), String> {
     let (base, key) = crate::option_array::parse_name(name)?;
     let spec = crate::option_array::spec(base).ok_or_else(|| format!("invalid option: {}", name))?;
+    let base = spec.name;
     let array = array_option_mut(app, base).ok_or_else(|| format!("invalid option: {}", name))?;
     array.apply_unset(key, spec);
     array_option_changed(app, base);
@@ -104,9 +122,13 @@ pub(crate) fn unset_array_option(app: &mut AppState, name: &str) -> Result<(), S
 
 /// What a change to the array `base` sets off, as tmux's
 /// `options_push_changes` (options.c:1460-1461 at tag 3.8) does.
-fn array_option_changed(app: &AppState, base: &str) {
+fn array_option_changed(app: &mut AppState, base: &str) {
     if base == "codepoint-widths" {
         sync_codepoint_widths(app);
+    }
+    // options.c:1411-1414: every pane's default palette is rebuilt.
+    if base == crate::pane_colours::OPTION {
+        app.pane_colours.changed();
     }
 }
 
@@ -116,7 +138,7 @@ pub(crate) fn array_option_value(app: &AppState, name: &str) -> String {
     let Ok((base, key)) = crate::option_array::parse_name(name) else {
         return String::new();
     };
-    let Some(array) = array_option(app, base) else {
+    let Some(array) = array_option(app, crate::option_array::canonical_base(base)) else {
         return String::new();
     };
     match key {
@@ -129,17 +151,52 @@ pub(crate) fn array_option_value(app: &AppState, name: &str) -> String {
 /// `name[N] value` line per element for the bare name, the one line for
 /// `name[N]`, and only the values with `-v`.
 pub(crate) fn array_option_show_lines(app: &AppState, name: &str, values_only: bool) -> String {
+    array_option_show_lines_scoped(app, name, values_only, false, false)
+}
+
+/// [`array_option_show_lines`] for the table `-g` and `-A` pick. For a
+/// session array option (update-environment) `global` reads the global array
+/// the session may be shadowing, and `mark_inherited` puts tmux's `*` after
+/// the name of each line the session inherits (cmd-show-options.c:197,
+/// measured on tmux 3.8 as `update-environment[0]* DISPLAY`).
+pub(crate) fn array_option_show_lines_scoped(
+    app: &AppState,
+    name: &str,
+    values_only: bool,
+    global: bool,
+    mark_inherited: bool,
+) -> String {
     let Ok((base, key)) = crate::option_array::parse_name(name) else {
         return String::new();
     };
-    let Some(array) = array_option(app, base) else {
+    let session_array = is_session_array_option(base);
+    let shadowed = session_array && global && session_overrides(app, base);
+    let array = if shadowed {
+        app.session_array_globals.get(base)
+    } else {
+        array_option(app, base)
+    };
+    let Some(array) = array else {
         return String::new();
     };
+    let text = array_show_text(array, base, key, values_only);
+    if values_only || !mark_inherited || global || !session_array || session_overrides(app, base) {
+        return text;
+    }
+    text.split_inclusive('\n')
+        .map(|line| match line.find([' ', '\n']) {
+            Some(at) => format!("{}*{}", &line[..at], &line[at..]),
+            None => format!("{}*", line),
+        })
+        .collect()
+}
+
+fn array_show_text(array: &OptionArray, base: &str, key: Option<crate::option_array::ArrayKey>, values_only: bool) -> String {
     match key {
         None => array.show_lines(base, values_only),
         Some(key) => match array.get(&key) {
             Some(value) if values_only => format!("{}\n", value),
-            Some(value) => format!("{}[{}] {}\n", base, key, crate::util::quote_arg_if_needed(value)),
+            Some(value) => format!("{}[{}] {}\n", base, key, crate::option_array::show_value(value)),
             // No such element: tmux still prints the line, its value the
             // empty string options_to_string gives (options.c:729-730) as
             // args_escape writes it (arguments.c:613-615), and with -v an
@@ -187,7 +244,10 @@ pub(crate) fn is_window_option(name: &str) -> bool {
 /// (#795 follow up). The format expander resolves `@` names through the
 /// window now ([`pane_user_option`]), so the write has a reader.
 pub(crate) fn is_window_scoped_write(name: &str) -> bool {
-    is_window_option(name) || is_window_local_only(name) || name.starts_with('@')
+    is_window_option(name)
+        || is_window_local_only(name)
+        || name.starts_with('@')
+        || crate::pane_colours::is_name(name)
 }
 
 /// Window options a window can override (`set -w`) that `show-options -w`
@@ -237,6 +297,8 @@ pub(crate) fn lookup_user_option(
     target: &str,
     table: UserOptionTable,
 ) -> Option<(String, bool)> {
+    // `@u[0]` reads @u (option_catalog::read_name).
+    let name = crate::server::option_catalog::read_name(name);
     match table {
         UserOptionTable::Session => app.user_options.get(name).map(|v| (v.clone(), false)),
         UserOptionTable::GlobalWindow => {
@@ -273,6 +335,8 @@ pub(crate) fn render_user_option_line(name: &str, value: &str, inherited: bool, 
 /// `show-options -w [-g] <name>` for one target: the global window table for
 /// [`GLOBAL_WINDOW_TABLE`], the resolved window otherwise.
 pub(crate) fn window_option_value_for_target(app: &AppState, name: &str, target: &str) -> String {
+    // `mode-keys[0]` reads mode-keys (option_catalog::read_name).
+    let name = crate::server::option_catalog::read_name(name);
     if target == GLOBAL_WINDOW_TABLE {
         return app.global_window_user_options.get(name).cloned().unwrap_or_default();
     }
@@ -443,6 +507,12 @@ pub(crate) fn set_window_option(
         return Err(format!("can't find window: {}", window_index));
     };
     window.window_options.insert(name.to_string(), value.to_string());
+    if name == crate::scroll_on_clear::OPTION {
+        app.scroll_on_clear.changed();
+    }
+    if name == crate::cursor_colour::OPTION {
+        app.cursor_colour.changed();
+    }
     Ok(())
 }
 
@@ -482,6 +552,20 @@ pub(crate) fn apply_set_window_option(
         };
         store.insert(option.to_string(), value);
         return String::new();
+    }
+    // pane-colours keeps its own window tables (#980).
+    if crate::pane_colours::is_name(option) {
+        return crate::pane_colours::apply_set(
+            app,
+            crate::pane_colours::Scope::Window,
+            target,
+            option,
+            value,
+            unset,
+            append,
+            only_if_unset,
+            quiet,
+        );
     }
     let index = match resolve_option_target_window(app, target) {
         Ok(index) => index,
@@ -553,6 +637,12 @@ pub(crate) fn unset_window_option(app: &mut AppState, window_index: usize, name:
     if let Some(window) = app.windows.get_mut(window_index) {
         window.window_options.remove(name);
     }
+    if name == crate::scroll_on_clear::OPTION {
+        app.scroll_on_clear.changed();
+    }
+    if name == crate::cursor_colour::OPTION {
+        app.cursor_colour.changed();
+    }
 }
 
 // ── Session scope (#803) ────────────────────────────────────────────────────
@@ -576,17 +666,43 @@ pub(crate) fn unset_window_option(app: &mut AppState, window_index: usize, name:
 /// True for an option tmux keeps in the SESSION table, as the catalog marks it.
 /// Only these get a session entry; every other name keeps its single store.
 pub(crate) fn is_session_option(name: &str) -> bool {
-    crate::server::option_catalog::option_definition(name)
+    crate::server::option_catalog::option_definition(option_base(name))
         .is_some_and(|d| d.scope == crate::server::option_catalog::OptionScope::Session)
+}
+
+/// The option a name refers to: an array element (`update-environment[3]`)
+/// belongs to its array, so the session table's entry is the array's.
+fn option_base(name: &str) -> &str {
+    if is_stored_array_option(name) {
+        if let Ok((base, _)) = crate::option_array::parse_name(name) {
+            return base;
+        }
+    }
+    name
+}
+
+/// True for an array option kept in the session table (update-environment),
+/// as the bare name or one element.
+fn is_session_array_option(name: &str) -> bool {
+    is_stored_array_option(name) && is_session_option(name)
 }
 
 /// Does the session hold its own value for `name`?
 pub(crate) fn session_overrides(app: &AppState, name: &str) -> bool {
-    app.session_option_globals.contains_key(name)
+    app.session_option_globals.contains_key(option_base(name))
 }
 
 /// What the GLOBAL session table holds for `name` (`show -g`).
 pub(crate) fn global_session_option_value(app: &AppState, name: &str) -> String {
+    if is_session_array_option(name) {
+        let Some(global) = app.session_array_globals.get(option_base(name)) else {
+            return get_option_value(app, name);
+        };
+        return match crate::option_array::parse_name(name) {
+            Ok((_, Some(key))) => global.get(&key).unwrap_or_default().to_string(),
+            _ => global.joined(),
+        };
+    }
     match app.session_option_globals.get(name) {
         Some(Some(value)) => value.clone(),
         Some(None) => crate::server::option_catalog::default_for(name)
@@ -637,6 +753,9 @@ pub(crate) fn apply_set_session_option(
         unset_session_option(app, option);
         return String::new();
     }
+    if is_session_array_option(option) {
+        return set_session_array(app, option, value, append, only_if_unset, quiet);
+    }
     if only_if_unset && session_overrides(app, option) {
         return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
     }
@@ -675,10 +794,115 @@ pub(crate) fn apply_set_session_option(
     }
 }
 
+/// `set-option [-a|-o] <session array option>[key] value` without `-g`.
+///
+/// tmux's session table starts without the option, and the first write
+/// creates it there empty (cmd-set-option.c:194-225 on the session's
+/// options), so the session's array holds only what was written to it: an
+/// element alone, or `-a` with nothing before it, is the whole session array
+/// and the global one is no longer used. Measured on tmux 3.8: `set
+/// 'update-environment[20]' X` leaves the session with `[20] X` only, and
+/// `set -a update-environment FOO` with `[0] FOO`. The global array moves to
+/// `session_array_globals` whole, keeping its keys, for `show -g`, a `-g`
+/// write and the `-u` that puts it back.
+fn set_session_array(
+    app: &mut AppState,
+    option: &str,
+    value: &str,
+    append: bool,
+    only_if_unset: bool,
+    quiet: bool,
+) -> String {
+    if only_if_unset && session_overrides(app, option) {
+        return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+    }
+    if let Err(error) = crate::server::option_catalog::validate_option_value(option, value) {
+        return format!("ERROR: {}", error);
+    }
+    let base = option_base(option).to_string();
+    if !session_overrides(app, &base) {
+        let Some(array) = array_option_mut(app, &base) else {
+            return format!("ERROR: invalid option: {}", option);
+        };
+        let global = std::mem::take(array);
+        let text = app.user_set_options.contains(&base).then(|| global.joined());
+        app.session_array_globals.insert(base.clone(), global);
+        app.session_option_globals.insert(base, text);
+    }
+    match set_array_option(app, option, value, append) {
+        Ok(()) => String::new(),
+        Err(error) => format!("ERROR: {}", error),
+    }
+}
+
+/// `set-option -u <session array option>[key]` without `-g`: one element of
+/// the session's own array, or the whole of it, which puts the global array
+/// back. Nothing to do when the session holds none, as tmux removes nothing
+/// from a table that does not have the option.
+fn unset_session_array(app: &mut AppState, option: &str) {
+    let base = option_base(option).to_string();
+    if !session_overrides(app, &base) {
+        return;
+    }
+    match crate::option_array::parse_name(option) {
+        Ok((_, Some(_))) => {
+            let _ = unset_array_option(app, option);
+        }
+        Ok((_, None)) => {
+            app.session_option_globals.remove(&base);
+            let global = app.session_array_globals.remove(&base);
+            let spec = crate::option_array::spec(&base);
+            if let (Some(array), Some(spec)) = (array_option_mut(app, &base), spec) {
+                *array = global.unwrap_or_else(|| OptionArray::with_default(spec));
+            }
+            array_option_changed(app, &base);
+        }
+        Err(_) => {}
+    }
+}
+
+/// A `-g` write to a session array option while the session overrides it:
+/// the change goes to the global array the session shadows, element by
+/// element as on the global table itself.
+fn write_shadowed_global_array(app: &mut AppState, option: &str, op: GlobalWrite) -> Result<(), String> {
+    let (base, key) = crate::option_array::parse_name(option)?;
+    let base = base.to_string();
+    let spec = crate::option_array::spec(&base).ok_or_else(|| format!("invalid option: {}", option))?;
+    if let GlobalWrite::OnlyIfUnset(_) = op {
+        if app.user_set_options.contains(&base) {
+            return Err(format!("already set: {}", option));
+        }
+    }
+    let unset_whole = matches!(op, GlobalWrite::Unset) && key.is_none();
+    let global = app
+        .session_array_globals
+        .entry(base.clone())
+        .or_insert_with(|| OptionArray::with_default(spec));
+    match op {
+        GlobalWrite::Set(value) | GlobalWrite::OnlyIfUnset(value) => global.apply_set(key, value, false, spec),
+        GlobalWrite::Append(value) => global.apply_set(key, value, true, spec),
+        GlobalWrite::Unset => global.apply_unset(key, spec),
+        GlobalWrite::Toggle => return Err(format!("empty value for '{}'", option)),
+    }
+    let text = global.joined();
+    if unset_whole {
+        app.user_set_options.remove(&base);
+        app.session_option_globals.insert(base, None);
+    } else {
+        app.user_set_options.insert(base.clone());
+        app.session_option_globals.insert(base, Some(text));
+    }
+    Ok(())
+}
+
 /// `set-option -u <session option>` without `-g`: drop the session's entry and
 /// put the global it shadowed back. Nothing to do when the session has none,
 /// exactly like tmux removing an entry its table does not hold.
 pub(crate) fn unset_session_option(app: &mut AppState, option: &str) {
+    if is_session_array_option(option) {
+        unset_session_array(app, option);
+        return;
+    }
     let Some(global) = app.session_option_globals.remove(option) else { return };
     match global {
         Some(value) => {
@@ -711,6 +935,9 @@ pub(crate) enum GlobalWrite<'a> {
 /// session is using. Callers check [`session_overrides`] first; with no
 /// session entry the ordinary global path runs unchanged.
 pub(crate) fn write_shadowed_global(app: &mut AppState, option: &str, op: GlobalWrite) -> Result<(), String> {
+    if is_session_array_option(option) {
+        return write_shadowed_global_array(app, option, op);
+    }
     let current = global_session_option_value(app, option);
     let new_value = match op {
         GlobalWrite::Unset => {
@@ -803,6 +1030,9 @@ pub(crate) fn session_option_query(app: &AppState, name: &str, global: bool) -> 
 /// other options pass through untouched.
 pub(crate) fn scope_session_listing(app: &AppState, text: &str, global: bool, mark_inherited: bool) -> String {
     let mut out = String::with_capacity(text.len());
+    // A session array the session overrides prints the global array's lines
+    // once, in place of the session's own element lines.
+    let mut arrays_done: Vec<&str> = Vec::new();
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
         let ending = &line[body.len()..];
@@ -812,6 +1042,14 @@ pub(crate) fn scope_session_listing(app: &AppState, text: &str, global: bool, ma
         };
         if !is_session_option(name) {
             out.push_str(line);
+            continue;
+        }
+        if global && is_session_array_option(name) && session_overrides(app, name) {
+            let base = option_base(name);
+            if !arrays_done.contains(&base) {
+                arrays_done.push(base);
+                out.push_str(&array_option_show_lines_scoped(app, base, false, true, false));
+            }
             continue;
         }
         if global && session_overrides(app, name) {
@@ -845,6 +1083,11 @@ fn effective_when_unset(name: &str) -> Option<&'static str> {
         "pane-border-indicators" => crate::pane_border::INDICATORS_DEFAULT,
         // Consumed at src/server/helpers.rs, a missing entry disables the gutter.
         "copy-mode-line-numbers" => "off",
+        // crate::conpty_host: a missing entry is the inbox host.
+        "conpty-host" => "inbox",
+        // Read by the client from the frame (crate::clock_style); a missing
+        // entry is psmux's default.
+        "clock-mode-style" => crate::clock_style::DEFAULT_NAME,
         "copy-mode-line-number-style" => "fg=brightblack",
         "copy-mode-current-line-number-style" => "fg=yellow,bold",
         // tmux's defaults, options-table.c at 3.4 to 3.7b (#694).
@@ -854,6 +1097,8 @@ fn effective_when_unset(name: &str) -> Option<&'static str> {
         // tmux options-table.c:402 and :411 (#846). Stored as text in
         // user_options; a missing entry is the tmux default.
         "extended-keys" => "off",
+        // tmux options-table.c:440, `default_num = 1`.
+        "get-clipboard" => "buffer",
         "extended-keys-format" => "xterm",
         // tmux options-table.c:439, INPUT_BUF_DEFAULT_SIZE. Stored as text in
         // user_options like extended-keys; the parsers read the number.
@@ -883,6 +1128,8 @@ fn effective_when_unset(name: &str) -> Option<&'static str> {
 
 /// Get a single option's value by name (for `show-options -v name`).
 pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
+    // `status-left[0]` reads status-left (option_catalog::read_name).
+    let name = crate::server::option_catalog::read_name(name);
     let value = match name {
         "prefix" => crate::config::format_option_key(&app.prefix_key),
         "prefix2" => crate::config::format_option_key(&app.prefix2_key),
@@ -943,6 +1190,8 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "priority" => app.priority.clone(),
         "prediction-dimming" => if app.prediction_dimming { "on".into() } else { "off".into() },
         "allow-predictions" => if app.allow_predictions { "on".into() } else { "off".into() },
+        // env-shim had no arm, so `show-options -gv env-shim` printed nothing.
+        "env-shim" => if app.env_shim { "on".into() } else { "off".into() },
         "cursor-style" => std::env::var("PSMUX_CURSOR_STYLE").unwrap_or_else(|_| "default".to_string()),
         "cursor-blink" => if crate::rendering::cursor_blink_option()
             .unwrap_or(crate::rendering::CURSOR_BLINK_DEFAULT_BLINKS) { "on".into() } else { "off".into() },
@@ -981,7 +1230,6 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "monitor-silence" => app.monitor_silence.to_string(),
         "activity-action" => app.activity_action.clone(),
         "silence-action" => app.silence_action.clone(),
-        "update-environment" => app.update_environment.join(" "),
         "status-left-length" => app.status_left_length.to_string(),
         "status-right-length" => app.status_right_length.to_string(),
         "window-size" => app.window_size.clone(),
@@ -1012,6 +1260,12 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| crate::server::option_catalog::REMAIN_ON_EXIT_FORMAT_DEFAULT.to_string());
+        }
+        "scroll-on-clear" => {
+            return app.user_options.get(name).cloned().unwrap_or_else(|| "on".to_string());
+        }
+        "cursor-colour" => {
+            return app.user_options.get(name).cloned().unwrap_or_default();
         }
         _ => {
             // Check user_options first (@-prefixed), then environment
@@ -1225,6 +1479,7 @@ pub(crate) fn is_boolean_option(name: &str) -> bool {
             | "visual-activity"
             | "synchronize-panes"
             | "remain-on-exit"
+            | "scroll-on-clear"
             | "destroy-unattached"
             | "exit-empty"
             | "set-titles"
@@ -1232,6 +1487,7 @@ pub(crate) fn is_boolean_option(name: &str) -> bool {
             | "visual-bell"
             | "prediction-dimming"
             | "allow-predictions"
+            | "env-shim"
             | "cursor-blink"
             | "warm"
             | "alternate-screen"
@@ -1363,11 +1619,18 @@ pub(crate) fn reset_option_to_default(app: &mut AppState, option: &str) {
     if key == "input-buffer-size" {
         vt100::set_input_buffer_size(vt100::DEFAULT_INPUT_BUFFER_SIZE);
     }
+    if key == crate::scroll_on_clear::OPTION {
+        app.scroll_on_clear.changed();
+    }
+    if key == crate::cursor_colour::OPTION {
+        app.cursor_colour.changed();
+    }
     if matches!(
         key,
         "window-style" | "window-active-style" | "pane-border-indicators"
             | "extended-keys" | "extended-keys-format" | "remain-on-exit-format"
-            | "input-buffer-size"
+            | "input-buffer-size" | "scroll-on-clear" | "cursor-colour"
+            | "clock-mode-style"
     ) {
         return;
     }
@@ -1423,8 +1686,9 @@ pub(crate) fn apply_set_option(
                 app.pane_base_index = idx;
             }
         }
-        // codepoint-widths, status-format, terminal-overrides and their
-        // elements (`status-format[N]`), as for any array option.
+        // codepoint-widths, status-format, terminal-overrides,
+        // update-environment and their elements (`status-format[N]`), as for
+        // any array option.
         name if is_stored_array_option(name) => {
             set_array_option(app, name, value, false)?;
         }
@@ -1562,6 +1826,15 @@ pub(crate) fn apply_set_option(
         "remain-on-exit-format" => {
             app.user_options.insert(option.to_string(), value.to_string());
         }
+        "scroll-on-clear" => {
+            app.user_options.insert(option.to_string(), value.to_string());
+            app.scroll_on_clear.changed();
+        }
+        "cursor-colour" => {
+            crate::cursor_colour::validate(value)?;
+            app.user_options.insert(option.to_string(), value.to_string());
+            app.cursor_colour.changed();
+        }
         "destroy-unattached" => { app.destroy_unattached = matches!(value, "on" | "true" | "1" | "yes"); }
         "exit-empty" => {
             app.exit_empty = matches!(value, "on" | "true" | "1" | "yes");
@@ -1607,14 +1880,16 @@ pub(crate) fn apply_set_option(
         "monitor-silence" => {
             if let Ok(n) = value.parse::<u64>() { app.monitor_silence = n; }
         }
-        "update-environment" => {
-            app.update_environment = value.split_whitespace().map(|s| s.to_string()).collect();
-        }
         "prediction-dimming" | "dim-predictions" => {
             app.prediction_dimming = !matches!(value, "off" | "false" | "0");
         }
         "allow-predictions" => {
             app.allow_predictions = matches!(value, "on" | "true" | "1" | "yes");
+        }
+        // A runtime `set -g env-shim off` was stored as a plain option and
+        // never reached app.env_shim, so new windows kept the shim.
+        "env-shim" => {
+            app.env_shim = matches!(value, "on" | "true" | "1" | "yes");
         }
         "cursor-style" => { std::env::set_var("PSMUX_CURSOR_STYLE", value); }
         "cursor-blink" => {
@@ -1763,7 +2038,7 @@ pub(crate) fn apply_set_option(
 /// table's own entries (cmd-show-options.c:249-254, the `options_table_entry(o)
 /// == NULL` walk) and never invents an inherited one for it, so only the
 /// catalog name belongs here.
-pub(crate) const PANE_OPTION_NAMES: &[&str] = &["remain-on-exit", "remain-on-exit-format"];
+pub(crate) const PANE_OPTION_NAMES: &[&str] = &["remain-on-exit", "remain-on-exit-format", "scroll-on-clear", "cursor-colour"];
 
 /// Resolve a `set-option -p` / `show-options -p` target to the pane it names.
 ///
@@ -1824,6 +2099,20 @@ pub(crate) fn apply_set_pane_option(
     only_if_unset: bool,
     quiet: bool,
 ) -> String {
+    // pane-colours keeps its own pane tables (#980).
+    if crate::pane_colours::is_name(option) {
+        return crate::pane_colours::apply_set(
+            app,
+            crate::pane_colours::Scope::Pane,
+            target,
+            option,
+            value,
+            unset,
+            append,
+            only_if_unset,
+            quiet,
+        );
+    }
     let Some(pane) = resolve_option_target_pane(app, target) else {
         return format!("ERROR: can't find pane: {}", target);
     };
@@ -1852,6 +2141,41 @@ pub(crate) fn apply_set_pane_option(
                 return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
             }
             store.insert(option.to_string(), value.to_string());
+            String::new()
+        }
+        // tmux's window and pane flag (options-table.c:1723).
+        "scroll-on-clear" => {
+            if unset || value.is_empty() {
+                store.remove(option);
+                app.scroll_on_clear.changed();
+                return String::new();
+            }
+            if let Err(error) = crate::server::option_catalog::validate_option_value(option, value) {
+                return format!("ERROR: {}", error);
+            }
+            if only_if_unset && store.contains_key(option) {
+                return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+            }
+            store.insert(option.to_string(), value.to_string());
+            app.scroll_on_clear.changed();
+            String::new()
+        }
+        // tmux's window and pane colour (options-table.c:354). Empty is the
+        // default, no colour, so only -u removes a pane's own value.
+        "cursor-colour" => {
+            if unset {
+                store.remove(option);
+                app.cursor_colour.changed();
+                return String::new();
+            }
+            if let Err(error) = crate::cursor_colour::validate(value) {
+                return format!("ERROR: {}", error);
+            }
+            if only_if_unset && store.contains_key(option) {
+                return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+            }
+            store.insert(option.to_string(), value.to_string());
+            app.cursor_colour.changed();
             String::new()
         }
         // tmux's window and pane option (options-table.c:1710): a pane's own
@@ -1893,7 +2217,7 @@ pub(crate) fn apply_set_pane_option(
         // backend checked nothing but exit codes and a swallowed pane option
         // looked exactly like success (#580).
         other => format!(
-            "ERROR: pane-scoped option '{}' is not supported (supported: remain-on-exit, remain-on-exit-format, @mouse-force, any @user option)",
+            "ERROR: pane-scoped option '{}' is not supported (supported: remain-on-exit, remain-on-exit-format, scroll-on-clear, cursor-colour, @mouse-force, any @user option)",
             other
         ),
     }
@@ -1913,6 +2237,8 @@ pub(crate) fn pane_user_option(
     pane: Option<&crate::types::Pane>,
     name: &str,
 ) -> Option<String> {
+    // `#{@u[0]}` reads @u (option_catalog::read_name).
+    let name = crate::server::option_catalog::read_name(name);
     if let Some(value) = pane.and_then(|p| p.pane_options.get(name)) {
         return Some(value.clone());
     }
@@ -2109,3 +2435,19 @@ mod tests_issue947_status_format_array;
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue948_status_line_options.rs"]
 mod tests_issue948_status_line_options;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_update_environment_array.rs"]
+mod tests_update_environment_array;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_terminal_features_array.rs"]
+mod tests_terminal_features_array;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_user_keys_array.rs"]
+mod tests_user_keys_array;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_env_shim_option.rs"]
+mod tests_env_shim_option;

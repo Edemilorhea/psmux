@@ -29,6 +29,29 @@ function Write-Fail { param($msg) Write-Host "[FAIL] $msg" -ForegroundColor Red;
 function Write-Info { param($msg) Write-Host "[INFO] $msg" -ForegroundColor Cyan }
 function Write-Test { param($msg) Write-Host "[TEST] $msg" -ForegroundColor White }
 
+# Git bash needs 7 to 12 s to its first prompt on a machine where each MSYS
+# fork costs about 150 ms (measured outside psmux as well), so the fixed 1 s
+# waits after send-keys failed the sweep. Poll the pane for the expected line.
+function Wait-CurrentCommand {
+    param([string]$Target, [string]$Pattern, [int]$TimeoutMs = 25000)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 500
+        $c = (& $PSMUX display-message -t $Target -p '#{pane_current_command}' 2>&1) | Out-String
+    } while ($c -notmatch $Pattern -and $sw.ElapsedMilliseconds -lt $TimeoutMs)
+    return $c
+}
+
+function Wait-PaneOutput {
+    param([string]$Target, [string]$Pattern, [int]$TimeoutMs = 25000)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 500
+        $out = (& $PSMUX capture-pane -t $Target -p 2>&1) | Out-String
+    } while ($out -notmatch $Pattern -and $sw.ElapsedMilliseconds -lt $TimeoutMs)
+    return $out
+}
+
 $PSMUX = (Resolve-Path "$PSScriptRoot\..\target\release\psmux.exe" -ErrorAction SilentlyContinue).Path
 if (-not $PSMUX) { $PSMUX = (Resolve-Path "$PSScriptRoot\..\target\debug\psmux.exe" -ErrorAction SilentlyContinue).Path }
 if (-not $PSMUX) { Write-Error "psmux binary not found. Build first: cargo build --release"; exit 1 }
@@ -97,9 +120,8 @@ if ($cmd -match "bash") {
 
 # Send a command and verify it works
 & $PSMUX send-keys -t $session 'echo ISSUE99_WORKS' Enter 2>&1 | Out-Null
-Start-Sleep -Seconds 1
-$output = (& $PSMUX capture-pane -t $session -p 2>&1) | Out-String
-if ($output -match "ISSUE99_WORKS") {
+$output = Wait-PaneOutput $session '(?m)^ISSUE99_WORKS'
+if ($output -match "(?m)^ISSUE99_WORKS") {
     Write-Pass "Bash pane executes commands correctly"
 } else {
     Write-Fail "Bash pane did not produce expected output"
@@ -143,6 +165,15 @@ Start-Sleep -Seconds 1
 Write-Host ""
 Write-Test "3. default-shell with bare name: bash"
 
+# A bare `bash` is found on PATH like any program (on a typical host it is
+# System32's WSL launcher). Git for Windows puts only Git\cmd on PATH, which
+# holds no bash, so where nothing named bash is on PATH (a clean VM with Git
+# installed) tests 3 and 8 have nothing to run and are skipped.
+$bareBash = Get-Command bash -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $bareBash) {
+    Write-Host "[SKIP] no bash on PATH: a bare 'bash' default-shell cannot resolve here (tests 3 and 8)" -ForegroundColor Yellow
+} else {
+Write-Info "  bare 'bash' resolves to $($bareBash.Source)"
 Set-Content -Path $confPath -Value 'set -g default-shell bash'
 
 $session = "issue99_test3"
@@ -164,6 +195,7 @@ if ($LASTEXITCODE -eq 0) {
 
 & $PSMUX kill-session -t $session 2>$null | Out-Null
 Start-Sleep -Seconds 1
+}
 
 # ============================================================
 # Test 4: new-window also uses bash when default-shell is set
@@ -217,11 +249,15 @@ if ($img1.Image -ieq $gitBash) {
 } else {
     Write-Fail "New window runs '$($img1.Image)', not the configured Git bash"
 }
-# And the shell really is a live Git bash: BASH_VERSION answers.
+# And the shell really is a live Git bash: BASH_VERSION answers. A login
+# Git bash takes 7 to 12 s to its first prompt where every MSYS fork is slow
+# (measured outside psmux too), and keys sent before readline is up can be
+# lost, so wait for the prompt, then for the answer.
+$null = Wait-PaneOutput $session '\$\s*$'
 & $PSMUX send-keys -t $session 'echo BASH_CHECK_$BASH_VERSION' Enter 2>&1 | Out-Null
 $sw99 = [System.Diagnostics.Stopwatch]::StartNew()
 $capOut = ""
-while ($sw99.ElapsedMilliseconds -lt 10000) {
+while ($sw99.ElapsedMilliseconds -lt 25000) {
     $capOut = (& $PSMUX capture-pane -t $session -p 2>&1) | Out-String
     if ($capOut -match "BASH_CHECK_\d") { break }
     Start-Sleep -Milliseconds 500
@@ -283,9 +319,8 @@ Start-Sleep -Seconds 3
 
 # Check PSMUX_SESSION is set
 & $PSMUX send-keys -t $session 'echo "PSMUX=$PSMUX_SESSION"' Enter 2>&1 | Out-Null
-Start-Sleep -Seconds 1
-$output = (& $PSMUX capture-pane -t $session -p 2>&1) | Out-String
-if ($output -match "PSMUX=.+") {
+$output = Wait-PaneOutput $session '(?m)^PSMUX=.+'
+if ($output -match "(?m)^PSMUX=.+") {
     Write-Pass "PSMUX_SESSION is set in bash pane"
 } else {
     Write-Fail "PSMUX_SESSION not set in bash pane"
@@ -294,9 +329,8 @@ if ($output -match "PSMUX=.+") {
 
 # Check TMUX is set
 & $PSMUX send-keys -t $session 'echo "TMUX_VAR=$TMUX"' Enter 2>&1 | Out-Null
-Start-Sleep -Seconds 1
-$output = (& $PSMUX capture-pane -t $session -p 2>&1) | Out-String
-if ($output -match "TMUX_VAR=.+") {
+$output = Wait-PaneOutput $session '(?m)^TMUX_VAR=.+'
+if ($output -match "(?m)^TMUX_VAR=.+") {
     Write-Pass "TMUX env var is set in bash pane"
 } else {
     Write-Fail "TMUX env var not set in bash pane"
@@ -346,9 +380,10 @@ if ($shellVal.Trim() -match "bash") {
 
 # Create a new window — this MUST use bash now
 & $PSMUX new-window -t $session 2>&1 | Out-Null
-Start-Sleep -Seconds 3
-
-$cmd = (& $PSMUX display-message -t $session -p '#{pane_current_command}' 2>&1) | Out-String
+# A login Git bash runs helpers such as `which` from its profile first, and
+# #{pane_current_command} names the foreground process (as tmux does), so
+# poll until the startup is over instead of sampling once.
+$cmd = Wait-CurrentCommand $session 'bash'
 Write-Info "  new-window after runtime set: $($cmd.Trim())"
 if ($cmd.Trim() -match "bash") {
     Write-Pass "New window uses bash after runtime default-shell change"
@@ -358,9 +393,7 @@ if ($cmd.Trim() -match "bash") {
 
 # Split window — also must use bash
 & $PSMUX split-window -t $session -v 2>&1 | Out-Null
-Start-Sleep -Seconds 2
-
-$cmd = (& $PSMUX display-message -t $session -p '#{pane_current_command}' 2>&1) | Out-String
+$cmd = Wait-CurrentCommand $session 'bash'
 Write-Info "  split-window after runtime set: $($cmd.Trim())"
 if ($cmd.Trim() -match "bash") {
     Write-Pass "Split pane uses bash after runtime default-shell change"
@@ -377,6 +410,9 @@ Start-Sleep -Seconds 1
 Write-Host ""
 Write-Test "8. Runtime set-option with bare bash name"
 
+if (-not $bareBash) {
+    Write-Host "[SKIP] no bash on PATH (see test 3)" -ForegroundColor Yellow
+} else {
 $session = "issue99_test8"
 & $PSMUX new-session -d -s $session 2>&1 | Out-Null
 Start-Sleep -Seconds 3
@@ -397,6 +433,7 @@ if ($cmd.Trim() -match "bash|wsl|conhost") {
 
 & $PSMUX kill-session -t $session 2>$null | Out-Null
 Start-Sleep -Seconds 1
+}
 
 # ============================================================
 # CLEANUP — restore original config

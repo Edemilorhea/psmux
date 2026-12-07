@@ -316,29 +316,100 @@ pub enum TerminalQuery {
     Da2,
     /// Device status.
     DsrStatus,
-    /// Private mode status.
-    DecrqmPrivate(u16),
-    /// ANSI mode status.
-    DecrqmAnsi(u16),
+    /// Private mode status (`CSI ? Ps $ p`).
+    DecrqmPrivate {
+        /// The mode asked about, 1 or more.
+        mode: u16,
+        /// The mode as the parser met the query, as tmux answers it
+        /// (`INPUT_CSI_QUERY_PRIVATE`, input.c:1651-1722 at tag 3.8): 1 set,
+        /// 2 reset, 4 permanently reset, 0 not known. `None` when the host
+        /// holds the answer: 2026, whose updates the host gates, and 12 when
+        /// the program set neither a cursor shape nor a blink, which the host
+        /// answers from its `cursor-style` option.
+        value: Option<u8>,
+    },
+    /// ANSI mode status (`CSI Ps $ p`).
+    DecrqmAnsi {
+        /// The mode asked about, 1 or more.
+        mode: u16,
+        /// The mode as the parser met the query: 1 set, 2 reset, 0 not known
+        /// (`INPUT_CSI_QUERY`, input.c:1638-1650 at tag 3.8).
+        value: u8,
+    },
     /// XTWINOPS pixel size report request (`CSI 14 t`, `15`, `16`).
     WindowReport(u16),
     /// XTVERSION (`CSI > q`, `CSI > 0 q`).
     Xtversion,
     /// Light or dark colour scheme (`CSI ? 996 n`).
     ColourScheme,
+    /// XTSMGRAPHICS (`CSI ? item ; action ; value S`). A missing parameter is
+    /// 0 and one holding a colon -1, as tmux's `input_get` reads them.
+    GraphicsAttribute {
+        /// 1 is the colour registers, 2 the sixel geometry, 3 the `ReGIS` geometry.
+        item: i32,
+        /// 1 reads, 2 resets, 3 sets, 4 reads the maximum.
+        action: i32,
+        /// The value for a set.
+        value: i32,
+    },
     /// Default foreground colour (`OSC 10 ; ?`).
-    ForegroundColour,
+    ForegroundColour {
+        /// The pane's own colour when the query was met, its styles' and the
+        /// program's (`Screen::default_foreground`). `None` leaves the reply
+        /// to the outer terminal's colour, as tmux's `window_pane_get_fg`
+        /// does (window.c:2758 at tag 3.8).
+        colour: Option<(u8, u8, u8)>,
+        /// The query ended in BEL, not ST. See [`TerminalQuery::PaletteColour`].
+        bel: bool,
+    },
     /// Default background colour (`OSC 11 ; ?`).
-    BackgroundColour,
-    /// One of the sixteen ANSI palette colours (an `index ; ?` pair of an
-    /// `OSC 4`).
+    BackgroundColour {
+        /// As [`TerminalQuery::ForegroundColour`]'s.
+        colour: Option<(u8, u8, u8)>,
+        /// The query ended in BEL, not ST. See [`TerminalQuery::PaletteColour`].
+        bel: bool,
+    },
+    /// Cursor colour (`OSC 12 ; ?`).
+    CursorColour {
+        /// The colour when the query was met: the program's, then the
+        /// `cursor-colour` default. `None` gets no reply, as in tmux
+        /// (`input_osc_12`, input.c:3164 at tag 3.8).
+        colour: Option<(u8, u8, u8)>,
+        /// The query ended in BEL, not ST. See [`TerminalQuery::PaletteColour`].
+        bel: bool,
+    },
+    /// DECRQSS for the cursor style (`DCS $ q SP q ST`).
+    CursorStyle {
+        /// The style the program set with DECSCUSR as the parser met the
+        /// query, 1 to 6, or 0 when it set none or set 0, which the host
+        /// answers with its `cursor-style` option (`input_handle_decrqss`,
+        /// input.c:2571-2602 at tag 3.8).
+        style: u8,
+    },
+    /// Any other DECRQSS (`DCS $ q Pt ST`), a setting tmux does not report.
+    UnknownSetting,
+    /// A palette colour (an `index ; ?` pair of an `OSC 4`), any index.
     PaletteColour {
-        /// The palette index asked for, 0 to 15.
+        /// The palette index asked for, 0 to 255.
         index: u8,
         /// The pane's own entry for it when the query was met, set by an
-        /// earlier `OSC 4`, so the reply is the colour at that point of the
-        /// stream, as tmux's `input_osc_4` answers it.
+        /// earlier `OSC 4` or by `pane-colours`, so the reply is the colour at
+        /// that point of the stream, as tmux's `input_osc_4` answers it.
         own: Option<(u8, u8, u8)>,
+        /// The query ended in BEL, not ST. tmux ends the reply the same way
+        /// (`input_osc_colour_reply` takes `ictx->input_end`, input.c at tag
+        /// 3.8).
+        bel: bool,
+    },
+    /// The clipboard (`OSC 52 ; selection ; ?`), answered from the paste
+    /// buffers or the system clipboard as the host's options say
+    /// (`input_osc_52_reply`, input.c:3341 at tag 3.8).
+    Clipboard {
+        /// The selection the reply names: the first of `cpqs01234567` the
+        /// query gave, or 0 for none.
+        selection: u8,
+        /// The query ended in BEL, not ST. See [`TerminalQuery::PaletteColour`].
+        bel: bool,
     },
 }
 

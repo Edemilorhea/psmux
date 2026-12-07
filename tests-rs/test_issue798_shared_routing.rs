@@ -74,10 +74,9 @@ fn commands_whose_target_is_not_in_their_session_never_route() {
         "detach-client -t B:1",
         "new-session -d -t B:",
         "move-window -s A:1 -t B:",
-        "join-pane -s A:1 -t B:0",
         "swap-pane -s A:1 -t B:0",
+        "swap-window -s A:1 -t B:0",
         "link-window -s A:1 -t B:",
-        "break-pane -t B:",
         "set-buffer -t B: x",
     ] {
         assert_eq!(sibling_for_line(line, 1, &r), None, "{line}");
@@ -85,11 +84,62 @@ fn commands_whose_target_is_not_in_their_session_never_route() {
 }
 
 #[test]
+fn join_pane_move_pane_and_break_pane_run_where_their_target_is() {
+    // #798 round 23: their handler resolves -t in its own session and drops
+    // a session part, so the line runs in the session -t names; a -s in
+    // another session is then moved by the loop (server::across).
+    let r = refs();
+    for line in [
+        "join-pane -s A:1 -t B:0",
+        "joinp -s A:1 -t =B:0",
+        "move-pane -s A:1.1 -t B:0",
+        "break-pane -s A:0.1 -t B:",
+        "breakp -t B:3",
+    ] {
+        assert_eq!(sibling_for_line(line, 1, &r), Some(2), "{line}");
+    }
+    assert_eq!(sibling_for_line("join-pane -s B:1 -t A:0", 1, &r), None);
+    assert_eq!(sibling_for_line("break-pane -s B:0.1 -t :4", 1, &r), None);
+}
+
+#[test]
 fn lists_and_clusters_are_left_alone() {
     let r = refs();
     assert_eq!(sibling_for_line("new-window -t B: ; new-window -t A:", 1, &r), None);
-    assert_eq!(sibling_for_line("new-window -dt B:", 1, &r), None);
+    assert_eq!(sibling_for_line("new-window -dt B:", 1, &r), Some(2));
     assert_eq!(sibling_for_line("new-window -- -t B:", 1, &r), None);
+}
+
+#[test]
+fn the_target_is_read_where_the_sessions_handler_reads_it() {
+    let r = refs();
+    for line in [
+        "bind -n F7 send-keys -t B: -l XQ",
+        "bind-key -T root F7 new-window -t B:",
+        "set-hook -g after-split-window new-window -t B:",
+        "confirm-before -p x kill-session -t B:",
+        "kill-session -at B",
+        "send-keys -lt B: x",
+        "new-window -- -t B:",
+        "send-keys -t A: -tB: x",
+        "send-keys -t A: x -tB: -t",
+    ] {
+        assert_eq!(sibling_for_line(line, 1, &r), None, "{line}");
+    }
+    for line in [
+        "new-window -dt B:",
+        "kill-pane -at B:1",
+        "set @x v -t B:",
+        "set -t B: @x 1",
+        "new-window x -t B:",
+        "display -p -t$2: x",
+        "new-window -dt A: -t B:",
+        "new-window -t A: -t B:",
+        "send-keys -tA: -t B: x",
+        "send-keys -t A: -t=B: x",
+    ] {
+        assert_eq!(sibling_for_line(line, 1, &r), Some(2), "{line}");
+    }
 }
 
 #[test]
@@ -179,5 +229,97 @@ fn check_server_start_per_session_arm_is_masters() {
     match saved {
         Some(v) => std::env::set_var("PSMUX_SERVER_MODE", v),
         None => std::env::remove_var("PSMUX_SERVER_MODE"),
+    }
+}
+
+#[test]
+fn queue_loop_start_outside_the_shared_server_queues_nothing() {
+    let _lock = crate::util::lock_test_env();
+    let saved = std::env::var("PSMUX_SERVER_MODE").ok();
+    assert!(
+        !crate::server::shared::server::in_shared_server(),
+        "a test process is no shared server"
+    );
+
+    for mode in ["per-session", "shared"] {
+        std::env::set_var("PSMUX_SERVER_MODE", mode);
+        let env = vec![("K".to_string(), "V".to_string())];
+        let queued = crate::server::shared::queue_loop_start(
+            Some("X"),
+            None,
+            Some("sub"),
+            None,
+            &env,
+            (80, 24),
+            7,
+        );
+        assert!(!queued, "mode {mode}: the caller goes on to master's path");
+        assert_eq!(
+            crate::server::shared::server::queued_starts(),
+            0,
+            "mode {mode}: nothing is queued"
+        );
+    }
+
+    match saved {
+        Some(v) => std::env::set_var("PSMUX_SERVER_MODE", v),
+        None => std::env::remove_var("PSMUX_SERVER_MODE"),
+    }
+}
+
+#[test]
+fn prepare_hook_start_needs_a_usable_hook_session_directory() {
+    use crate::server::shared::router::NewSessionArgs;
+    use crate::server::shared::server::prepare_hook_start;
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(dir.is_absolute() && dir.is_dir());
+    let missing = dir.join("psmux-798-no-such-directory");
+    let relative = std::path::PathBuf::from("relative-directory");
+    let with_dir = |start_dir: Option<&str>| NewSessionArgs {
+        start_dir: start_dir.map(str::to_string),
+        ..Default::default()
+    };
+
+    for bad in [None, Some(relative.as_path()), Some(missing.as_path())] {
+        for start_dir in [None, Some("sub")] {
+            let mut args = with_dir(start_dir);
+            assert!(
+                prepare_hook_start(&mut args, bad).is_err(),
+                "{bad:?} with -c {start_dir:?}"
+            );
+            assert_eq!(
+                args,
+                with_dir(start_dir),
+                "{bad:?} with -c {start_dir:?} leaves the arguments"
+            );
+        }
+    }
+
+    let mut args = with_dir(None);
+    assert_eq!(prepare_hook_start(&mut args, Some(&dir)), Ok(()));
+    assert_eq!(args.start_dir, None);
+    assert_eq!(args.cwd.as_deref(), Some(dir.to_string_lossy().as_ref()));
+
+    let mut args = with_dir(Some("sub"));
+    assert_eq!(prepare_hook_start(&mut args, Some(&dir)), Ok(()));
+    assert_eq!(
+        args.start_dir.as_deref(),
+        Some(dir.join("sub").to_string_lossy().as_ref())
+    );
+    assert_eq!(args.cwd.as_deref(), Some(dir.to_string_lossy().as_ref()));
+
+    let absolute = missing.to_string_lossy().into_owned();
+    for hook_dir in [None, Some(relative.as_path())] {
+        let mut args = with_dir(Some(&absolute));
+        assert_eq!(
+            prepare_hook_start(&mut args, hook_dir),
+            Ok(()),
+            "an absolute -c needs no hook directory"
+        );
+        assert_eq!(args, with_dir(Some(&absolute)));
     }
 }

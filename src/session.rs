@@ -67,6 +67,9 @@ pub fn set_held_marker(base: &str, held: bool) {
 /// started to the commands queued after it (issue #734). Set only on those
 /// child invocations, never in a server's environment.
 pub const ROUTE_WARM_ENV: &str = "PSMUX_ROUTE_WARM";
+/// Set with [`ROUTE_WARM_ENV`] on the commands of a `start-server` list that
+/// come before its `new-session` (#1147): they go to the named standby first.
+pub const ROUTE_WARM_PIN_ENV: &str = "PSMUX_ROUTE_WARM_PIN";
 
 /// Whether `new-session` must claim the namespace's standby whatever its flags
 /// (issue #734). True when the namespace has no session and its standby is the
@@ -83,15 +86,16 @@ pub fn cli_must_claim_standby(dir: &std::path::Path, ns: Option<&str>, route_war
 
 /// Commands that finish a held claim (issue #734): the claim renames the
 /// standby and re-homes it to `-c`, but cannot replace the shell it is
-/// already running or change its size. A command (`initial_cmd`, the shell
+/// already running. The size is part of the claim itself (`-x`/`-y`): a
+/// `resize-window` here would also turn the window's `window-size` to
+/// `manual` (cmd-resize-window.c:109), which tmux's `new-session -x -y`
+/// does not do. A command (`initial_cmd`, the shell
 /// form, or `raw_cmd`, the argv after `--`) replaces the pane in place, which
 /// keeps the server, the only identity a held claim promises, unchanged.
 pub fn held_claim_followups(
     initial_cmd: Option<&str>,
     raw_cmd: Option<&[String]>,
     start_dir: Option<&str>,
-    width: Option<u16>,
-    height: Option<u16>,
 ) -> Vec<String> {
     use crate::util::quote_arg;
     let mut lines = Vec::new();
@@ -110,17 +114,6 @@ pub fn held_claim_followups(
         }
         line.push_str(" -- ");
         line.push_str(&command);
-        line.push('\n');
-        lines.push(line);
-    }
-    if width.is_some() || height.is_some() {
-        let mut line = String::from("resize-window");
-        if let Some(w) = width {
-            line.push_str(&format!(" -x {}", w));
-        }
-        if let Some(h) = height {
-            line.push_str(&format!(" -y {}", h));
-        }
         line.push('\n');
         lines.push(line);
     }
@@ -3967,6 +3960,24 @@ pub fn resolve_routing_target_with(
     // else a namespaced `X__default` so `-L X` never leaks to the un-namespaced
     // `default` server. With no `-L`, stay unresolved (the caller keeps "default").
     l_socket_name.map(|ns| format!("{}__default", ns))
+}
+
+/// The standby a pinned `start-server` list command goes to (#1147): the one
+/// `route_warm` names, when `pin` is set, it is this namespace's and it is up.
+/// Such a command builds the session the list's `new-session` is about to
+/// claim from that standby, so neither the calling pane's session nor the
+/// namespace's latest one may take it.
+pub fn pinned_standby_route(
+    l_socket_name: Option<&str>,
+    psmux_dir: &std::path::Path,
+    route_warm: Option<&str>,
+    pin: bool,
+) -> Option<String> {
+    if !pin {
+        return None;
+    }
+    let warm = warm_base_for(l_socket_name);
+    (route_warm == Some(warm.as_str()) && psmux_dir.join(format!("{}.port", warm)).is_file()).then_some(warm)
 }
 
 /// The session of the pane this command runs in, named by `$TMUX`, when it is

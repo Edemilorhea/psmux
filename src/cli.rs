@@ -423,9 +423,7 @@ pub fn display_reply_error(reply: &str, template: &str, literal: bool) -> Option
     if !SERVER_ERRORS.iter().any(|p| message.starts_with(p)) {
         return None;
     }
-    if (literal || !template.contains('#'))
-        && line == crate::util::visual_escape_message(template)
-    {
+    if (literal || !template.contains('#')) && line == template {
         return None;
     }
     Some(message.to_string())
@@ -499,7 +497,7 @@ pub const DISPLAY_ALL_VARIABLES: &[&str] = &[
     "pane_at_left", "pane_at_right", "pane_at_top", "pane_bg", "pane_bottom",
     "pane_current_command", "pane_current_path", "pane_dead", "pane_fg", "pane_format",
     "pane_height", "pane_id", "pane_in_mode", "pane_index", "pane_input_off", "pane_last",
-    "pane_left", "pane_marked", "pane_marked_set", "pane_path", "pane_pb_progress", "pane_pb_state", "pane_pid", "pane_pipe",
+    "pane_left", "pane_marked", "pane_marked_set", "pane_path", "pane_pb_progress", "pane_pb_state", "pane_pid", "pane_pipe", "pane_pipe_pid",
     "pane_right", "pane_search_string", "pane_start_command", "pane_start_path",
     "pane_synchronized", "pane_tabs", "pane_title", "pane_top", "pane_tty",
     "pane_unseen_changes", "pane_width", "pid", "scroll_region_lower", "scroll_region_upper",
@@ -1587,6 +1585,8 @@ SET OPTIONS (use with: set -g <option> <value>):
     scroll-on-clear     Bool Send the screen to history when it is cleared (default: on)
     cursor-colour       Str  Colour of the cursor, under OSC 12 from the pane (default: none)
     aggressive-resize   Bool Resize to smallest client (default: off)
+    window-size         Str  largest, smallest, manual or latest (default: latest)
+    default-size        Str  Size of what no client sizes (default: 120x30)
     set-titles          Bool Update terminal title (default: off)
     set-titles-string   Str  Terminal title format
     default-shell       Str  Shell to launch (default: pwsh)
@@ -2610,3 +2610,7 @@ mod tests_switch_client_best_client;
 #[cfg(test)]
 #[path = "../tests-rs/test_empty_pane_target.rs"]
 mod tests_empty_pane_target;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1151_display_print_raw.rs"]
+mod tests_issue1151_display_print_raw;

@@ -53,6 +53,13 @@ pub enum ControlNotification {
     WindowAdd { window_id: usize },
     WindowClose { window_id: usize },
     WindowRenamed { window_id: usize, name: String },
+    /// `%unlinked-window-add` / `-close` / `-renamed`: a window of ANOTHER
+    /// session of the server (tmux control-notify.c). Only the shared server
+    /// (#798, src/server/shared) sends them; a per session server has no
+    /// other session.
+    UnlinkedWindowAdd { window_id: usize },
+    UnlinkedWindowClose { window_id: usize },
+    UnlinkedWindowRenamed { window_id: usize, name: String },
     WindowPaneChanged { window_id: usize, pane_id: usize },
     LayoutChange { window_id: usize, layout: String, visible_layout: String, flags: String },
     SessionChanged { session_id: usize, name: String },
@@ -1767,6 +1774,8 @@ pub struct CopyModeState {
     /// `toggle-position` is pane-local too, so a pane parked in copy mode keeps
     /// its own answer while another pane is focused (#704)
     pub hide_position: bool,
+    /// `copy-mode -e` (tmux's `scroll_exit`), pane-local like `hide_position`
+    pub scroll_exit: bool,
     /// true when the pane was in CopySearch (not CopyMode)
     pub in_search: bool,
     /// search input buffer (only meaningful when in_search == true)
@@ -2045,6 +2054,12 @@ pub struct AppState {
     /// on the mode the way tmux's `hide_position` does, so leaving copy mode
     /// and coming back shows the indicator again.
     pub copy_hide_position: bool,
+    /// tmux's `scroll_exit`: set when the mode is created by `copy-mode -e`
+    /// (or later by `send -X scroll-exit-on`). While set, page-down,
+    /// halfpage-down and scroll-down leave copy mode once the view is back at
+    /// the bottom with no selection (window-copy.c window_copy_pagedown1 and
+    /// window_copy_cmd_scroll_down, #1161).
+    pub copy_scroll_exit: bool,
     /// Set by a copy-mode command that changes only how the mode is drawn, with
     /// nothing in the pane or the layout to notice. The server loop turns it
     /// into one frame and clears it. tmux says the same thing by returning
@@ -2337,6 +2352,10 @@ pub struct AppState {
     pub style_colours: crate::style_colours::StyleColours,
     /// window-size: "smallest", "largest", "manual", "latest" (default "latest")
     pub window_size: String,
+    /// `default-size` (session option): the size of a session and of a new
+    /// window that no client sizes, and of every new window under
+    /// `window-size manual` (resize_window::new_window_area).
+    pub default_size: String,
     /// Requested manual geometry, keyed by window ID. The visible geometry may
     /// be smaller while a control client has a per-window size constraint.
     pub manual_window_sizes: std::collections::HashMap<usize, (u16, u16)>,
@@ -2393,6 +2412,12 @@ pub struct AppState {
     /// is server wide there (config::made_session_runs). Without it a config
     /// with `new-session -d` would start servers without end.
     pub config_made_session: bool,
+    /// Set by `claim-prepare` (#1147): this standby has already adopted the
+    /// environment and loaded the config that a claim would, before a
+    /// `start-server` command list ran on it. Holds what the claim needs
+    /// from that step: the spawn inputs the standby booted with, and whether
+    /// the adopted environment changed anything / PATH.
+    pub claim_prepared: Option<((String, bool, bool, bool, bool), bool, bool)>,
     /// set-clipboard: "on", "off", "external" (default "external", as tmux)
     pub set_clipboard: String,
     /// One-shot clipboard text to be sent to the client via OSC 52 (set by yank, consumed by dump-state).
@@ -3596,6 +3621,7 @@ impl AppState {
             copy_search_history_pos: None,
             copy_search_marks: false,
             copy_hide_position: false,
+            copy_scroll_exit: false,
             copy_needs_redraw: false,
             in_process_option_writes: Vec::new(),
             named_registers: std::collections::HashMap::new(),
@@ -3727,6 +3753,7 @@ impl AppState {
                 crate::option_array::spec("status-format").expect("status-format is in ARRAY_OPTIONS"),
             ),
             window_size: "latest".to_string(),
+            default_size: crate::resize_window::DEFAULT_SIZE_TEXT.to_string(),
             manual_window_sizes: std::collections::HashMap::new(),
             allow_passthrough: "off".to_string(),
             host_events: Default::default(),
@@ -3749,6 +3776,7 @@ impl AppState {
             source_defer: None,
             startup_source_lines: Vec::new(),
             config_made_session: false,
+            claim_prepared: None,
             set_clipboard: "external".to_string(),
             clipboard_osc52: None,
             bell_forward: false,
@@ -4261,7 +4289,8 @@ pub enum CtrlReq {
     ListWindows(mpsc::Sender<String>),
     ListWindowsTmux(mpsc::Sender<String>),
     ListWindowsFormat(mpsc::Sender<String>, String),
-    ListTree(mpsc::Sender<String>),
+    /// `list-tree`, or `list-tree -F fmt` with each row's text (#1160).
+    ListTree(Option<String>, mpsc::Sender<String>),
     /// Issue #257: simplified layout (split kind/sizes + pane ids)
     /// for a specific window, used for choose-tree preview rendering.
     WindowLayout(usize, mpsc::Sender<String>),
@@ -4359,7 +4388,11 @@ pub enum CtrlReq {
     /// cold one. A follow up `rename-window` was observably not equivalent: it
     /// left the session visible under the standby's pool name, and lost the
     /// name entirely whenever that second request did not land.
-    ClaimSession(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>, mpsc::Sender<String>),
+    ClaimSession(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>, (Option<u16>, Option<u16>, bool), mpsc::Sender<String>),
+    /// `claim-prepare`: a `start-server` with a command list loads the
+    /// config on its standby before the list runs, as tmux's server does at
+    /// start, so the claim that follows keeps what the list set (#1147).
+    ClaimPrepare(Option<Vec<u8>>, mpsc::Sender<String>),
     SwapPane(String),
     /// swap-pane `-s <src>` `-t <dst>`: swap the two panes named by the RAW
     /// target specs (issues #442 and #689).  `src` of None is tmux's default
@@ -4966,7 +4999,9 @@ pub enum CtrlReq {
     /// Open a client chooser (prefix+w's tree or prefix+s's session list) for
     /// a choose-tree that came from the CLI, on the client switch-client
     /// would pick.
-    OpenChooser(crate::choose_tree::ChooserKind, Option<String>),
+    /// The chooser, its template (#912) and its -F row format (#1160).
+    /// And whether every window opens expanded (plain choose-tree).
+    OpenChooser(crate::choose_tree::ChooserKind, Option<String>, Option<String>, bool),
     /// Set status bar message (fire-and-forget, no response channel needed).
     StatusMessage(String),
     /// Clear the command prompt history.
@@ -5657,7 +5692,7 @@ impl CtrlReq {
             | CtrlReq::SessionInfo(_)
             | CtrlReq::SessionInfoFormat(..)
             | CtrlReq::HasSession(_)
-            | CtrlReq::ListTree(_)
+            | CtrlReq::ListTree(..)
             | CtrlReq::DumpLayout(_)
             | CtrlReq::ExpandFormat(..)
             | CtrlReq::SessionOptionQuery(..)

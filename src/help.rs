@@ -36,7 +36,10 @@ pub const PREFIX_DEFAULTS: &[(&str, &str)] = &[
     ("n",       "next-window"),
     ("p",       "previous-window"),
     ("l",       "last-window"),
-    ("w",       "choose-tree"),
+    // tmux: bind -N 'Choose a window from a list' w { choose-tree -Zw }
+    // (key-bindings.c). -w opens with the windows collapsed; a bare
+    // choose-tree would open every one expanded.
+    ("w",       "choose-tree -Zw"),
     ("&",       "confirm-before -p 'kill-window #W? (y/n)' kill-window"),
     (",",       "rename-window"),
     // tmux binds `'` to a plain prompt (key-bindings.c:364, tag 3.7c):
@@ -627,6 +630,8 @@ const OPTIONS_REF: &[(&str, &str)] = &[
     ("clock-mode-style",           "24-with-seconds"),
     ("renumber-windows",           "off"),
     ("aggressive-resize",          "off"),
+    ("window-size",                "latest"),
+    ("default-size",               "120x30"),
     ("automatic-rename",           "on"),
     ("synchronize-panes",          "off"),
     ("set-titles",                 "off"),

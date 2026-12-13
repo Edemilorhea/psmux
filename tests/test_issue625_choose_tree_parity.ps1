@@ -16,7 +16,7 @@
 #   4. Because panes were listed, the digit needed depended on how many panes
 #      each window had, so the window number in the status bar was useless.
 #
-# tmux ground truth (C:\Users\godwin\Documents\workspace\tmux):
+# tmux ground truth (C:\src\tmux):
 #   mode-tree.c mode_tree_build_lines  -> `mti->key = '0' + mti->line`, a ZERO
 #                                         based index over the VISIBLE lines
 #   mode-tree.c mode_tree_key          -> `mtd->current = choice; *key = '\r';`
@@ -141,8 +141,9 @@ $r = Drive "^b{SLEEP:600}w{SLEEP:1400}" -Dump
 $screen = $r.Screen
 $open = $screen -match 'choose-tree'
 Add-Result "chooser opened" $open ""
-# Four window rows, one per window: exactly the `(N panes)` labels and no more.
-$windowRows = ([regex]::Matches($screen, '\d+ panes\)')).Count
+# Four window rows, one per window, and no more. A window row is
+# "+  N: name..." (tmux's tree format since #1160); a pane row has no marker.
+$windowRows = ([regex]::Matches($screen, '[-+]\s+\d+: \S')).Count
 Add-Result "exactly four window rows are visible (no pane rows)" ($windowRows -eq 4) `
     "rows with a pane count=$windowRows"
 # Every visible line carries its tmux jump key and a +/- expansion marker, so

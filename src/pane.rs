@@ -80,7 +80,7 @@ impl PaneInputSink for QueuedPaneWriter {
         let closed = self.closed.clone();
         Some(Box::new(move || {
             if !closed.load(Ordering::Acquire) {
-                let _ = tx.send(PaneInput::Bytes(portable_pty::win::conpty::CYGWIN_RESIZE_PRIME.to_vec()));
+                let _ = tx.send(PaneInput::ResizePrime);
             }
         }))
     }
@@ -139,6 +139,10 @@ pub(crate) enum PaneInput {
     /// (`WriteConsoleInputW`), the route `input::choose_paste_route` picks
     /// where conhost strips the paste markers from the pipe (issue #684).
     InjectPaste(InjectPaste),
+    /// A Cygwin runtime pane was resized here: the writer thread writes
+    /// [`portable_pty::win::conpty::CYGWIN_RESIZE_PRIME`] right before the
+    /// next input queued after this mark (see [`wire_resize_prime`]).
+    ResizePrime,
 }
 
 /// A bracketed paste waiting on a pane's queue to be injected into the pane
@@ -176,26 +180,34 @@ pub trait PaneInputSink: std::io::Write + Send {
         Err(job)
     }
 
-    /// A hook that queues the Cygwin resize prime behind everything already
-    /// queued for this pane (see [`wire_resize_prime`]).  `None` when this
+    /// A hook that has the Cygwin resize prime written right before the next
+    /// input this pane gets (see [`wire_resize_prime`]).  `None` when this
     /// writer has no queue to keep it in order.
     fn resize_prime_hook(&self) -> Option<Box<dyn FnMut() + Send>> {
         None
     }
 }
 
-/// Hand `master` a hook that queues
-/// [`portable_pty::win::conpty::CYGWIN_RESIZE_PRIME`] on `writer`'s queue
-/// after every resize that changes the size.  The master keeps it only when
-/// the pane child runs on the Cygwin console runtime (Git bash, MSYS2,
-/// Cygwin), which loses the first input record after a resize; other panes
-/// never see the prime.
+/// Hand `master` a hook that, after every resize that changes the size, has
+/// [`portable_pty::win::conpty::CYGWIN_RESIZE_PRIME`] written right before
+/// the next input `writer` delivers.  The master keeps it only when the pane
+/// child runs on the Cygwin console runtime (Git bash, MSYS2, Cygwin), which
+/// loses the first input record after a resize; other panes never see the
+/// prime.
 ///
-/// The prime rides the pane's own input queue, not a second handle on the
-/// pipe: resizes and every write that queues pane input run on the server
-/// thread, and the pane writer thread delivers queued items whole and in
-/// order, so the prime lands after whatever was queued before the resize (a
-/// whole paste, a whole key sequence) and never inside it.
+/// The hook queues a mark ([`PaneInput::ResizePrime`]) on the pane's own
+/// input queue: resizes and every write that queues pane input run on the
+/// server thread, so the mark sits after whatever was queued before the
+/// resize (a whole paste, a whole key sequence) and before anything queued
+/// after it.  The pane writer thread, the one thread that writes the pipe,
+/// passes the mark and writes the prime, in a write of its own, right before
+/// the next input it delivers; never inside a paste or a key sequence.
+/// Written at the resize instead, it could be read before the
+/// runtime took the size change in, and the key typed later was then the
+/// record lost (see the table at `CYGWIN_RESIZE_PRIME`): through psmux,
+/// test_gitbash_split_first_key lost the first key after 5 of 100 splits on
+/// Windows 11 26300 that way, and 0 of 100 with the prime held back.  No
+/// input, no prime.
 pub(crate) fn wire_resize_prime(master: &dyn portable_pty::MasterPty, writer: &dyn PaneInputSink) {
     if let Some(hook) = writer.resize_prime_hook() {
         let _ = master.set_resize_hook(hook);
@@ -392,6 +404,8 @@ pub(crate) fn spawn_pane_write_queue_with(
         .name("pane-writer".to_string())
         .spawn(move || {
             let mut broken = false;
+            // A ResizePrime mark was passed and no input has followed it yet.
+            let mut prime_pending = false;
             // An item taken while coalescing that is not bytes: it is next.
             let mut next: Option<PaneInput> = None;
             loop {
@@ -420,6 +434,7 @@ pub(crate) fn spawn_pane_write_queue_with(
                         if broken || closed_rx.load(Ordering::Acquire) {
                             continue;
                         }
+                        write_pending_resize_prime(&mut *inner, &mut prime_pending);
                         if inner.write_all(&buf).is_err() {
                             broken = true;
                             failed_rx.store(true, Ordering::Release);
@@ -432,6 +447,7 @@ pub(crate) fn spawn_pane_write_queue_with(
                         if broken || closed_rx.load(Ordering::Acquire) {
                             continue;
                         }
+                        write_pending_resize_prime(&mut *inner, &mut prime_pending);
                         if inner.write_all(&buf).is_err() {
                             broken = true;
                             failed_rx.store(true, Ordering::Release);
@@ -443,6 +459,15 @@ pub(crate) fn spawn_pane_write_queue_with(
                     PaneInput::InjectPaste(job) => {
                         if closed_rx.load(Ordering::Acquire) {
                             continue;
+                        }
+                        // The prime goes down the pipe and the paste into the
+                        // console input directly, so the two are not ordered
+                        // against each other.  Injection is the route only
+                        // below build 22523 (input::choose_paste_route) and
+                        // the prime is sent only from 22000, so this meets
+                        // 22000 to 22522 alone.
+                        if !broken {
+                            write_pending_resize_prime(&mut *inner, &mut prime_pending);
                         }
                         let r = injector(job.pid, &job.text, &closed_rx);
                         crate::debug_log::input_log(
@@ -470,10 +495,25 @@ pub(crate) fn spawn_pane_write_queue_with(
                             failed_rx.store(true, Ordering::Release);
                         }
                     }
+                    PaneInput::ResizePrime => prime_pending = true,
                 }
             }
         });
     Box::new(QueuedPaneWriter { tx, closed, pipe_bytes, failed })
+}
+
+/// Write [`portable_pty::win::conpty::CYGWIN_RESIZE_PRIME`] to `inner` when
+/// a [`PaneInput::ResizePrime`] mark was passed since the last input, so it
+/// lands right before the input about to be written.
+fn write_pending_resize_prime(inner: &mut dyn std::io::Write, pending: &mut bool) {
+    if !std::mem::take(pending) {
+        return;
+    }
+    let prime = portable_pty::win::conpty::CYGWIN_RESIZE_PRIME;
+    if inner.write_all(prime).is_ok() {
+        let _ = inner.flush();
+        crate::pty_trace::mark("w", 0, prime);
+    }
 }
 
 /// Cached resolved shell path to avoid repeated `which::which()` PATH scans.
@@ -1172,14 +1212,15 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     // ── Empty window (tmux new-window -E): a new window whose single pane has
     // no command/process. It renders blank until respawn-pane gives it one. ──
     if empty {
-        let area = app.client_area;
+        let area = crate::resize_window::new_window_area(app);
         let rows = (if area.height > 1 { area.height } else { 30 }).max(MIN_PANE_DIM);
         let cols = (if area.width > 1 { area.width } else { 120 }).max(MIN_PANE_DIM);
         let pane_id = app.next_pane_id;
         if let Some(pane) = crate::popup::create_empty_pane(rows, cols, pane_id) {
             app.next_pane_id += 1;
-            app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: hostname_cached(), id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
+            app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: hostname_cached(), id: app.next_win_id, area: crate::resize_window::new_window_area(app), window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
             app.next_win_id += 1;
+            crate::resize_window::note_window_created(app, app.next_win_id - 1);
             app.active_idx = app.windows.len() - 1;
             app.on_window_appended();
         }
@@ -1251,7 +1292,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
             app.warm_pane.trace_tokens()
         );
         // Resize to current terminal dimensions if they changed since pre-spawn
-        let area = app.client_area;
+        let area = crate::resize_window::new_window_area(app);
         let rows = if area.height > 1 { area.height } else { 30 }.max(MIN_PANE_DIM);
         let cols = if area.width > 1 { area.width } else { 120 }.max(MIN_PANE_DIM);
         let need_resize = rows != wp.rows || cols != wp.cols;
@@ -1301,8 +1342,9 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
             }
             let win_name = default_shell_name(None, configured_shell);
             let initial_pane_id = wp.pane_id;
-            app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![initial_pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
+            app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: crate::resize_window::new_window_area(app), window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![initial_pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
             app.next_win_id += 1;
+            crate::resize_window::note_window_created(app, app.next_win_id - 1);
             app.active_idx = app.windows.len() - 1;
             app.on_window_appended();
             crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
@@ -1313,7 +1355,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     }
     // ── Normal path: spawn a new ConPTY + shell synchronously ──
     // Use actual terminal size if known, otherwise fall back to defaults
-    let area = app.client_area;
+    let area = crate::resize_window::new_window_area(app);
     let rows = if area.height > 1 { area.height } else { 30 }.max(MIN_PANE_DIM);
     let cols = if area.width > 1 { area.width } else { 120 }.max(MIN_PANE_DIM);
     let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
@@ -1404,8 +1446,9 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     if !warm_eligible {
         hold_pool_for_cold_pane(app, &pane);
     }
-    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
+    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: crate::resize_window::new_window_area(app), window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
     app.next_win_id += 1;
+    crate::resize_window::note_window_created(app, app.next_win_id - 1);
     app.active_idx = app.windows.len() - 1;
     app.on_window_appended();
     crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
@@ -1872,6 +1915,9 @@ pub fn warm_spawn_params(app: &mut AppState) -> Option<WarmSpawnParams> {
 /// whether or not the spare pool is on: this pane is the session's own first
 /// window spawned early, not a spare.
 pub fn boot_spawn_params(app: &mut AppState, boot: BootCommand) -> WarmSpawnParams {
+    // The first pane starts before the config has run, at the size run_server
+    // set from -x/-y (or the default); the window made after the config has
+    // its final size, and the pane follows it.
     let area = app.client_area;
     let rows = if area.height > 1 { area.height } else { 30 }.max(MIN_PANE_DIM);
     let cols = if area.width > 1 { area.width } else { 120 }.max(MIN_PANE_DIM);
@@ -2000,8 +2046,9 @@ pub fn adopt_boot_pane(app: &mut AppState, wp: crate::types::WarmPane, boot: &Bo
     // Booted below normal if this server was a standby then; a claim that
     // came first already made it a session, so the pane is the user's now.
     foreground_shell(app, pane.child_pid);
-    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
+    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: crate::resize_window::new_window_area(app), window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
     app.next_win_id += 1;
+    crate::resize_window::note_window_created(app, app.next_win_id - 1);
     app.active_idx = app.windows.len() - 1;
     app.on_window_appended();
     crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);
@@ -2124,7 +2171,7 @@ pub fn create_window_raw(pty_system: &dyn portable_pty::PtySystem, app: &mut App
     // #607: same copy-mode ownership handover as create_window_with_env.
     let prev_pane = crate::copy_mode::active_pane_id(app);
     crate::copy_mode::park_mode_on_active_pane(app);
-    let area = app.client_area;
+    let area = crate::resize_window::new_window_area(app);
     let rows = if area.height > 1 { area.height } else { 30 };
     let cols = if area.width > 1 { area.width } else { 120 };
     let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
@@ -2177,8 +2224,9 @@ pub fn create_window_raw(pty_system: &dyn portable_pty::PtySystem, app: &mut App
     let pane = Pane { master: pair.master, writer: pty_writer, child, term, last_rows: size.rows, last_cols: size.cols, id: raw_pane_id, title: hostname_cached(), title_locked: false, child_pid, data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape, bell_pending, cpr_pending, color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring, spawned_at: Some(std::time::Instant::now()), start_command: start_command_raw_argv(raw_args), cwd_hint: None };
     app.next_pane_id += 1;
     let win_name = std::path::Path::new(&raw_args[0]).file_stem().and_then(|s| s.to_str()).unwrap_or(&raw_args[0]).to_string();
-    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![raw_pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
+    app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: crate::resize_window::new_window_area(app), window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![raw_pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
     app.next_win_id += 1;
+    crate::resize_window::note_window_created(app, app.next_win_id - 1);
     app.active_idx = app.windows.len() - 1;
     app.on_window_appended();
     crate::copy_mode::retarget_mode_to_active_pane(app, prev_pane);

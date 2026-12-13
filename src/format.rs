@@ -28,6 +28,33 @@ thread_local! {
     static NO_STRFTIME: Cell<bool> = const { Cell::new(false) };
     // Set while a held standby answers a client (see `with_sessionless`).
     static SESSIONLESS: Cell<bool> = const { Cell::new(false) };
+    // The kind of object a format is expanded for (see `with_format_type`).
+    static FORMAT_TYPE: Cell<Option<FormatType>> = const { Cell::new(None) };
+}
+
+/// What a format is expanded for, tmux's `ft->type` (format.c
+/// format_defaults): a pane when one was given, else a window, else a
+/// session. It answers `#{pane_format}`, `#{window_format}` and
+/// `#{session_format}`, which tmux's tree format (window-tree.c
+/// WINDOW_TREE_DEFAULT_FORMAT) branches on to draw each kind of row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatType {
+    Session,
+    Window,
+    Pane,
+}
+
+/// Run `f` with formats expanded for an object of kind `t`. Outside it the
+/// three `*_format` variables keep their old answers.
+pub fn with_format_type<R>(t: FormatType, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<FormatType>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORMAT_TYPE.set(self.0);
+        }
+    }
+    let _restore = Restore(FORMAT_TYPE.replace(Some(t)));
+    f()
 }
 
 /// Run `f` with formats expanded as on a server that has no session.
@@ -211,8 +238,14 @@ pub fn expand_format(fmt: &str, app: &AppState) -> String {
 /// cmd-run-shell.c:144, cmd-set-option.c). A shell command is full of `%`
 /// that is not strftime: cmd's `%VAR%`, PowerShell's `%` alias, `100%`.
 pub fn expand_format_untimed(fmt: &str, app: &AppState) -> String {
+    with_untimed(|| expand_format(fmt, app))
+}
+
+/// Run `f` with formats expanded without the strftime pass (see
+/// [`expand_format_untimed`]).
+pub fn with_untimed<R>(f: impl FnOnce() -> R) -> R {
     let prev = NO_STRFTIME.replace(true);
-    let out = expand_format(fmt, app);
+    let out = f();
     NO_STRFTIME.set(prev);
     out
 }
@@ -487,9 +520,25 @@ fn format_job_command(cmd: &str) -> std::process::Command {
     use std::process::Command;
     use crate::platform::HideWindowCommandExt;
     let mut c = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]).hide_window();
-        c
+        // Written into cmd's command line verbatim as `/S /C "<cmd>"`, the
+        // form pane commands use (pane::cmd_line_args). As an ordinary
+        // argument the command got `\"` escapes that cmd reads literally, so
+        // `#(echo "a b")` printed `\"a b\"`, a quoted program path did not
+        // run and `#(cmd /c echo a)` ended in a stray `"`.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let line = cmd.replace(['\r', '\n'], " ");
+            let mut c = Command::new("cmd");
+            c.args(["/S", "/C"]).raw_arg(format!("\"{line}\"")).hide_window();
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", cmd]);
+            c
+        }
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", cmd]);
@@ -1726,6 +1775,9 @@ fn expand_var_inner(var: &str, app: &AppState, win_idx: usize) -> String {
             if app.session_group.is_some() { "1".into() } else { "0".into() }
         }
         "session_grouped" => if app.session_group.is_some() { "1".into() } else { "0".into() },
+        "session_format" if FORMAT_TYPE.get().is_some() => {
+            if FORMAT_TYPE.get() == Some(FormatType::Session) { "1".into() } else { "0".into() }
+        }
         "session_format" | "session_many_attached" => if app.attached_clients > 1 { "1".into() } else { "0".into() },
         "session_path" => std::env::current_dir()
             .map(|d| d.to_string_lossy().into_owned())
@@ -1749,7 +1801,10 @@ fn expand_var_inner(var: &str, app: &AppState, win_idx: usize) -> String {
         "window_visible_layout" => crate::control::window_visible_layout_string(win, win.area),
         "window_width" => win.area.width.to_string(),
         "window_height" => win.area.height.to_string(),
-        "window_format" => "1".into(),
+        "window_format" => match FORMAT_TYPE.get() {
+            Some(t) if t != FormatType::Window => "0".into(),
+            _ => "1".into(),
+        },
         "window_activity" => app.created_at.timestamp().as_second().to_string(),
         "window_silence_flag" => if win.silence_flag { "1".into() } else { "0".into() },
         "window_bell_flag" => if win.bell_flag { "1".into() } else { "0".into() },
@@ -2118,13 +2173,33 @@ fn expand_var_inner(var: &str, app: &AppState, win_idx: usize) -> String {
             .map(|info| info.time.as_second().to_string())
             .unwrap_or_default(),
         "pane_dead_signal" => String::new(),
-        "pane_format" => "1".into(),
+        "pane_format" => match FORMAT_TYPE.get() {
+            Some(t) if t != FormatType::Pane => "0".into(),
+            _ => "1".into(),
+        },
         // select-pane -d / -e (tmux format.c format_cb_pane_input_off:
         // `wp->flags & PANE_INPUTOFF`).
         "pane_input_off" => {
             if target_pane().is_some_and(|p| p.input_off) { "1".into() } else { "0".into() }
         }
-        "pane_pipe" | "pane_unseen_changes" => "0".into(),
+        // Issue #1157 (tmux format.c format_cb_pane_pipe: `wp->pipe_fd != -1`):
+        // 1 while a pipe-pane command is attached to the pane. app.pipe_panes
+        // holds exactly the live pipes: pipe-pane removes the entry when it
+        // stops or toggles off, and service_pipe_panes drops one whose
+        // command has finished, at the top of every server loop iteration.
+        "pane_pipe" => {
+            let piped = target_pane()
+                .is_some_and(|p| app.pipe_panes.iter().any(|pp| pp.pane_id == p.id));
+            if piped { "1".into() } else { "0".into() }
+        }
+        // tmux format_cb_pane_pipe_pid: the pipe command's pid while piped,
+        // empty otherwise. The in-process `cat > file` sink has no process.
+        "pane_pipe_pid" => target_pane()
+            .and_then(|p| app.pipe_panes.iter().find(|pp| pp.pane_id == p.id))
+            .and_then(|pp| pp.process.as_ref())
+            .map(|c| c.id().to_string())
+            .unwrap_or_default(),
+        "pane_unseen_changes" => "0".into(),
         "pane_last" => {
             if let Some(p) = target_pane() {
                 if !app.last_pane_path.is_empty() {
@@ -2938,3 +3013,11 @@ pub(crate) fn strftime_fixed_for_test(
 #[cfg(test)]
 #[path = "../tests-rs/test_strftime_parity.rs"]
 mod tests_strftime_parity;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1157_pane_pipe_format.rs"]
+mod tests_issue1157_pane_pipe_format;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_format_job_cmd_quoting.rs"]
+mod tests_format_job_cmd_quoting;

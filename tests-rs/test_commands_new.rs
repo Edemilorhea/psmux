@@ -682,7 +682,8 @@ fn chooser_directives(app: &mut AppState, run: impl FnOnce(&mut AppState)) -> Ve
 fn choose_tree_asks_the_client_for_its_tree() {
     let mut app = mock_app_with_windows(&["editor", "server"]);
     let sent = chooser_directives(&mut app, |app| execute_command_string(app, "choose-tree").unwrap());
-    assert_eq!(sent, vec!["CHOOSE-TREE"]);
+    // A plain choose-tree opens every window expanded (tmux WINDOW_TREE_PANE).
+    assert_eq!(sent, vec!["CHOOSE-TREE {\"template\":null,\"format\":null,\"expand\":true}"]);
     // The server keeps no chooser of its own: none was ever drawn.
     assert!(!matches!(app.mode, Mode::WindowChooser { .. }));
 }
@@ -737,13 +738,15 @@ fn choose_tree_s_opens_the_session_list_and_w_the_tree() {
     // choose-session is `choose-tree -s`. `-s` wins over `-w`
     // (window-tree.c), so `choose-window -s` lists the sessions.
     for (cmd, want) in [
-        ("choose-tree", "CHOOSE-TREE"),
+        // A plain choose-tree opens every window expanded (#1160 follow up).
+        ("choose-tree", "CHOOSE-TREE {\"template\":null,\"format\":null,\"expand\":true}"),
         ("choose-tree -w", "CHOOSE-TREE"),
         ("choose-tree -Zw", "CHOOSE-TREE"),
         ("choose-tree -s", "CHOOSE-SESSION"),
         ("choose-tree -Zs", "CHOOSE-SESSION"),
         ("choose-tree -w -s", "CHOOSE-SESSION"),
-        ("choose-tree -F '#{session_name}'", "CHOOSE-TREE"),
+        // -F reaches the chooser as the text of every row (#1160).
+        ("choose-tree -F '#{session_name}'", "CHOOSE-TREE {\"template\":null,\"format\":\"#{session_name}\",\"expand\":true}"),
         ("choose-window", "CHOOSE-TREE"),
         ("choose-window -s", "CHOOSE-SESSION"),
         ("choose-session", "CHOOSE-SESSION"),
@@ -1313,12 +1316,15 @@ fn parse_action_direct_commands() {
     assert!(matches!(parse_command_to_action("detach"), Some(Action::Detach)));
     assert!(matches!(parse_command_to_action("rename-window"), Some(Action::RenameWindow)));
     assert!(matches!(parse_command_to_action("renamew"), Some(Action::RenameWindow)));
-    assert!(matches!(parse_command_to_action("choose-tree"), Some(Action::WindowChooser)));
+    // A plain choose-tree opens expanded, which WindowChooser (`-w`) cannot
+    // say, so it stays a whole command.
+    assert!(matches!(parse_command_to_action("choose-tree"), Some(Action::Command(_))));
     // tmux's default prefix+s and prefix+w: `choose-tree -Zs` and `-Zw`.
     assert!(matches!(parse_command_to_action("choose-tree -Zs"), Some(Action::SessionChooser)));
     assert!(matches!(parse_command_to_action("choose-tree -sZ"), Some(Action::SessionChooser)));
     assert!(matches!(parse_command_to_action("choose-tree -Zw"), Some(Action::WindowChooser)));
-    assert!(matches!(parse_command_to_action("choose-tree -F '#{s}'"), Some(Action::WindowChooser)));
+    // -F stays a whole command so its row format reaches the chooser (#1160).
+    assert!(matches!(parse_command_to_action("choose-tree -F '#{s}'"), Some(Action::Command(_))));
     assert!(matches!(parse_command_to_action("zoom-pane"), Some(Action::ZoomPane)));
     assert!(matches!(parse_command_to_action("resize-pane -Z"), Some(Action::ZoomPane)));
 }
@@ -1418,7 +1424,7 @@ fn format_action_roundtrips() {
         (Action::Paste, "paste-buffer"),
         (Action::Detach, "detach-client"),
         (Action::RenameWindow, "rename-window"),
-        (Action::WindowChooser, "choose-tree"),
+        (Action::WindowChooser, "choose-tree -Zw"),
         (Action::SessionChooser, "choose-tree -s"),
         (Action::ZoomPane, "resize-pane -Z"),
         (Action::MoveFocus(FocusDir::Up), "select-pane -U"),

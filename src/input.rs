@@ -3595,10 +3595,12 @@ pub fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()
                             Node::Leaf(p) if !p.dead && p.accepts_input() => {
                                 let mut injected = false;
                                 #[cfg(windows)]
-                                if let Some(pid) = p.child_pid {
-                                    if is_ctrl_c {
-                                        crate::platform::mouse_inject::send_ctrl_c_event(pid, false, false);
-                                    } else {
+                                let press = if is_ctrl_c {
+                                    p.child_pid.map(|pid| crate::platform::mouse_inject::send_ctrl_c_event(pid, false, false))
+                                } else { None };
+                                #[cfg(windows)]
+                                if !is_ctrl_c {
+                                    if let Some(pid) = p.child_pid {
                                         injected = crate::platform::mouse_inject::send_modified_key_event(pid, ch, true, false, false, None);
                                     }
                                 }
@@ -3606,6 +3608,10 @@ pub fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()
                                     let _ = p.writer.write_all(&[raw]);
                                     let _ = p.writer.flush();
                                 }
+                                // Issue #1156: confirm conhost raised the one
+                                // CTRL_C_EVENT from the byte, or raise it.
+                                #[cfg(windows)]
+                                if let Some(press) = press { press.byte_written(); }
                                 crate::debug_log::input_log("ctrl-key",
                                     &format!("sync inject_ctrl char='{}' pid={:?}", ch, p.child_pid));
                             }
@@ -3622,12 +3628,12 @@ pub fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()
                         if !active.dead {
                             let mut injected = false;
                             #[cfg(windows)]
-                            if let Some(pid) = active.child_pid {
-                                if is_ctrl_c {
-                                    // Keyboard pass-through: let raw-mode TUIs (opencode,
-                                    // neovim) handle 0x03 themselves (force=false).
-                                    crate::platform::mouse_inject::send_ctrl_c_event(pid, false, false);
-                                } else {
+                            let press = if is_ctrl_c {
+                                active.child_pid.map(|pid| crate::platform::mouse_inject::send_ctrl_c_event(pid, false, false))
+                            } else { None };
+                            #[cfg(windows)]
+                            if !is_ctrl_c {
+                                if let Some(pid) = active.child_pid {
                                     injected = crate::platform::mouse_inject::send_modified_key_event(pid, inject_char, true, false, false, None);
                                 }
                             }
@@ -3635,6 +3641,8 @@ pub fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()
                                 let _ = active.writer.write_all(&[ctrl_char]);
                                 let _ = active.writer.flush();
                             }
+                            #[cfg(windows)]
+                            if let Some(press) = press { press.byte_written(); }
                             crate::debug_log::input_log("ctrl-key",
                                 &format!("inject_ctrl char='{}' pid={:?}", inject_char, active.child_pid));
                         }
@@ -5046,14 +5054,13 @@ pub fn send_key_to_active_forced(app: &mut AppState, k: &str, force_signal: bool
                 // to terminate any foreground app (including opencode, neovim).
                 // Without -f, direct keyboard Ctrl+C lets TUIs handle 0x03 themselves.
                 #[cfg(windows)]
-                if c.eq_ignore_ascii_case(&'c') {
-                    if p.child_pid.is_none() {
-                        p.child_pid = crate::platform::mouse_inject::get_child_pid(&*p.child);
-                    }
-                    if let Some(pid) = p.child_pid {
-                        crate::platform::mouse_inject::send_ctrl_c_event(pid, false, force_signal);
-                    }
+                if c.eq_ignore_ascii_case(&'c') && p.child_pid.is_none() {
+                    p.child_pid = crate::platform::mouse_inject::get_child_pid(&*p.child);
                 }
+                #[cfg(windows)]
+                let press = if c.eq_ignore_ascii_case(&'c') {
+                    p.child_pid.map(|pid| crate::platform::mouse_inject::send_ctrl_c_event(pid, false, force_signal))
+                } else { None };
                 // Through write_pane_input, never straight to the writer: C-[
                 // is 0x1b, a lone ESC, and on a ConPTY that a win32 record
                 // has latched (any arrow or function key into nvim does) a
@@ -5061,6 +5068,10 @@ pub fn send_key_to_active_forced(app: &mut AppState, k: &str, force_signal: bool
                 // so C-[ vanished and took the Backspace after it along
                 // (issue #860, the #588 repair this arm used to skip).
                 write_pane_input(p, &[ctrl_char]);
+                // Issue #1156: 0x03 is a plain writer write here (no record,
+                // no console lock), so the press can wait for its signal.
+                #[cfg(windows)]
+                if let Some(press) = press { press.byte_written(); }
             }
             s if (s.starts_with("M-") || s.starts_with("m-")) && s.chars().count() == 3 => {
                 let c = s.chars().nth(2).unwrap_or('a');

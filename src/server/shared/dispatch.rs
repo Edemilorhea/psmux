@@ -790,7 +790,13 @@ pub(crate) fn dispatch(
                 // copied from server/mod.rs run_server (line 4396 at 86a78100)
                 CtrlReq::ListWindowsFormat(resp, fmt) => { helpers::propagate_osc_titles(&mut app); let text = format_list_windows(&app, &fmt); let _ = resp.send(text); }
                 // copied from server/mod.rs run_server (line 4397 at 86a78100)
-                CtrlReq::ListTree(resp) => { let json = list_tree_json(&app)?; let _ = resp.send(json); }
+                CtrlReq::ListTree(fmt, resp) => {
+                    let json = match fmt.as_deref() {
+                        Some(fmt) => crate::util::list_tree_rows_json(&app, fmt)?,
+                        None => list_tree_json(&app)?,
+                    };
+                    let _ = resp.send(json);
+                }
                 // copied from server/mod.rs run_server (line 4498 at 86a78100)
                 CtrlReq::SendKeys(keys, literal, force_signal) => {
                     // #828: tmux's send-keys hands its keys to the target
@@ -1027,6 +1033,12 @@ pub(crate) fn dispatch(
                                                 // console-wide CTRL_C_EVENT that aborts a
                                                 // booting WSL launch (#579).
                                                 if ctrl == 0x03 {
+                                                    // Issue #1156: in plain pane input the router may hand
+                                                    // back a press that waits for conhost's own CTRL_C_EVENT
+                                                    // from the byte (it holds the console lock meanwhile, so
+                                                    // only that mode, where writing the byte takes no lock).
+                                                    let verify = matches!(app.mode, Mode::Passthrough);
+                                                    let mut press = None;
                                                     if let Some(win) = app.windows.get_mut(app.active_idx) {
                                                         // The console signal bypasses the pane
                                                         // writer, so it needs the input-off gate
@@ -1036,11 +1048,13 @@ pub(crate) fn dispatch(
                                                                 p.child_pid = crate::platform::mouse_inject::get_child_pid(&*p.child);
                                                             }
                                                             if let Some(pid) = p.child_pid {
-                                                                crate::platform::mouse_inject::send_ctrl_c_event(pid, false, force_signal);
+                                                                let pr = crate::platform::mouse_inject::send_ctrl_c_event(pid, false, force_signal);
+                                                                if verify { press = Some(pr); }
                                                             }
                                                         }
                                                     }
                                                     send_text_to_active(&mut app, &String::from(ctrl as char))?;
+                                                    if let Some(press) = press { press.byte_written(); }
                                                 } else if !crate::input::active_pane_host_parses_win32_input(&mut app) {
                                                     // Issue #845: this pane's console host
                                                     // predates win32 input mode (it never
@@ -2051,6 +2065,8 @@ pub(crate) fn dispatch(
                         };
                         output.push_str(&format!("default-shell {}\n", shell_val));
                     }
+                    output.push_str(&format!("default-size {}\n",
+                        crate::util::quote_arg_if_needed(&app.default_size)));
                     // Quoted the way tmux shows it: the default holds `"` and
                     // `\`, which go escaped inside the quotes (#862).
                     output.push_str(&format!("word-separators {}\n",
@@ -2783,8 +2799,8 @@ pub(crate) fn dispatch(
                     state_dirty = true;
                 }
                 // the same as server/mod.rs run_server
-                CtrlReq::OpenChooser(kind, template) => {
-                    crate::commands::open_client_chooser(&app, kind, template.as_deref());
+                CtrlReq::OpenChooser(kind, template, format, expand) => {
+                    crate::commands::open_client_chooser(&app, kind, template.as_deref(), format.as_deref(), expand);
                 }
                 // copied from server/mod.rs run_server (line 4340 at 86a78100)
                 CtrlReq::MouseDown(cid,x,y) => { if app.mouse_enabled { let previous = crate::program_status::focused_identity(&app); app.latest_client_id = Some(cid); remote_mouse_down(&mut app, x, y); if crate::program_status::focused_identity(&app) != previous { crate::program_status::acknowledge_focused(&app); } state_dirty = true; meta_dirty = true; echo_pending_until = Some(Instant::now()); } }
@@ -4309,6 +4325,15 @@ pub(crate) fn dispatch(
         if hook_event == Some("after-rename-session") && !app.control_clients.is_empty() {
             let name = app.session_name.clone();
             control::emit_notification(&app, crate::types::ControlNotification::SessionRenamed { name });
+        }
+        // copied from run_server (server/mod.rs at d2e34857, the
+        // after-rename-window arm), #798 round 24: a -CC client of the
+        // session hears %window-renamed, as in the default mode; the other
+        // sessions' clients hear %unlinked-window-renamed (server.rs).
+        if hook_event == Some("after-rename-window") && !app.control_clients.is_empty() && !app.windows.is_empty() {
+            let active_win = &app.windows[app.active_idx.min(app.windows.len() - 1)];
+            let (window_id, name) = (active_win.id, active_win.name.clone());
+            control::emit_notification(&app, crate::types::ControlNotification::WindowRenamed { window_id, name });
         }
         temp_target::restore_temp_focus(&mut app, &mut temp_focus_restore);
         control::sync_window_changes(&mut app);

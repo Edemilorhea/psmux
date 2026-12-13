@@ -59,7 +59,7 @@ fn run_cli_new_session(args: &[&str], config_session: bool) -> String {
         cmd.arg("-L").arg(ns);
     }
     cmd.arg("new-session").args(args);
-    for var in ["PSMUX_TARGET_SESSION", "PSMUX_TARGET_FULL", crate::session::ROUTE_WARM_ENV, "TMUX"] {
+    for var in ["PSMUX_TARGET_SESSION", "PSMUX_TARGET_FULL", crate::session::ROUTE_WARM_ENV, crate::session::ROUTE_WARM_PIN_ENV, "TMUX"] {
         cmd.env_remove(var);
     }
     if config_session {
@@ -830,6 +830,29 @@ fn validate_target(
     match r.recv_timeout(Duration::from_secs(60)) {
         Ok(result) => result,
         Err(_) => Err("no response from server (timed out)".to_string()),
+    }
+}
+
+/// How long a connection waits for the server loop to answer `new-window`
+/// or `split-window`, the commands that start a process. tmux's client waits
+/// for its command however long it takes. This wait was 2 s, and a spawn
+/// that took longer (a loaded machine, a slow `before-new-window` hook)
+/// closed the connection with NO output and exit 0 while the window was
+/// still created: `new-window -P -F '#{window_name}'` printed nothing. The
+/// loop answers every such request, and a dropped request disconnects the
+/// channel at once, so a longer wait only matters when the loop is really
+/// that slow; it costs nothing when the reply comes.
+pub(crate) const SPAWN_REPLY_WAIT: Duration = Duration::from_secs(60);
+
+/// Wait up to `wait` for a spawning command's reply. `Err(Some(msg))`: the
+/// loop did not answer in time, tell the caller (tmux has no such case, but
+/// silence read as success). `Err(None)`: the request was dropped unanswered
+/// (the server is going away), which says nothing as before.
+pub(crate) fn recv_spawn_reply<T>(rrx: &mpsc::Receiver<T>, wait: Duration) -> Result<T, Option<String>> {
+    match rrx.recv_timeout(wait) {
+        Ok(v) => Ok(v),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(Some("no response from server (timed out)".to_string())),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(None),
     }
 }
 
@@ -4184,11 +4207,14 @@ match cmd {
         if print_info {
             let (rtx, rrx) = mpsc::channel::<String>();
             let _ = tx.send(CtrlReq::NewWindowPrint(cmd_str, name, detached, start_dir, format_str, rtx, title, empty, env_sets, placement));
-            if let Ok(text) = rrx.recv_timeout(Duration::from_millis(2000)) {
-                if !text.is_empty() {
-                    let _ = write!(write_stream, "{}\n", text);
-                    let _ = write_stream.flush();
-                }
+            let text = match recv_spawn_reply(&rrx, SPAWN_REPLY_WAIT) {
+                Ok(text) => text,
+                Err(Some(e)) => format!("ERROR: {}", e),
+                Err(None) => String::new(),
+            };
+            if !text.is_empty() {
+                let _ = write!(write_stream, "{}\n", text);
+                let _ = write_stream.flush();
             }
             if !persistent && pending_chain.is_empty() { break; }
         } else if persistent {
@@ -4198,7 +4224,11 @@ match cmd {
             // "create window failed: index N in use" and "can't find window".
             let (otx, orx) = mpsc::channel::<Result<(), String>>();
             let _ = tx.send(CtrlReq::NewWindow(cmd_str, name, detached, start_dir, title, empty, env_sets, placement, Some(otx)));
-            if let Ok(Err(e)) = orx.recv_timeout(Duration::from_secs(5)) {
+            let failed = match recv_spawn_reply(&orx, SPAWN_REPLY_WAIT) {
+                Ok(Err(e)) | Err(Some(e)) => Some(e),
+                Ok(Ok(())) | Err(None) => None,
+            };
+            if let Some(e) = failed {
                 let _ = writeln!(write_stream, "ERROR: {}", e);
                 let _ = write_stream.flush();
             }
@@ -4245,17 +4275,22 @@ match cmd {
         if print_info {
             let (rtx, rrx) = mpsc::channel::<String>();
             let _ = tx.send(CtrlReq::SplitWindowPrint(kind, cmd_str, detached, start_dir, split_size, format_str, rtx, title, env_sets, zoom_after_split));
-            if let Ok(text) = rrx.recv_timeout(Duration::from_millis(2000)) {
-                write_split_reply(&mut write_stream, &text, persistent);
+            match recv_spawn_reply(&rrx, SPAWN_REPLY_WAIT) {
+                Ok(text) => write_split_reply(&mut write_stream, &text, persistent),
+                Err(Some(e)) => write_split_reply(&mut write_stream, &format!("ERROR: {}", e), persistent),
+                Err(None) => {}
             }
             if !persistent && pending_chain.is_empty() { break; }
         } else {
             let (rtx, rrx) = mpsc::channel::<String>();
             let _ = tx.send(CtrlReq::SplitWindow(kind, cmd_str, detached, start_dir, split_size, rtx, title, env_sets, zoom_after_split));
-            if let Ok(err_msg) = rrx.recv_timeout(Duration::from_millis(2000)) {
-                if !err_msg.is_empty() {
-                    write_split_reply(&mut write_stream, &err_msg, persistent);
-                }
+            let err_msg = match recv_spawn_reply(&rrx, SPAWN_REPLY_WAIT) {
+                Ok(text) => text,
+                Err(Some(e)) => format!("ERROR: {}", e),
+                Err(None) => String::new(),
+            };
+            if !err_msg.is_empty() {
+                write_split_reply(&mut write_stream, &err_msg, persistent);
             }
         }
     }
@@ -4620,7 +4655,11 @@ match cmd {
         }
         if !persistent && pending_chain.is_empty() { break; }
     }
-    "list-tree" => { let (rtx, rrx) = mpsc::channel::<String>(); let _ = tx.send(CtrlReq::ListTree(rtx)); if let Ok(text) = rrx.recv() { if persistent { let _ = tx.send(CtrlReq::ShowTextPopup("list-tree".to_string(), text)); } else { write_listing(&mut write_stream, &text); } } if !persistent && pending_chain.is_empty() { break; } }
+    "list-tree" => {
+        // `-F fmt` (#1160): each row's choose-tree text, expanded on the
+        // server where the format engine and the panes are.
+        let fmt = args.iter().position(|a| *a == "-F").and_then(|i| args.get(i + 1)).map(|s| s.to_string());
+        let (rtx, rrx) = mpsc::channel::<String>(); let _ = tx.send(CtrlReq::ListTree(fmt, rtx)); if let Ok(text) = rrx.recv() { if persistent { let _ = tx.send(CtrlReq::ShowTextPopup("list-tree".to_string(), text)); } else { write_listing(&mut write_stream, &text); } } if !persistent && pending_chain.is_empty() { break; } }
     "window-layout" => {
         // Issue #257: return simplified layout JSON for a given window id.
         // Usage: window-layout <window_id>
@@ -4944,6 +4983,18 @@ match cmd {
             let _ = tx.send(CtrlReq::RenameSession(name.to_string()));
         }
     }
+    "claim-prepare" => {
+        // Internal (#1147): `start-server` readies its standby before the
+        // command list runs. Usage: claim-prepare [-E <env hex>]
+        let parsed = crate::util::parse_claim_args_full(&args);
+        let env_bytes = parsed.env_inline.as_deref().and_then(crate::client_env::hex_decode);
+        let (rtx, rrx) = mpsc::channel::<String>();
+        let _ = tx.send(CtrlReq::ClaimPrepare(env_bytes, rtx));
+        if let Ok(resp) = rrx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let _ = write!(write_stream, "{}", resp);
+            let _ = write_stream.flush();
+        }
+    }
     "claim-session" => {
         // Warm-server claim: rename + synchronous response so CLI knows it's done.
         // Usage: claim-session <name> [<client-cwd>] [-p <priority>] [-e <env-file>] [-n <window-name>]
@@ -4961,7 +5012,7 @@ match cmd {
             let client_cwd = non_flag.get(1).cloned();
             let (rtx, rrx) = mpsc::channel::<String>();
             let env_bytes = parsed.env_inline.as_deref().and_then(crate::client_env::hex_decode);
-            let _ = tx.send(CtrlReq::ClaimSession(name, client_cwd, client_priority, parsed.env_file, parsed.window_name, env_bytes, rtx));
+            let _ = tx.send(CtrlReq::ClaimSession(name, client_cwd, client_priority, parsed.env_file, parsed.window_name, env_bytes, (parsed.width, parsed.height, parsed.detached), rtx));
             if let Ok(resp) = rrx.recv_timeout(std::time::Duration::from_secs(5)) {
                 let _ = write!(write_stream, "{}", resp);
                 let _ = write_stream.flush();
@@ -5243,14 +5294,14 @@ match cmd {
                 }
             }
             if print_stdout {
-                // #647 (WIN-03): tmux prints `display-message -p` through
-                // server_client_print(tc, 0, evb) (cmd-display-message.c:152),
-                // whose parse == 0 arm always visually encodes the result with
-                // VIS_OCTAL|VIS_CSTYLE|VIS_NOSLASH (server-client.c:3089-3091).
-                // ESC, CR, BEL and friends become printable escapes; a tab or
-                // newline is left alone, because VIS_TAB and VIS_NL are not in
-                // that flag set.
-                let text = crate::util::visual_escape_message(&text);
+                // #1151: the result is printed verbatim, as list-panes -F
+                // prints it. tmux 3.4 and 3.5 visually encoded every command's
+                // output (cmdq_print -> server_client_print(c, 0, evb)); tmux
+                // 3.6 dropped that for all of them (5fd45b38 "Do not strvis
+                // output to terminal from commands.": cmdq_print_data now
+                // passes parse = 1). #647 matched the 3.4 encoding here only.
+                // Names stay clean: clean_name still runs when a window or
+                // session name is set.
                 if persistent {
                     let _ = tx.send(CtrlReq::ShowTextPopup("display-message".to_string(), text));
                 } else {
@@ -7017,11 +7068,13 @@ match cmd {
         // chosen row in place of the chooser's own switch.
         let kind = crate::choose_tree::chooser_kind(&args);
         let template = crate::choose_tree::chooser_template(&args);
+        let format = crate::choose_tree::chooser_format(&args);
+        let expand = crate::choose_tree::chooser_expands_windows(&args);
         if persistent {
-            let line = crate::choose_tree::directive_line(kind, template.as_deref());
+            let line = crate::choose_tree::directive_line_opts(kind, template.as_deref(), format.as_deref(), expand);
             let _ = crate::types::send_directive_to_client(client_id, &line);
         } else {
-            let _ = tx.send(CtrlReq::OpenChooser(kind, template));
+            let _ = tx.send(CtrlReq::OpenChooser(kind, template, format, expand));
         }
         if !persistent && pending_chain.is_empty() { break; }
     }
@@ -7992,8 +8045,10 @@ fn dispatch_control_command(
                 let _ = tx.send(CtrlReq::DisplayMessage(rtx, fmt, target_pane_idx, !print_mode, None, client, flags));
             }
             if let Ok(text) = rrx.recv_timeout(Duration::from_secs(5)) {
-                // Same visual encoding as the one-shot route above (#647).
-                let shown = if print_mode { crate::util::visual_escape_message(&text) } else { String::new() };
+                // Verbatim, as the one-shot route above (#1151): tmux 3.8
+                // writes a control client's `display -p` result with
+                // control_write(c, "%s", msg), unencoded.
+                let shown = if print_mode { text.clone() } else { String::new() };
                 let reply = match &verbose_template {
                     Some(template) => format!("{}{}", crate::util::display_verbose_trace(template, &text), shown),
                     None if print_mode => shown,
@@ -9820,3 +9875,7 @@ mod tests_issue1088_cc_if_shell_blocks;
 #[cfg(test)]
 #[path = "../../tests-rs/test_idle_attached_wakeups.rs"]
 mod tests_idle_attached_wakeups;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_spawn_reply_wait.rs"]
+mod tests_spawn_reply_wait;

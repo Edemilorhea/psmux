@@ -1336,6 +1336,23 @@ fn surface_config_warnings(since_epoch: u64, detached: bool) {
         eprintln!("psmux:   {}", w);
     }
 }
+/// Send `claim-prepare` to the standby `warm_base` (#1147): it adopts this
+/// process's environment and loads the config now, before a `start-server`
+/// command list runs on it, as tmux's server does when it starts. Best
+/// effort: a standby that does not answer is claimed as before.
+fn prepare_standby_for_list(warm_base: &str) {
+    let Some(port) = std::fs::read_to_string(crate::paths::port_file(warm_base))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+    else {
+        return;
+    };
+    let Some(key) = crate::session::read_session_key(warm_base).ok().filter(|k| !k.is_empty()) else {
+        return;
+    };
+    let line = format!("claim-prepare -E {}\n", crate::client_env::own_environment_hex());
+    let _ = crate::session::send_auth_cmd_response(&format!("127.0.0.1:{}", port), &key, line.as_bytes());
+}
 /// Make sure namespace `ns` has its `__warm__` standby (`warm_base`) running,
 /// spawning one if not. With `wait`, return only once it answers commands,
 /// because `start-server` is about to hand it its queued commands (#734).
@@ -1900,12 +1917,28 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
             tmux_env.as_deref(),
             &psmux_dir,
         );
+        // #798: a pane of a shared server that moved to another session
+        // answers for that session; unchanged for any other pane.
+        let pane_session = crate::server::shared::cli_pane_session(l_socket_name.as_deref(), tmux_env.as_deref(), pane_session);
         target_from_context = pane_session.is_some();
         // A command queued after `start-server` (issue #734) carries the
         // standby that start-server brought up, so it reaches that server
         // even before anything has made it the namespace's held one.
         let route_warm = env::var(crate::session::ROUTE_WARM_ENV).ok();
-        if let Some(name) = pane_session.or_else(|| {
+        // ... and when that list goes on to make a session, it reaches that
+        // standby before anything else, the calling pane's session or the
+        // namespace's latest included: the session is built there (#1147).
+        let pinned = crate::session::pinned_standby_route(
+            l_socket_name.as_deref(),
+            &psmux_dir,
+            route_warm.as_deref(),
+            env::var_os(crate::session::ROUTE_WARM_PIN_ENV).is_some(),
+        );
+        if pinned.is_some() {
+            target_from_context = false;
+        }
+        let pane_session = if pinned.is_some() { None } else { pane_session };
+        if let Some(name) = pinned.or(pane_session).or_else(|| {
             crate::session::resolve_routing_target_with(
                 l_socket_name.as_deref(),
                 None,
@@ -2561,12 +2594,9 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                 // Parse initial dimensions via -x / -y flags
                 let srv_init_width = args.iter().position(|a| a == "-x").and_then(|i| args.get(i+1)).and_then(|s| s.parse::<u16>().ok());
                 let srv_init_height = args.iter().position(|a| a == "-y").and_then(|i| args.get(i+1)).and_then(|s| s.parse::<u16>().ok());
-                let srv_init_size = match (srv_init_width, srv_init_height) {
-                    (Some(w), Some(h)) => Some((w, h)),
-                    (Some(w), None) => Some((w, 24)),
-                    (None, Some(h)) => Some((80, h)),
-                    _ => None,
-                };
+                // Either may be missing: the server takes the other from
+                // `default-size` once the config has run (cmd-new-session.c:255-266).
+                let srv_init_size = (srv_init_width, srv_init_height);
                 // Parse session group target via -g flag
                 let srv_group_target = args.iter().position(|a| a == "-g").and_then(|i| args.get(i+1)).map(|s| s.clone());
                 // Parse -e environment variables (may appear multiple times)
@@ -2908,11 +2938,25 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                                     // standby that predates it ignores the value as a third
                                     // positional; a current one never opens the -e file (see
                                     // client_env::own_environment_hex).
+                                    // A held claim (#1149) carries `-x`/`-y`: the session
+                                    // takes them as its size, as a cold spawn
+                                    // does, so later windows are made at it.
+                                    let mut size_flag = String::new();
+                                    if held_claim {
+                                        if let Some(w) = init_width { size_flag.push_str(&format!(" -x {}", w)); }
+                                        if let Some(h) = init_height { size_flag.push_str(&format!(" -y {}", h)); }
+                                    }
+                                    // `-d`: no client will size this session, so it
+                                    // takes `default-size` as tmux's new-session -d
+                                    // does (cmd-new-session.c:255-266).
+                                    if detached {
+                                        size_flag.push_str(" -d");
+                                    }
                                     let inline_flag = format!(" -E {}", crate::client_env::own_environment_hex());
                                     let claim_cmd = if let Some(ref cwd) = client_cwd {
-                                        format!("claim-session {} {} -p {}{}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(cwd), crate::util::quote_arg(&claim_prio), env_flag, name_flag, inline_flag)
+                                        format!("claim-session {} {} -p {}{}{}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(cwd), crate::util::quote_arg(&claim_prio), env_flag, name_flag, size_flag, inline_flag)
                                     } else {
-                                        format!("claim-session {} -p {}{}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(&claim_prio), env_flag, name_flag, inline_flag)
+                                        format!("claim-session {} -p {}{}{}{}{}\n", crate::util::quote_arg(&name), crate::util::quote_arg(&claim_prio), env_flag, name_flag, size_flag, inline_flag)
                                     };
                                     match crate::session::send_auth_cmd_response(
                                         &warm_addr, &warm_key,
@@ -3215,8 +3259,6 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                         initial_cmd.as_deref(),
                         raw_cmd_args.as_deref(),
                         start_dir.as_deref(),
-                        init_width,
-                        init_height,
                     ) {
                         match send_control_with_response(line) {
                             Ok(resp) if resp.trim_start().starts_with("ERROR") => {
@@ -3395,7 +3437,11 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                 // Always read the reply: an index in use or a window the -t
                 // cannot find is tmux's error on stderr at exit 1, where the
                 // old fire and forget send exited 0 having done nothing.
-                let resp = send_control_with_response(cmd_line)?;
+                // The reply comes once the window exists, however long the
+                // spawn takes (tmux's client waits too); the server bounds it
+                // (connection.rs SPAWN_REPLY_WAIT). A 3 s read bound here cut
+                // a slow spawn's -P output to nothing.
+                let resp = crate::session::send_control_with_response_wait(cmd_line)?;
                 if let Some(msg) = resp.trim_start().strip_prefix("ERROR: ") {
                     eprintln!("psmux: {}", msg.trim_end());
                     std::process::exit(1);
@@ -3528,8 +3574,9 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                     cmd_line.push_str(&format!(" {}", crate::util::quote_arg(&cmd_arg)));
                 }
                 cmd_line.push('\n');
+                // Waits for the pane like new-window above (SPAWN_REPLY_WAIT).
                 if print_info {
-                    let resp = send_control_with_response(cmd_line)?;
+                    let resp = crate::session::send_control_with_response_wait(cmd_line)?;
                     // #559: an ERROR reply must never masquerade as the new
                     // pane id. `-P -F '#{pane_id}'` is the documented way for
                     // scripts to capture the created pane; printing the error
@@ -3544,7 +3591,7 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                     }
                     print!("{}", resp);
                 } else {
-                    let resp = send_control_with_response(cmd_line)?;
+                    let resp = crate::session::send_control_with_response_wait(cmd_line)?;
                     if !resp.is_empty() {
                         eprint!("{}", crate::cli::split_window_error_text(&resp));
                         std::process::exit(1);
@@ -6431,6 +6478,17 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                 if queued.is_empty() {
                     return Ok(());
                 }
+                // #1147: tmux loads the config when its server starts, then
+                // runs the list. The standby loads it again when it is
+                // claimed, over a reset of key tables and hooks, which wiped
+                // what the list set before its `new-session`; have it do that
+                // step now, before the list, so the claim leaves the list's
+                // work alone.
+                prepare_standby_for_list(&warm_base);
+                // Commands before a `new-session` in this list are for the
+                // standby it will claim, whatever other session the namespace
+                // or the calling pane has: they build that session.
+                let list_makes_session = queued.iter().any(|c| matches!(c.first().map(|s| s.as_str()), Some("new-session" | "new")));
                 let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
                 let globals: Vec<String> = command_index
                     .map(|i| args[1..i].to_vec())
@@ -6444,8 +6502,12 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                     child.args(&globals).args(&command);
                     if route_to_standby {
                         child.env(crate::session::ROUTE_WARM_ENV, &warm_base);
+                        if list_makes_session {
+                            child.env(crate::session::ROUTE_WARM_PIN_ENV, "1");
+                        }
                     } else {
                         child.env_remove(crate::session::ROUTE_WARM_ENV);
+                        child.env_remove(crate::session::ROUTE_WARM_PIN_ENV);
                     }
                     let status = child.status()?;
                     if matches!(command[0].as_str(), "new-session" | "new") {

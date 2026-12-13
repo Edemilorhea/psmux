@@ -78,8 +78,32 @@ logged on, so restoring it is a few seconds and lands on a ready desktop.
 
 ```powershell
 cd tests\vmfarm
+.\Invoke-InVM.ps1 -VMName any -Job r26-1161 -Ref master -Script ..\test_foo.ps1
+.\Invoke-InVM.ps1 -VMName psmux-s1 -Job r26-1161 -BuildFrom C:\work\psmux-r26-1161 -AllowDirty -Script ..\test_foo.ps1
 .\Invoke-InVM.ps1 -VMName psmux-w10 -Script ..\test_foo.ps1 -BinDir <dir with psmux.exe, tmux.exe, pmux.exe>
 ```
+
+**Builds are shared.** Do not run cargo for a VM test. `-Ref` (commit, branch
+or tag) or `-BuildFrom` (a worktree's HEAD, plus its uncommitted diff with
+`-AllowDirty`) goes through `Get-FarmBuild.ps1`, which builds each commit once
+for every caller under the mutex `Global\psmux-farm-build`, in one checkout
+(`.psmux-test-data\vmfarm\builds\src`) with one incremental target folder, and
+caches the binaries in `builds\<sha12>\`. Five agents testing master cost one
+release build (lto, codegen-units 1), not five; a caller arriving mid build
+waits and takes the cached result. Only a branch with a real change gets its
+own build.
+
+**VMs are leased.** Invoke-InVM holds `Global\psmux-farm-vm-<name>` for the
+whole run, so two callers never collide on one VM; `-VMName any` takes the
+first free `psmux-s*`. A caller that dies leaves the mutex abandoned and the
+next one takes it, so a dead agent never blocks a VM. Unless `-KeepState`,
+the VM is restored to `clean` before the run.
+
+**Status is reported, not typed.** Get-FarmBuild and Invoke-InVM write each
+step (queued for the build, compiling, waiting for a VM, restoring, running,
+copying back) to `%USERPROFILE%\.psmux-test-data\status\jobs\<job>.json` with
+their PID. The progress window shows those as `live`, a job whose process died
+as `gone`, and hand written now.txt lines only as `note (no live job)`.
 
 The script runs on the VM's interactive desktop as the logged on user, elevated
 and at Normal priority, with `-BinDir`'s copy first on PATH. Its stdout and
@@ -89,6 +113,14 @@ folders next to the script, `-NoDesktop` runs it straight over PowerShell
 Direct instead (no desktop: fine for CLI only checks, not for anything that
 opens a window or injects console input). Restore the clean state with
 `Restore-VMSnapshot -VMName psmux-w10 -Name clean -Confirm:$false`.
+
+Like the sweep, Invoke-InVM unplugs the VM's network adapter for the run and
+stops Windows Update, Update Orchestrator, Delivery Optimization, BITS and Edge
+update in the guest. With the NIC connected those services download gigabytes
+into the VM's differencing disk (`C:\vmfarm\vhd\<vm>_*.avhdx`); in round 25
+psmux-w10 grew 18 GB in 30 minutes and the host ran out of disk. Pass
+`-KeepNetwork` only when a run really needs the network, and restore the VM to
+clean afterwards either way.
 
 For an interactive look, `vmconnect.exe localhost psmux-w10`.
 
@@ -113,6 +145,23 @@ shard gets the runner's stop flag and then, five minutes later, is turned off.
 At the end every shard's run folder and metrics are copied to
 `%USERPROFILE%\.psmux-test-data\vmfarm\<run id>\shard<i>\`, and
 `merged_summary.txt` / `merged_results.jsonl` there hold the merged result.
+
+### Perf phase
+
+After the shards finish, the sweep runs the perf group (`run_all_tests.ps1
+-PerfOnly`: launch to prompt, keystroke to screen, creation of every kind, idle
+CPU and wakeups, memory, and psmux against Windows Terminal and WezTerm) on one
+VM (`-PerfVM`, default the first shard VM), restored to `clean` and alone on the
+host. When the guest has no `wt.exe`, the portable
+`Microsoft.WindowsTerminal_<v>_x64.zip` in `C:\vmfarm\installers` is unpacked
+to `C:\Program Files\WindowsTerminal` (`guest\Install-WindowsTerminal.ps1`).
+Results: `<run id>\perf\` (run folder, metrics), every JSON copied to
+`%USERPROFILE%\.psmux-test-data\metrics\vmfarm\`, and
+`<run id>\perf\perf_compare.txt` from `tests\perf_compare.ps1`: the
+leaderboard of the newest run and each headline number against the median of
+the previous five farm runs, flagged when more than 20 percent worse. Perf
+results go into `merged_summary.txt` but do not change the exit code.
+`-SkipPerf` opts out; `-Only` and `-IncludeHostOnly` sweeps skip it.
 
 Run the host only suites on the host:
 
